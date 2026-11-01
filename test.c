@@ -1,5 +1,1 @@
-int main(void)
-{
-	printf("Hello world!\n");
-	return 0;
-}
+return 3 + 4 + 5 * 6 / 3 + 7;

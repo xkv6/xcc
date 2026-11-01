@@ -185,7 +185,7 @@ static void parse_number(struct lexer *l)
 	}
 	l->index -= len;
 	if (f) {
-		add_token(l, TOKEN_FLOAT, len);
+		add_token(l, TOKEN_REAL, len);
 	} else {
 		add_token(l, TOKEN_INTEGER, len);
 	}
@@ -206,7 +206,26 @@ static void parse_identifier(struct lexer *l)
 	if (is_keyword(l->source + l->index, len)) {
 		add_token(l, keywords_table[hash_keyword(l->source + l->index, len)], len);
 	} else {
-		add_token(l, TOKEN_IDENTIFIER, len);
+		struct token *t = arena_alloc(l->allocator, sizeof(struct token));
+		t->type = TOKEN_IDENTIFIER;
+		t->lexeme.length = len;
+		// TODO: this should be free'd somewhere!
+		t->lexeme.base = malloc(len + 1);
+		t->position.row = l->row;
+		t->position.column = l->column;
+
+		if (!l->tokens) {
+			l->tokens = t;
+			l->tail = t;
+		} else {
+			l->tail->next = t;
+			l->tail = t;
+		}
+
+		for (usize i = 0; i < len; i++) {
+			t->lexeme.base[i] = (l->source + l->index)[i];
+		}
+		t->lexeme.base[len] = '\0';
 	}
 	l->index += len;
 }
@@ -427,7 +446,7 @@ static bool parse_special(struct lexer *l)
 				return true;
 			}
 			l->index += 1;
-			add_token(l, TOKEN_CHAR, 2);
+			add_token(l, TOKEN_CHARACTER, 2);
 			l->index += 3;
 			return true;
 		} else {
@@ -437,7 +456,7 @@ static bool parse_special(struct lexer *l)
 				return true;
 			}
 			l->index += 1;
-			add_token(l, TOKEN_CHAR, 1);
+			add_token(l, TOKEN_CHARACTER, 1);
 			l->index += 2;
 			return true;
 		}
@@ -516,6 +535,16 @@ struct lexer *lexer_init(char *source, usize size, struct arena *allocator)
 	lex->allocator = allocator;
 	lex->source = source;
 
+	keywords_table[hash_keyword("int", 3)] = TOKEN_INT;
+	keywords_table[hash_keyword("long", 4)] = TOKEN_LONG;
+	keywords_table[hash_keyword("short", 5)] = TOKEN_SHORT;
+	keywords_table[hash_keyword("char", 4)] = TOKEN_CHAR;
+	keywords_table[hash_keyword("float", 5)] = TOKEN_FLOAT;
+	keywords_table[hash_keyword("double", 6)] = TOKEN_DOUBLE;
+	keywords_table[hash_keyword("unsigned", 8)] = TOKEN_UNSIGNED;
+	keywords_table[hash_keyword("signed", 6)] = TOKEN_SIGNED;
+	keywords_table[hash_keyword("bool", 4)] = TOKEN_BOOL;
+	keywords_table[hash_keyword("_Bool", 5)] = TOKEN_BOOL;
 	keywords_table[hash_keyword("true", 4)] = TOKEN_TRUE;
 	keywords_table[hash_keyword("false", 5)] = TOKEN_FALSE;
 	keywords_table[hash_keyword("struct", 6)] = TOKEN_STRUCT;

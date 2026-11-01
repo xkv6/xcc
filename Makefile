@@ -2,7 +2,8 @@ include config.mk
 
 SRC:=xcc.c\
      mem.c\
-     lexer.c
+     lexer.c\
+     parser.c
 
 OBJ:=$(SRC:.c=.o)
 
@@ -11,6 +12,10 @@ all: $(OBJ)
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
+
+.PHONY: graph
+graph: all
+	$(shell ./xcc | dot -Tpdf -o test.pdf && zathura test.pdf)
 
 .PHONY: clean
 clean:
