@@ -7,10 +7,12 @@ concentrate="true";
 subgraph cluster_0 {
 label="f";
 f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
-f0_5 [shape=rect style=rounded label="#0"]
-f0_6 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f0_6 -> f0_1 [color=red]
-f0_6 -> f0_5
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_7 [color=red]
+f0_6 [shape=rect style=rounded label="#0:i32"]
+f0_7 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_7 -> f0_1 [color=red]
+f0_7 -> f0_6
 }
 }
 exit: 0

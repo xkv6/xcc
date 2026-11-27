@@ -1,2 +1,7 @@
-error:4:6: redefinition of `a`.
+tests/cases/err_redefinition.c:4:6: error: redefinition of 'a'
+    4 | 	int a = 2;
+      | 	    ^
+tests/cases/err_redefinition.c:3:6: note: previous definition is here
+    3 | 	int a = 1;
+      | 	    ^
 exit: 1

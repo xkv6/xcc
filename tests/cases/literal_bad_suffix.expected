@@ -1,2 +1,4 @@
-error:1:25: invalid integer constant.
+tests/cases/literal_bad_suffix.c:1:26: error: invalid suffix 'xyz' on integer constant
+    1 | int main(void) { return 1xyz; }
+      |                          ^~~
 exit: 1

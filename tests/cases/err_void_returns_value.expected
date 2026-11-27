@@ -1,2 +1,4 @@
-error:1:16: void function should not return a value.
+tests/cases/err_void_returns_value.c:1:23: error: void function 'f' should not return a value
+    1 | void f(void) { return 1; }
+      |                       ^
 exit: 1

@@ -1,10 +1,13 @@
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "utils.h"
 #include "mem.h"
 #include "ir.h"
+#include "diag.h"
 #include "parser.h"
 
 /* Read a whole file into a NUL-terminated heap buffer. */
@@ -12,7 +15,7 @@ static char *read_file(const char *path, u32 *size)
 {
 	FILE *fp = fopen(path, "rb");
 	if (!fp) {
-		perror(path);
+		fprintf(stderr, "xcc: error: cannot open '%s': %s\n", path, strerror(errno));
 		return NULL;
 	}
 
@@ -59,16 +62,62 @@ static void emit_function(void *ctx, const struct ir *ir, const char *name, u32 
 	d->functions += 1;
 }
 
+static void usage(FILE *out)
+{
+	fputs("usage: xcc [options] [file.c]\n"
+	      "Compile a C file and print its optimized Sea of Nodes graph (Graphviz dot).\n"
+	      "\n"
+	      "  -Wall      also warn about unused variables\n"
+	      "  -Wextra    also warn about comparisons between signed and unsigned integers\n"
+	      "  -Werror    treat warnings as errors\n"
+	      "  -w         disable all warnings\n"
+	      "  -h         show this help\n"
+	      "\n"
+	      "Without a file, ./test.c is compiled. Set NO_COLOR to disable colors.\n", out);
+}
+
 int main(int argc, char **argv)
 {
-	const char *path = argc > 1 ? argv[1] : "test.c";
+	struct options opt = { 0 };
+	const char *path = NULL;
+
+	for (int i = 1; i < argc; i++) {
+		const char *a = argv[i];
+		if (strcmp(a, "-Wall") == 0) {
+			opt.wall = true;
+		} else if (strcmp(a, "-Wextra") == 0) {
+			opt.wextra = true;
+		} else if (strcmp(a, "-Werror") == 0) {
+			opt.werror = true;
+		} else if (strcmp(a, "-w") == 0) {
+			opt.no_warnings = true;
+		} else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+			usage(stdout);
+			return 0;
+		} else if (a[0] == '-' && a[1]) {
+			fprintf(stderr, "xcc: error: unknown option '%s'\n", a);
+			usage(stderr);
+			return 1;
+		} else if (path) {
+			fprintf(stderr, "xcc: error: only one input file is supported ('%s' and '%s')\n", path, a);
+			return 1;
+		} else {
+			path = a;
+		}
+	}
+	if (!path)
+		path = "test.c";
+
 	u32 size;
 	char *source = read_file(path, &size);
 	if (!source)
 		return 1;
 
+	struct diag d;
+	diag_init(&d, path, source, size);
+
 	struct dot_output dot = { .out = stdout, .functions = 0 };
-	bool ok = parse_translation_unit(source, size, emit_function, &dot);
+	bool ok = parse_translation_unit(source, size, &d, &opt, emit_function, &dot);
 	if (dot.functions)
 		fputs("}\n", stdout);
 

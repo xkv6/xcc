@@ -1,0 +1,7 @@
+tests/cases/diag_redefinition.c:4:7: error: redefinition of 'a'
+    4 | 	long a = 2;
+      | 	     ^
+tests/cases/diag_redefinition.c:3:6: note: previous definition is here
+    3 | 	int a = 1;
+      | 	    ^
+exit: 1

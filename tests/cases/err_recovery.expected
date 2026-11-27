@@ -1,4 +1,10 @@
-error:3:10: expected expression.
-error:4:9: expected expression.
-error:10:22: use of undeclared identifier `z`.
+tests/cases/err_recovery.c:3:10: error: expected expression
+    3 | 	int b = ;
+      | 	        ^
+tests/cases/err_recovery.c:4:9: error: expected expression
+    4 | 	b = a +;
+      | 	       ^
+tests/cases/err_recovery.c:10:22: error: use of undeclared identifier 'z'
+   10 | int h(void) { return z; }
+      |                      ^
 exit: 1

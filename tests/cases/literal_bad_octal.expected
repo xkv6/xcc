@@ -1,2 +1,4 @@
-error:1:25: invalid integer constant.
+tests/cases/literal_bad_octal.c:1:26: error: invalid digit '8' in octal constant
+    1 | int main(void) { return 08; }
+      |                          ^
 exit: 1

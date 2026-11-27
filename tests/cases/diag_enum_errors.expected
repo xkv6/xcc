@@ -1,0 +1,16 @@
+tests/cases/diag_enum_errors.c:1:16: error: redefinition of 'A'
+    1 | enum e { A, B, A };
+      |                ^
+tests/cases/diag_enum_errors.c:1:10: note: previous definition is here
+    1 | enum e { A, B, A };
+      |          ^
+tests/cases/diag_enum_errors.c:2:6: error: redefinition of 'enum e'
+    2 | enum e { C };
+      |      ^
+tests/cases/diag_enum_errors.c:1:6: note: previous definition is here
+    1 | enum e { A, B, A };
+      |      ^
+tests/cases/diag_enum_errors.c:3:12: error: enumerator value 3000000000 is not representable in the underlying type 'int'
+    3 | enum big { HUGE = 3000000000 };
+      |            ^~~~
+exit: 1

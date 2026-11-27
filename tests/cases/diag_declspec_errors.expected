@@ -1,0 +1,19 @@
+tests/cases/diag_declspec_errors.c:3:12: error: 'long long long' is invalid
+    3 | 	long long long a;
+      | 	          ^~~~
+tests/cases/diag_declspec_errors.c:4:11: error: 'unsigned float' is invalid
+    4 | 	unsigned float b;
+      | 	         ^~~~~
+tests/cases/diag_declspec_errors.c:5:8: error: 'short double' is invalid
+    5 | 	short double c;
+      | 	      ^~~~~~
+tests/cases/diag_declspec_errors.c:6:6: error: cannot combine with previous 'int' declaration specifier
+    6 | 	int char d;
+      | 	    ^~~~
+tests/cases/diag_declspec_errors.c:7:9: error: cannot combine with previous 'signed' declaration specifier
+    7 | 	signed unsigned e;
+      | 	       ^~~~~~~~
+tests/cases/diag_declspec_errors.c:8:8: warning: duplicate 'const' declaration specifier
+    8 | 	const const int f2 = 1;
+      | 	      ^~~~~
+exit: 1

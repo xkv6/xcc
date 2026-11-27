@@ -1,2 +1,4 @@
-error:1:18: non-void function should return a value.
+tests/cases/err_missing_expr.c:1:18: error: non-void function 'main' should return a value
+    1 | int main(void) { return ; }
+      |                  ^~~~~~
 exit: 1

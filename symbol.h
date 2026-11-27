@@ -13,8 +13,10 @@ struct symbol {
 	u32 offset;
 	u32 length;
 	u32 hash;
-	/* Owned by the parser: index of the innermost variable binding, or -1. */
+	/* Owned by the parser: innermost ordinary-identifier binding, or -1. */
 	i32 binding;
+	/* Owned by the parser: innermost struct/union/enum tag binding, or -1. */
+	i32 tag;
 };
 
 struct symbols {

@@ -1,5 +1,9 @@
-warning:1:26: division by zero.
-warning:1:32: division by zero.
+tests/cases/div_zero_gvn_sub.c:1:26: warning: division by zero is undefined
+    1 | int main(void) { return 1/0 - 1/0; }
+      |                          ^~
+tests/cases/div_zero_gvn_sub.c:1:32: warning: division by zero is undefined
+    1 | int main(void) { return 1/0 - 1/0; }
+      |                                ^~
 digraph D {
 bgcolor="white";
 splines=polyline;
@@ -9,10 +13,12 @@ concentrate="true";
 subgraph cluster_0 {
 label="main";
 f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
-f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f0_2 -> f0_1 [color=red]
-f0_2 -> f0_3
-f0_3 [shape=rect style=rounded label="#0"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_3 [color=red]
+f0_3 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_3 -> f0_1 [color=red]
+f0_3 -> f0_4
+f0_4 [shape=rect style=rounded label="#0:i32"]
 }
 }
 exit: 0

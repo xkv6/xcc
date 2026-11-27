@@ -1,2 +1,4 @@
-error:1:27: expected `;`.
+tests/cases/err_missing_semicolon.c:1:26: error: expected ';' after return statement
+    1 | int main(void) { return 1 }
+      |                          ^
 exit: 1

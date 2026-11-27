@@ -1,0 +1,4 @@
+tests/cases/diag_werror.c:4:11: error: implicit conversion from 'int' to 'char' changes value from 1000 to -24
+    4 | 	char c = 1000;
+      | 	         ^~~~
+exit: 1

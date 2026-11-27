@@ -3,3 +3,5 @@
 **/*.pdf
 xcc
 tests/ir_test
+__pycache__/
+fuzz-failure.c

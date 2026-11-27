@@ -1,2 +1,7 @@
-error:1:18: redefinition of `a`.
+tests/cases/err_redefinition_param.c:1:18: error: redefinition of 'a'
+    1 | int f(int a, int a) { return a; }
+      |                  ^
+tests/cases/err_redefinition_param.c:1:11: note: previous definition is here
+    1 | int f(int a, int a) { return a; }
+      |           ^
 exit: 1

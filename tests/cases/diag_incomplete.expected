@@ -1,0 +1,10 @@
+tests/cases/diag_incomplete.c:4:13: error: variable has incomplete type 'enum later'
+    4 | 	enum later x;
+      | 	           ^
+tests/cases/diag_incomplete.c:5:7: error: variable has incomplete type 'void'
+    5 | 	void y;
+      | 	     ^
+tests/cases/diag_incomplete.c:6:9: error: invalid application of 'sizeof' to an incomplete type 'enum later'
+    6 | 	return sizeof(enum later);
+      | 	       ^~~~~~~~~~~~~~~~~~
+exit: 1

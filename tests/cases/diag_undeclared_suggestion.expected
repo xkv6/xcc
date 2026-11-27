@@ -1,0 +1,7 @@
+tests/cases/diag_undeclared_suggestion.c:3:9: error: use of undeclared identifier 'conut'; did you mean 'count'?
+    3 | 	return conut + 1;
+      | 	       ^~~~~
+tests/cases/diag_undeclared_suggestion.c:1:11: note: 'count' declared here
+    1 | int f(int count)
+      |           ^~~~~
+exit: 1

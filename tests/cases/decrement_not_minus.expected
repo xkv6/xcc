@@ -1,2 +1,4 @@
-error:1:25: expression is not assignable.
+tests/cases/decrement_not_minus.c:1:27: error: expression is not assignable
+    1 | int main(void) { return --5; }
+      |                           ^
 exit: 1

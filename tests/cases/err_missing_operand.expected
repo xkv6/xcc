@@ -1,2 +1,4 @@
-error:1:28: expected expression.
+tests/cases/err_missing_operand.c:1:28: error: expected expression
+    1 | int main(void) { return 3 *; }
+      |                            ^
 exit: 1

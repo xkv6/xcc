@@ -1,2 +1,4 @@
-error:1:26: unexpected character.
+tests/cases/err_nul_byte.c:1:26: error: unexpected character <0x00>
+    1 | int main(void) { return 1
+      |                          ^
 exit: 1

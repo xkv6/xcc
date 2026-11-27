@@ -1,4 +1,6 @@
-warning:1:23: control reaches end of non-void function.
+tests/cases/err_missing_return.c:1:23: warning: non-void function does not return a value
+    1 | int f(int a) { a = 2; }
+      |                       ^
 digraph D {
 bgcolor="white";
 splines=polyline;
@@ -8,6 +10,7 @@ concentrate="true";
 subgraph cluster_0 {
 label="f";
 f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
 }
 }
 exit: 0

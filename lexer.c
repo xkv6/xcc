@@ -183,11 +183,11 @@ static struct token lex_quoted(struct lexer *l, u32 start, char quote)
 	}
 
 	if (i >= l->size || s[i] != quote)
-		return error_token(l, start, i, quote == '"' ? "unclosed string literal." : "unclosed character literal.");
+		return error_token(l, start, i, quote == '"' ? "missing terminating '\"' character" : "missing terminating ' character");
 
 	l->pos = i + 1;
 	if (quote == '\'' && i == start + 1)
-		return error_token(l, start, i + 1, "empty character literal.");
+		return error_token(l, start, i + 1, "empty character constant");
 
 	return make_token(quote == '"' ? TOKEN_STRING : TOKEN_CHARACTER, start + 1, i - start - 1);
 }
@@ -246,7 +246,7 @@ struct token lexer_next(struct lexer *l)
 			while (i < l->size && !(s[i] == '*' && s[i + 1] == '/'))
 				i += 1;
 			if (i >= l->size)
-				return error_token(l, start, l->size, "unterminated comment.");
+				return error_token(l, start, l->size, "unterminated /* comment");
 			i += 2;
 		} else {
 			break;
@@ -332,7 +332,7 @@ struct token lexer_next(struct lexer *l)
 	case '{': type = TOKEN_LCURLY; break;
 	case '}': type = TOKEN_RCURLY; break;
 	default:
-		return error_token(l, start, start + 1, "unexpected character.");
+		return error_token(l, start, start + 1, "unexpected character");
 	}
 #undef OP3
 

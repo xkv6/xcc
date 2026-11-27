@@ -6,79 +6,279 @@
 
 _Static_assert(sizeof(struct ir_node) == 24, "keep ir_node small");
 
-static const struct ctype type_void = { TYPE_VOID, 0 };
-static const struct ctype type_int = { TYPE_INT, 32 };
-static const struct ctype type_const_int = { TYPE_CONST_INT, 64 };
+static const struct ctype type_ctrl = { IRT_CTRL, 0 };
+static const struct ctype type_tuple = { IRT_TUPLE, 0 };
+
+enum {
+	OP_COMMUTATIVE = 1,
+	OP_GVN = 2,     /* pure value: hash-consed */
+	OP_COMPARE = 4, /* result is i32 0/1 */
+	OP_UNARY = 8,
+};
+
+static const struct {
+	const char *name;
+	u8 flags;
+} ops[NODE_COUNT] = {
+	[NODE_DEAD] = { "Dead", 0 },
+	[NODE_START] = { "Start", 0 },
+	[NODE_STOP] = { "Stop", 0 },
+	[NODE_RETURN] = { "Return", 0 },
+	[NODE_IF] = { "If", 0 },
+	[NODE_CPROJ] = { "Proj", 0 },
+	[NODE_REGION] = { "Region", 0 },
+	[NODE_LOOP] = { "Loop", 0 },
+	[NODE_PARAM] = { "Param", OP_GVN },
+	[NODE_PHI] = { "Phi", 0 },
+	[NODE_CONST] = { "#", OP_GVN },
+	[NODE_ADD] = { "+", OP_GVN | OP_COMMUTATIVE },
+	[NODE_SUB] = { "-", OP_GVN },
+	[NODE_MUL] = { "*", OP_GVN | OP_COMMUTATIVE },
+	[NODE_SDIV] = { "/s", OP_GVN },
+	[NODE_UDIV] = { "/u", OP_GVN },
+	[NODE_SMOD] = { "%s", OP_GVN },
+	[NODE_UMOD] = { "%u", OP_GVN },
+	[NODE_AND] = { "&", OP_GVN | OP_COMMUTATIVE },
+	[NODE_OR] = { "|", OP_GVN | OP_COMMUTATIVE },
+	[NODE_XOR] = { "^", OP_GVN | OP_COMMUTATIVE },
+	[NODE_SHL] = { "<<", OP_GVN },
+	[NODE_SAR] = { ">>s", OP_GVN },
+	[NODE_SHR] = { ">>u", OP_GVN },
+	[NODE_NEG] = { "neg", OP_GVN | OP_UNARY },
+	[NODE_NOT] = { "~", OP_GVN | OP_UNARY },
+	[NODE_FADD] = { "+f", OP_GVN | OP_COMMUTATIVE },
+	[NODE_FSUB] = { "-f", OP_GVN },
+	[NODE_FMUL] = { "*f", OP_GVN | OP_COMMUTATIVE },
+	[NODE_FDIV] = { "/f", OP_GVN },
+	[NODE_FNEG] = { "negf", OP_GVN | OP_UNARY },
+	[NODE_EQ] = { "==", OP_GVN | OP_COMMUTATIVE | OP_COMPARE },
+	[NODE_NE] = { "!=", OP_GVN | OP_COMMUTATIVE | OP_COMPARE },
+	[NODE_SLT] = { "<s", OP_GVN | OP_COMPARE },
+	[NODE_SLE] = { "<=s", OP_GVN | OP_COMPARE },
+	[NODE_ULT] = { "<u", OP_GVN | OP_COMPARE },
+	[NODE_ULE] = { "<=u", OP_GVN | OP_COMPARE },
+	[NODE_FEQ] = { "==f", OP_GVN | OP_COMMUTATIVE | OP_COMPARE },
+	[NODE_FNE] = { "!=f", OP_GVN | OP_COMMUTATIVE | OP_COMPARE },
+	[NODE_FLT] = { "<f", OP_GVN | OP_COMPARE },
+	[NODE_FLE] = { "<=f", OP_GVN | OP_COMPARE },
+	[NODE_TRUNC] = { "trunc", OP_GVN | OP_UNARY },
+	[NODE_SEXT] = { "sext", OP_GVN | OP_UNARY },
+	[NODE_ZEXT] = { "zext", OP_GVN | OP_UNARY },
+	[NODE_SITOFP] = { "sitofp", OP_GVN | OP_UNARY },
+	[NODE_UITOFP] = { "uitofp", OP_GVN | OP_UNARY },
+	[NODE_FPTOSI] = { "fptosi", OP_GVN | OP_UNARY },
+	[NODE_FPTOUI] = { "fptoui", OP_GVN | OP_UNARY },
+	[NODE_FPEXT] = { "fpext", OP_GVN | OP_UNARY },
+	[NODE_FPTRUNC] = { "fptrunc", OP_GVN | OP_UNARY },
+};
+
+const char *ir_op_name(enum ir_op op)
+{
+	return ops[op].name;
+}
 
 void ir_init(struct ir *ir)
 {
 	ir->cap = 64;
 	ir->nodes = xmalloc(ir->cap * sizeof(*ir->nodes));
-	ir->count = 1; /* slot 0 is IR_NONE */
-	memset(&ir->nodes[0], 0, sizeof(ir->nodes[0]));
-
 	ir->usecap = 64;
 	ir->uses = xmalloc(ir->usecap * sizeof(*ir->uses));
-	ir->nuses = 0;
-
-	ir->free_list = IR_NONE;
-	ir->live = 0;
-
+	ir->inscap = 64;
+	ir->ins = xmalloc(ir->inscap * sizeof(*ir->ins));
 	ir->gvn_cap = 64;
 	ir->gvn_shift = 64 - 6;
 	ir->gvn = xcalloc(ir->gvn_cap, sizeof(*ir->gvn));
-	ir->gvn_used = 0;
-
 	ir->garbage = NULL;
-	ir->ngarbage = ir->garbagecap = 0;
+	ir->garbagecap = 0;
+	ir->on_subsume = NULL;
+	ir->on_subsume_ctx = NULL;
+	ir_reset(ir);
 }
 
 void ir_reset(struct ir *ir)
 {
-	ir->count = 1;
+	ir->count = 1; /* slot 0 is IR_NONE */
+	memset(&ir->nodes[0], 0, sizeof(ir->nodes[0]));
 	ir->nuses = 0;
+	ir->nins = 0;
 	ir->free_list = IR_NONE;
 	ir->live = 0;
+	ir->start = ir->stop = IR_NONE;
 	memset(ir->gvn, 0, ir->gvn_cap * sizeof(*ir->gvn));
 	ir->gvn_used = 0;
 	ir->ngarbage = 0;
+	ir->idealizing = IR_NONE;
 }
 
 void ir_free(struct ir *ir)
 {
 	free(ir->nodes);
 	free(ir->uses);
+	free(ir->ins);
 	free(ir->gvn);
 	free(ir->garbage);
-	ir->garbage = NULL;
 	ir->nodes = NULL;
 	ir->uses = NULL;
+	ir->ins = NULL;
 	ir->gvn = NULL;
+	ir->garbage = NULL;
+}
+
+/* ---------------------------------------------------------------- */
+/* Constants and folding                                            */
+/* ---------------------------------------------------------------- */
+
+i64 ir_double_bits(double d)
+{
+	i64 bits;
+	memcpy(&bits, &d, sizeof(bits));
+	return bits;
+}
+
+double ir_bits_double(i64 bits)
+{
+	double d;
+	memcpy(&d, &bits, sizeof(d));
+	return d;
+}
+
+static i64 sext_bits(u64 v, u32 bits)
+{
+	if (bits >= 64)
+		return (i64)v;
+	u64 sign = 1ull << (bits - 1);
+	v &= (sign << 1) - 1;
+	return (i64)((v ^ sign) - sign);
+}
+
+static u64 zext_bits(i64 v, u32 bits)
+{
+	return bits >= 64 ? (u64)v : (u64)v & ((1ull << bits) - 1);
+}
+
+i64 ir_normalize(struct ctype t, i64 v)
+{
+	if (t.kind == IRT_FLOAT)
+		return t.bits == 32 ? ir_double_bits((double)(float)ir_bits_double(v)) : v;
+	if (t.kind == IRT_INT)
+		return sext_bits((u64)v, t.bits);
+	return v;
+}
+
+static i64 float_result(struct ctype to, double d)
+{
+	return ir_normalize(to, ir_double_bits(d));
+}
+
+/* Is `d` (already truncated toward zero by the conversion) representable? */
+static bool float_fits_int(double d, u32 bits, bool is_signed)
+{
+	if (d != d)
+		return false; /* NaN */
+	double limit = 1.0;
+	for (u32 i = 0; i < (is_signed ? bits - 1 : bits); i++)
+		limit *= 2.0;
+	if (is_signed)
+		return d > -limit - 1.0 && d < limit;
+	return d > -1.0 && d < limit;
+}
+
+bool ir_fold(enum ir_op op, struct ctype from, struct ctype to, i64 x, i64 y, i64 *out)
+{
+	u32 bits = from.bits;
+	u64 ux = (u64)x, uy = (u64)y;
+	double fx = ir_bits_double(x), fy = ir_bits_double(y);
+	bool f32 = from.bits == 32;
+	i64 r;
+
+	switch (op) {
+	case NODE_ADD: r = (i64)(ux + uy); break;
+	case NODE_SUB: r = (i64)(ux - uy); break;
+	case NODE_MUL: r = (i64)(ux * uy); break;
+	case NODE_SDIV:
+	case NODE_SMOD:
+		if (y == 0 || (y == -1 && x == sext_bits(1ull << (bits - 1), bits)))
+			return false; /* division by zero, INT_MIN / -1: undefined */
+		r = op == NODE_SDIV ? x / y : x % y;
+		break;
+	case NODE_UDIV:
+	case NODE_UMOD:
+		if (zext_bits(y, bits) == 0)
+			return false;
+		r = (i64)(op == NODE_UDIV ? zext_bits(x, bits) / zext_bits(y, bits)
+					  : zext_bits(x, bits) % zext_bits(y, bits));
+		break;
+	case NODE_AND: r = x & y; break;
+	case NODE_OR: r = x | y; break;
+	case NODE_XOR: r = x ^ y; break;
+	case NODE_SHL:
+	case NODE_SAR:
+	case NODE_SHR:
+		if (y < 0 || (u64)y >= bits)
+			return false; /* undefined shift count */
+		if (op == NODE_SHL)
+			r = (i64)(ux << y);
+		else if (op == NODE_SAR)
+			r = x >> y; /* x is sign-extended: arithmetic shift */
+		else
+			r = (i64)(zext_bits(x, bits) >> y);
+		break;
+	case NODE_NEG: r = (i64)(0 - ux); break;
+	case NODE_NOT: r = ~x; break;
+
+	case NODE_FADD: *out = float_result(to, f32 ? (double)((float)fx + (float)fy) : fx + fy); return true;
+	case NODE_FSUB: *out = float_result(to, f32 ? (double)((float)fx - (float)fy) : fx - fy); return true;
+	case NODE_FMUL: *out = float_result(to, f32 ? (double)((float)fx * (float)fy) : fx * fy); return true;
+	case NODE_FDIV: *out = float_result(to, f32 ? (double)((float)fx / (float)fy) : fx / fy); return true;
+	case NODE_FNEG: *out = float_result(to, -fx); return true;
+
+	case NODE_EQ: r = x == y; break;
+	case NODE_NE: r = x != y; break;
+	case NODE_SLT: r = x < y; break;
+	case NODE_SLE: r = x <= y; break;
+	case NODE_ULT: r = zext_bits(x, bits) < zext_bits(y, bits); break;
+	case NODE_ULE: r = zext_bits(x, bits) <= zext_bits(y, bits); break;
+	case NODE_FEQ: r = fx == fy; break;
+	case NODE_FNE: r = fx != fy; break;
+	case NODE_FLT: r = fx < fy; break;
+	case NODE_FLE: r = fx <= fy; break;
+
+	case NODE_TRUNC: r = x; break;
+	case NODE_SEXT: r = x; break; /* constants are stored sign-extended */
+	case NODE_ZEXT: r = (i64)zext_bits(x, bits); break;
+	case NODE_SITOFP:
+		*out = float_result(to, to.bits == 32 ? (double)(float)x : (double)x);
+		return true;
+	case NODE_UITOFP:
+		*out = float_result(to, to.bits == 32 ? (double)(float)zext_bits(x, bits) : (double)zext_bits(x, bits));
+		return true;
+	case NODE_FPTOSI:
+		if (!float_fits_int(fx, to.bits, true))
+			return false; /* out of range: undefined */
+		r = (i64)fx;
+		break;
+	case NODE_FPTOUI:
+		if (!float_fits_int(fx, to.bits, false))
+			return false;
+		r = (i64)(u64)fx;
+		break;
+	case NODE_FPEXT: *out = x; return true;
+	case NODE_FPTRUNC: *out = float_result(to, fx); return true;
+	default:
+		return false;
+	}
+
+	*out = ir_normalize(to, r);
+	return true;
 }
 
 /* ---------------------------------------------------------------- */
 /* Global value numbering                                           */
 /* ---------------------------------------------------------------- */
 
-/*
- * A value node is identified by its op and its 8-byte payload:
- * the constant for NODE_CONST_INT, the two input slots otherwise
- * (unused slots are always zero). The type is derived from those.
- */
 static bool gvn_eligible(u8 op)
 {
-	switch (op) {
-	case NODE_PARAM:
-	case NODE_CONST_INT:
-	case NODE_ADD:
-	case NODE_SUB:
-	case NODE_MUL:
-	case NODE_DIV:
-	case NODE_MINUS:
-		return true;
-	default:
-		return false;
-	}
+	return ops[op].flags & OP_GVN;
 }
 
 static u64 node_payload(const struct ir_node *n)
@@ -91,25 +291,28 @@ static u64 node_payload(const struct ir_node *n)
  * which are well mixed. Cheap, and good enough for linear probing
  * at load factor <= 1/2.
  */
-static u32 gvn_slot(const struct ir *ir, u8 op, u64 payload)
+static u32 gvn_slot(const struct ir *ir, u8 op, struct ctype t, u64 payload)
 {
-	return (u32)(((payload ^ ((u64)op << 56)) * 0x9e3779b97f4a7c15u) >> ir->gvn_shift);
+	u64 key = payload ^ ((u64)op << 56) ^ ((u64)t.kind << 48) ^ ((u64)t.bits << 40);
+	return (u32)((key * 0x9e3779b97f4a7c15u) >> ir->gvn_shift);
 }
 
 static u32 gvn_slot_of(const struct ir *ir, ir_ref r)
 {
-	return gvn_slot(ir, ir->nodes[r].op, node_payload(&ir->nodes[r]));
+	const struct ir_node *n = &ir->nodes[r];
+	return gvn_slot(ir, n->op, n->type, node_payload(n));
 }
 
-static ir_ref gvn_lookup(const struct ir *ir, u8 op, u64 payload)
+static ir_ref gvn_lookup(const struct ir *ir, u8 op, struct ctype t, u64 payload)
 {
 	u32 mask = ir->gvn_cap - 1;
 
-	for (u32 i = gvn_slot(ir, op, payload);; i = (i + 1) & mask) {
+	for (u32 i = gvn_slot(ir, op, t, payload);; i = (i + 1) & mask) {
 		ir_ref r = ir->gvn[i];
 		if (r == IR_NONE)
 			return IR_NONE;
-		if (ir->nodes[r].op == op && node_payload(&ir->nodes[r]) == payload)
+		const struct ir_node *n = &ir->nodes[r];
+		if (n->op == op && ctype_eq(n->type, t) && node_payload(n) == payload)
 			return r;
 	}
 }
@@ -179,7 +382,7 @@ static void gvn_remove(struct ir *ir, ir_ref r)
 /* Nodes and edges                                                  */
 /* ---------------------------------------------------------------- */
 
-static ir_ref node_new(struct ir *ir, enum ir_op op, u8 nin, struct ctype type)
+static ir_ref node_new(struct ir *ir, enum ir_op op, u16 nin, struct ctype type)
 {
 	ir_ref r;
 	struct ir_node *n;
@@ -196,18 +399,25 @@ static ir_ref node_new(struct ir *ir, enum ir_op op, u8 nin, struct ctype type)
 		}
 		r = ir->count++;
 		n = &ir->nodes[r];
-		n->outcap = 0;
+		n->out_log2 = 0;
 		n->outoff = 0;
 	}
 
 	n->op = op;
-	n->nin = nin;
+	n->flags = 0;
 	n->type = type;
+	n->nin = nin;
+	n->pad = 0;
 	n->nout = 0;
 	n->u.value = 0;
 	ir->live += 1;
 
 	return r;
+}
+
+static u32 out_cap(const struct ir_node *n)
+{
+	return n->out_log2 ? 1u << (n->out_log2 - 1) : 0;
 }
 
 static void uses_reserve(struct ir *ir, u32 extra)
@@ -222,20 +432,21 @@ static void uses_reserve(struct ir *ir, u32 extra)
 static void add_use(struct ir *ir, ir_ref def, ir_ref user)
 {
 	struct ir_node *d = &ir->nodes[def];
+	u32 cap = out_cap(d);
 
-	if (d->nout == d->outcap) {
-		u32 newcap = d->outcap ? d->outcap * 2 : 2;
-		if (d->outoff + d->outcap == ir->nuses) {
+	if (d->nout == cap) {
+		u32 newcap = cap ? cap * 2 : 2;
+		if (d->outoff + cap == ir->nuses) {
 			/* Slice is at the end of the pool: grow in place. */
-			uses_reserve(ir, newcap - d->outcap);
-			ir->nuses += newcap - d->outcap;
+			uses_reserve(ir, newcap - cap);
+			ir->nuses += newcap - cap;
 		} else {
 			uses_reserve(ir, newcap);
 			memcpy(ir->uses + ir->nuses, ir->uses + d->outoff, d->nout * sizeof(*ir->uses));
 			d->outoff = ir->nuses;
 			ir->nuses += newcap;
 		}
-		d->outcap = newcap;
+		d->out_log2 = (u8)(d->out_log2 ? d->out_log2 + 1 : 2);
 	}
 
 	ir->uses[d->outoff + d->nout++] = user;
@@ -259,10 +470,72 @@ static void remove_use(struct ir *ir, ir_ref def, ir_ref user)
 	}
 }
 
+/* Give `r` an out-of-line input slice of capacity `cap` (all IR_NONE). */
+static void ext_alloc(struct ir *ir, ir_ref r, u32 cap)
+{
+	if (ir->nins + cap > ir->inscap) {
+		while (ir->nins + cap > ir->inscap)
+			ir->inscap *= 2;
+		ir->ins = xrealloc(ir->ins, ir->inscap * sizeof(*ir->ins));
+	}
+	struct ir_node *n = &ir->nodes[r];
+	n->flags |= IRF_EXT;
+	n->u.ext.off = ir->nins;
+	n->u.ext.cap = cap;
+	memset(ir->ins + ir->nins, 0, cap * sizeof(*ir->ins));
+	ir->nins += cap;
+}
+
+static ir_ref *input_slot(struct ir *ir, ir_ref r, u32 i)
+{
+	struct ir_node *n = &ir->nodes[r];
+	return n->flags & IRF_EXT ? &ir->ins[n->u.ext.off + i] : &n->u.in[i];
+}
+
+/* An edge to a deleted node means a ref was used after its node was freed. */
+#ifdef NDEBUG
+#define check_alive(ir, r) ((void)0)
+#else
+static void check_alive(const struct ir *ir, ir_ref r)
+{
+	if (r && ir->nodes[r].op == NODE_DEAD) {
+		fprintf(stderr, "xcc: internal error: edge to deleted node %u\n", r);
+		abort();
+	}
+}
+#endif
+
 static void set_input(struct ir *ir, ir_ref r, u32 i, ir_ref def)
 {
-	ir->nodes[r].u.in[i] = def;
-	add_use(ir, def, r);
+	check_alive(ir, def);
+	ir_ref *slot = input_slot(ir, r, i);
+	ir_ref old = *slot;
+	*slot = def;
+	if (old)
+		remove_use(ir, old, r);
+	if (def)
+		add_use(ir, def, r);
+}
+
+/* Append an input to an IRF_EXT node, growing its slice if needed. */
+static void add_input(struct ir *ir, ir_ref r, ir_ref def)
+{
+	check_alive(ir, def);
+	struct ir_node *n = &ir->nodes[r];
+	if (n->nin == n->u.ext.cap) {
+		u32 off = n->u.ext.off, nin = n->nin;
+		ext_alloc(ir, r, nin ? nin * 2 : 4);
+		n = &ir->nodes[r];
+		memcpy(ir->ins + n->u.ext.off, ir->ins + off, nin * sizeof(*ir->ins));
+	}
+	ir->ins[n->u.ext.off + n->nin++] = def;
+	if (def)
+		add_use(ir, def, r);
+}
+
+void ir_set_input(struct ir *ir, ir_ref r, u32 i, ir_ref def)
+{
+	set_input(ir, r, i, def);
 }
 
 void ir_keep(struct ir *ir, ir_ref r)
@@ -275,31 +548,43 @@ void ir_unkeep(struct ir *ir, ir_ref r)
 	remove_use(ir, r, IR_NONE);
 }
 
-/* Delete `r` if unused, then its inputs left unused; never deletes `protect`. */
+/*
+ * Delete `r` if unused, then its inputs left unused; never deletes
+ * `protect`. Control nodes are never deleted here: the parser holds
+ * the current control without pinning it.
+ */
 static void kill(struct ir *ir, ir_ref r, ir_ref protect)
 {
 	struct ir_node *n = &ir->nodes[r];
 
-	if (r == IR_NONE || r == protect || n->op == NODE_DEAD || n->op == NODE_START || n->nout != 0)
+	if (r == IR_NONE || r == protect || n->op == NODE_DEAD || n->nout != 0
+			|| n->type.kind == IRT_CTRL || n->type.kind == IRT_TUPLE)
 		return;
 
 	if (gvn_eligible(n->op))
 		gvn_remove(ir, r);
 
-	ir_ref in[IR_MAX_INPUTS];
-	u8 nin = n->nin;
-	memcpy(in, n->u.in, sizeof(in));
+	u32 nin = n->nin;
+	bool ext = n->flags & IRF_EXT;
+	u32 off = n->u.ext.off;
+	ir_ref inline_in[IR_MAX_INPUTS];
+	memcpy(inline_in, n->u.in, sizeof(inline_in));
+	/* Param/CProj keep a non-edge payload in in[1]: only in[0] is an edge. */
+	if (n->op == NODE_PARAM || n->op == NODE_CPROJ)
+		nin = 1;
 
 	n->op = NODE_DEAD;
 	n->nin = 0;
+	n->flags = 0;
 	n->u.next_free = ir->free_list;
 	ir->free_list = r;
 	ir->live -= 1;
 
-	for (u8 i = 0; i < nin; i++) {
-		if (in[i]) {
-			remove_use(ir, in[i], r);
-			kill(ir, in[i], protect);
+	for (u32 i = 0; i < nin; i++) {
+		ir_ref in = ext ? ir->ins[off + i] : inline_in[i];
+		if (in) {
+			remove_use(ir, in, r);
+			kill(ir, in, protect);
 		}
 	}
 }
@@ -334,14 +619,24 @@ static ir_ref collect(struct ir *ir, u32 mark, ir_ref result)
 }
 
 /* Find or create a value node with inputs `a` (and `b` if nin == 2). */
-static ir_ref value_node(struct ir *ir, enum ir_op op, u8 nin, ir_ref a, ir_ref b)
+static ir_ref value_node(struct ir *ir, enum ir_op op, u16 nin, ir_ref a, ir_ref b, struct ctype type)
 {
 	u64 payload = (u64)a | ((u64)b << 32);
-	ir_ref r = gvn_lookup(ir, op, payload);
+	ir_ref r = gvn_lookup(ir, op, type, payload);
 	if (r)
 		return r;
 
-	r = node_new(ir, op, nin, type_int);
+	/* Re-optimizing `idealizing` in place and nothing better was found: keep it. */
+	r = ir->idealizing;
+	if (r) {
+		const struct ir_node *n = &ir->nodes[r];
+		if (n->op == op && ctype_eq(n->type, type) && node_payload(n) == payload) {
+			gvn_insert(ir, r);
+			return r;
+		}
+	}
+
+	r = node_new(ir, op, nin, type);
 	set_input(ir, r, 0, a);
 	if (nin > 1)
 		set_input(ir, r, 1, b);
@@ -363,107 +658,148 @@ static i64 const_value(const struct ir *ir, ir_ref r)
 	return ir->nodes[r].u.value;
 }
 
-static bool is_const_value(const struct ir *ir, ir_ref r, i64 v)
+static bool is_int(const struct ir *ir, ir_ref r)
 {
-	return ir_is_const(ir, r) && const_value(ir, r) == v;
+	return ir->nodes[r].type.kind == IRT_INT;
 }
 
-bool ir_fold(enum ir_op op, i64 x, i64 y, i64 *out)
+static bool is_const_value(const struct ir *ir, ir_ref r, i64 v)
 {
-	switch (op) {
-	case NODE_ADD:
-		*out = (i64)((u64)x + (u64)y);
-		return true;
-	case NODE_SUB:
-		*out = (i64)((u64)x - (u64)y);
-		return true;
-	case NODE_MUL:
-		*out = (i64)((u64)x * (u64)y);
-		return true;
-	case NODE_DIV:
-		if (y == 0)
-			return false;
-		*out = y == -1 ? (i64)(0 - (u64)x) : x / y;
-		return true;
-	case NODE_MINUS:
-		*out = (i64)(0 - (u64)x);
-		return true;
-	default:
-		return false;
-	}
+	return ir_is_const(ir, r) && is_int(ir, r) && const_value(ir, r) == v;
+}
+
+static bool is_const_double(const struct ir *ir, ir_ref r, double d)
+{
+	return ir_is_const(ir, r) && ir->nodes[r].type.kind == IRT_FLOAT && ir_bits_double(const_value(ir, r)) == d;
 }
 
 ir_ref ir_start(struct ir *ir)
 {
-	return node_new(ir, NODE_START, 0, type_void);
+	ir->start = node_new(ir, NODE_START, 0, type_tuple);
+	ir->stop = node_new(ir, NODE_STOP, 0, type_ctrl);
+	ext_alloc(ir, ir->stop, 4);
+	return ir->start;
 }
 
-ir_ref ir_param(struct ir *ir, ir_ref start, u32 index)
+ir_ref ir_param(struct ir *ir, struct ctype t, u32 index)
 {
-	u64 payload = (u64)start | ((u64)index << 32);
-	ir_ref r = gvn_lookup(ir, NODE_PARAM, payload);
+	u64 payload = (u64)ir->start | ((u64)index << 32);
+	ir_ref r = gvn_lookup(ir, NODE_PARAM, t, payload);
 	if (r)
 		return r;
 
-	r = node_new(ir, NODE_PARAM, 1, type_int);
-	set_input(ir, r, 0, start);
+	r = node_new(ir, NODE_PARAM, 1, t);
+	set_input(ir, r, 0, ir->start);
 	ir->nodes[r].u.in[1] = index;
 	gvn_insert(ir, r);
 	return r;
 }
 
-ir_ref ir_const(struct ir *ir, i64 value)
+ir_ref ir_const(struct ir *ir, struct ctype t, i64 value)
 {
-	ir_ref r = gvn_lookup(ir, NODE_CONST_INT, (u64)value);
+	value = ir_normalize(t, value);
+	ir_ref r = gvn_lookup(ir, NODE_CONST, t, (u64)value);
 	if (r)
 		return r;
 
-	r = node_new(ir, NODE_CONST_INT, 0, type_const_int);
+	r = node_new(ir, NODE_CONST, 0, t);
 	ir->nodes[r].u.value = value;
 	gvn_insert(ir, r);
 	return r;
 }
 
-/* Algebraic simplification of -a; returns IR_NONE if none applies. */
-static ir_ref build_unary(struct ir *ir, enum ir_op op, ir_ref a);
+static ir_ref build_unary(struct ir *ir, enum ir_op op, struct ctype result, ir_ref a);
 static ir_ref build_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b);
 
-static ir_ref simplify_unary(struct ir *ir, enum ir_op op, ir_ref a)
+/* Algebraic simplification of a unary op; returns IR_NONE if none applies. */
+static ir_ref simplify_unary(struct ir *ir, enum ir_op op, struct ctype to, ir_ref a)
 {
-	if (op != NODE_MINUS)
-		return IR_NONE;
+	u8 aop = op_of(ir, a);
+	struct ctype at = ir_type(ir, a);
 
-	switch (op_of(ir, a)) {
-	case NODE_MINUS: /* -(-x) => x */
-		return ir_in(ir, a, 0);
-	case NODE_SUB: /* -(x - y) => y - x */
-		return build_binary(ir, NODE_SUB, ir_in(ir, a, 1), ir_in(ir, a, 0));
+	switch (op) {
+	case NODE_NEG:
+		if (aop == NODE_NEG) /* -(-x) => x */
+			return ir_in(ir, a, 0);
+		if (aop == NODE_SUB) /* -(x - y) => y - x */
+			return build_binary(ir, NODE_SUB, ir_in(ir, a, 1), ir_in(ir, a, 0));
+		return IR_NONE;
+	case NODE_NOT:
+		if (aop == NODE_NOT) /* ~~x => x */
+			return ir_in(ir, a, 0);
+		return IR_NONE;
+	case NODE_FNEG:
+		if (aop == NODE_FNEG)
+			return ir_in(ir, a, 0);
+		return IR_NONE;
+	case NODE_TRUNC:
+		if (aop == NODE_SEXT || aop == NODE_ZEXT || aop == NODE_TRUNC) {
+			ir_ref x = ir_in(ir, a, 0);
+			struct ctype xt = ir_type(ir, x);
+			if (ctype_eq(xt, to)) /* trunc(ext(x)) => x */
+				return x;
+			if (xt.bits > to.bits) /* trunc(ext/trunc(x)) => trunc(x) */
+				return build_unary(ir, NODE_TRUNC, to, x);
+			if (aop != NODE_TRUNC) /* narrower: re-extend directly */
+				return build_unary(ir, aop, to, x);
+		}
+		return IR_NONE;
+	case NODE_SEXT:
+	case NODE_ZEXT:
+		if (aop == NODE_ZEXT || (aop == NODE_SEXT && op == NODE_SEXT)) /* ext(ext(x)): the inner kind wins */
+			return build_unary(ir, aop, to, ir_in(ir, a, 0));
+		if (aop == NODE_TRUNC && (ops[op_of(ir, ir_in(ir, a, 0))].flags & OP_COMPARE)) {
+			/* ext(trunc(a < b)): a comparison is 0 or 1, the round trip is a no-op */
+			ir_ref x = ir_in(ir, a, 0);
+			struct ctype xt = ir_type(ir, x);
+			if (ctype_eq(xt, to))
+				return x;
+			return build_unary(ir, xt.bits < to.bits ? NODE_ZEXT : NODE_TRUNC, to, x);
+		}
+		return IR_NONE;
+	case NODE_FPTRUNC:
+		if (aop == NODE_FPEXT && ctype_eq(ir_type(ir, ir_in(ir, a, 0)), to)) /* exact round trip */
+			return ir_in(ir, a, 0);
+		return IR_NONE;
 	default:
+		(void)at;
 		return IR_NONE;
 	}
 }
 
-static ir_ref build_unary(struct ir *ir, enum ir_op op, ir_ref a)
+static ir_ref build_unary(struct ir *ir, enum ir_op op, struct ctype result, ir_ref a)
 {
 	i64 v;
 
-	if (ir_is_const(ir, a) && ir_fold(op, const_value(ir, a), 0, &v)) {
+	if (ir_is_const(ir, a) && ir_fold(op, ir_type(ir, a), result, const_value(ir, a), 0, &v)) {
 		drop(ir, a);
-		return ir_const(ir, v);
+		return ir_const(ir, result, v);
 	}
 
-	ir_ref r = simplify_unary(ir, op, a);
+	ir_ref r = simplify_unary(ir, op, result, a);
 	if (r) {
 		drop(ir, a);
 		return r;
 	}
 
-	return value_node(ir, op, 1, a, IR_NONE);
+	return value_node(ir, op, 1, a, IR_NONE, result);
 }
 
-static bool commutative(enum ir_op op)
+/* Logical negation of an integer comparison, or NODE_DEAD if not invertible. */
+static enum ir_op invert_compare(enum ir_op op, bool *swap)
 {
-	return op == NODE_ADD || op == NODE_MUL;
+	*swap = false;
+	switch (op) {
+	case NODE_EQ: return NODE_NE;
+	case NODE_NE: return NODE_EQ;
+	case NODE_FEQ: return NODE_FNE; /* !(a == b) is exactly a != b, NaN included */
+	case NODE_FNE: return NODE_FEQ;
+	case NODE_SLT: *swap = true; return NODE_SLE; /* !(a < b) => b <= a */
+	case NODE_SLE: *swap = true; return NODE_SLT;
+	case NODE_ULT: *swap = true; return NODE_ULE;
+	case NODE_ULE: *swap = true; return NODE_ULT;
+	default: return NODE_DEAD; /* float <, <= are not invertible because of NaN */
+	}
 }
 
 /*
@@ -471,37 +807,39 @@ static bool commutative(enum ir_op op)
  * (for commutative ops a constant operand is always `b`).
  * Returns IR_NONE if no rule applies.
  */
-static ir_ref simplify_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b)
+static ir_ref simplify_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b, struct ctype t)
 {
-	bool bc = ir_is_const(ir, b);
+	bool bc = ir_is_const(ir, b) && is_int(ir, b);
 	i64 c = bc ? const_value(ir, b) : 0;
+	struct ctype at = ir_type(ir, a);
+	i64 v;
 
 	switch (op) {
 	case NODE_ADD:
 		if (bc && c == 0) /* x + 0 => x */
 			return a;
 		/* (x + c1) + c2 => x + (c1 + c2) */
-		if (bc && op_of(ir, a) == NODE_ADD && ir_is_const(ir, ir_in(ir, a, 1)))
-			return build_binary(ir, NODE_ADD, ir_in(ir, a, 0),
-				ir_const(ir, (i64)((u64)const_value(ir, ir_in(ir, a, 1)) + (u64)c)));
-		if (op_of(ir, b) == NODE_MINUS) /* x + (-y) => x - y */
+		if (bc && op_of(ir, a) == NODE_ADD && ir_is_const(ir, ir_in(ir, a, 1))
+				&& ir_fold(NODE_ADD, at, at, const_value(ir, ir_in(ir, a, 1)), c, &v))
+			return build_binary(ir, NODE_ADD, ir_in(ir, a, 0), ir_const(ir, at, v));
+		if (op_of(ir, b) == NODE_NEG) /* x + (-y) => x - y */
 			return build_binary(ir, NODE_SUB, a, ir_in(ir, b, 0));
+		if (op_of(ir, a) == NODE_NEG) /* (-x) + y => y - x */
+			return build_binary(ir, NODE_SUB, b, ir_in(ir, a, 0));
 		if (op_of(ir, a) == NODE_SUB && ir_in(ir, a, 1) == b) /* (x - y) + y => x */
 			return ir_in(ir, a, 0);
 		if (op_of(ir, b) == NODE_SUB && ir_in(ir, b, 1) == a) /* y + (x - y) => x */
 			return ir_in(ir, b, 0);
-		if (op_of(ir, a) == NODE_MINUS) /* (-x) + y => y - x */
-			return build_binary(ir, NODE_SUB, b, ir_in(ir, a, 0));
 		return IR_NONE;
 
 	case NODE_SUB:
 		if (a == b) /* x - x => 0 */
-			return ir_const(ir, 0);
+			return ir_const(ir, at, 0);
 		if (bc) /* x - c => x + (-c), so constants only ever meet in ADD */
-			return build_binary(ir, NODE_ADD, a, ir_const(ir, (i64)(0 - (u64)c)));
+			return build_binary(ir, NODE_ADD, a, ir_const(ir, at, (i64)(0 - (u64)c)));
 		if (is_const_value(ir, a, 0)) /* 0 - x => -x */
-			return build_unary(ir, NODE_MINUS, b);
-		if (op_of(ir, b) == NODE_MINUS) /* x - (-y) => x + y */
+			return build_unary(ir, NODE_NEG, at, b);
+		if (op_of(ir, b) == NODE_NEG) /* x - (-y) => x + y */
 			return build_binary(ir, NODE_ADD, a, ir_in(ir, b, 0));
 		if (op_of(ir, a) == NODE_ADD) {
 			if (ir_in(ir, a, 0) == b) /* (x + y) - x => y */
@@ -511,12 +849,12 @@ static ir_ref simplify_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b)
 		}
 		if (op_of(ir, b) == NODE_ADD) {
 			if (ir_in(ir, b, 0) == a) /* x - (x + y) => -y */
-				return build_unary(ir, NODE_MINUS, ir_in(ir, b, 1));
+				return build_unary(ir, NODE_NEG, at, ir_in(ir, b, 1));
 			if (ir_in(ir, b, 1) == a) /* y - (x + y) => -x */
-				return build_unary(ir, NODE_MINUS, ir_in(ir, b, 0));
+				return build_unary(ir, NODE_NEG, at, ir_in(ir, b, 0));
 		}
 		if (op_of(ir, a) == NODE_SUB && ir_in(ir, a, 0) == b) /* (x - y) - x => -y */
-			return build_unary(ir, NODE_MINUS, ir_in(ir, a, 1));
+			return build_unary(ir, NODE_NEG, at, ir_in(ir, a, 1));
 		return IR_NONE;
 
 	case NODE_MUL:
@@ -525,18 +863,92 @@ static ir_ref simplify_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b)
 		if (bc && c == 1) /* x * 1 => x */
 			return a;
 		if (bc && c == -1) /* x * -1 => -x */
-			return build_unary(ir, NODE_MINUS, a);
+			return build_unary(ir, NODE_NEG, at, a);
 		/* (x * c1) * c2 => x * (c1 * c2) */
-		if (bc && op_of(ir, a) == NODE_MUL && ir_is_const(ir, ir_in(ir, a, 1)))
-			return build_binary(ir, NODE_MUL, ir_in(ir, a, 0),
-				ir_const(ir, (i64)((u64)const_value(ir, ir_in(ir, a, 1)) * (u64)c)));
+		if (bc && op_of(ir, a) == NODE_MUL && ir_is_const(ir, ir_in(ir, a, 1))
+				&& ir_fold(NODE_MUL, at, at, const_value(ir, ir_in(ir, a, 1)), c, &v))
+			return build_binary(ir, NODE_MUL, ir_in(ir, a, 0), ir_const(ir, at, v));
 		return IR_NONE;
 
-	case NODE_DIV:
+	case NODE_SDIV:
 		if (bc && c == 1) /* x / 1 => x */
 			return a;
 		if (bc && c == -1) /* x / -1 => -x */
-			return build_unary(ir, NODE_MINUS, a);
+			return build_unary(ir, NODE_NEG, at, a);
+		return IR_NONE;
+	case NODE_UDIV:
+		if (bc && c == 1)
+			return a;
+		return IR_NONE;
+	case NODE_SMOD:
+		if (bc && (c == 1 || c == -1)) /* x % 1 => 0 */
+			return ir_const(ir, at, 0);
+		return IR_NONE;
+	case NODE_UMOD:
+		if (bc && c == 1)
+			return ir_const(ir, at, 0);
+		return IR_NONE;
+
+	case NODE_AND:
+		if (bc && c == 0) /* x & 0 => 0 */
+			return b;
+		if ((bc && c == -1) || a == b) /* x & ~0 => x, x & x => x */
+			return a;
+		return IR_NONE;
+	case NODE_OR:
+		if ((bc && c == 0) || a == b) /* x | 0 => x, x | x => x */
+			return a;
+		if (bc && c == -1) /* x | ~0 => ~0 */
+			return b;
+		return IR_NONE;
+	case NODE_XOR:
+		if (bc && c == 0)
+			return a;
+		if (a == b) /* x ^ x => 0 */
+			return ir_const(ir, at, 0);
+		if (bc && c == -1) /* x ^ ~0 => ~x */
+			return build_unary(ir, NODE_NOT, at, a);
+		return IR_NONE;
+	case NODE_SHL:
+	case NODE_SAR:
+	case NODE_SHR:
+		if ((bc && c == 0) || is_const_value(ir, a, 0)) /* x << 0 => x, 0 << x => 0 */
+			return a;
+		return IR_NONE;
+
+	case NODE_EQ:
+	case NODE_NE:
+		if (a == b && at.kind == IRT_INT) /* x == x => 1, x != x => 0 */
+			return ir_const(ir, t, op == NODE_EQ);
+		if (bc && c == 0 && (ops[op_of(ir, a)].flags & OP_COMPARE)) {
+			if (op == NODE_NE) /* (a < b) != 0 => a < b */
+				return a;
+			bool swap;
+			enum ir_op inv = invert_compare((enum ir_op)op_of(ir, a), &swap);
+			if (inv != NODE_DEAD) /* (a < b) == 0 => b <= a */
+				return swap ? build_binary(ir, inv, ir_in(ir, a, 1), ir_in(ir, a, 0))
+					    : build_binary(ir, inv, ir_in(ir, a, 0), ir_in(ir, a, 1));
+		}
+		return IR_NONE;
+	case NODE_SLT:
+	case NODE_ULT:
+		if (a == b) /* x < x => 0 */
+			return ir_const(ir, t, 0);
+		if (op == NODE_ULT && bc && c == 0) /* x <u 0 => 0 */
+			return ir_const(ir, t, 0);
+		return IR_NONE;
+	case NODE_SLE:
+	case NODE_ULE:
+		if (a == b) /* x <= x => 1 */
+			return ir_const(ir, t, 1);
+		if (op == NODE_ULE && is_const_value(ir, a, 0)) /* 0 <=u x => 1 */
+			return ir_const(ir, t, 1);
+		return IR_NONE;
+
+	case NODE_FMUL:
+	case NODE_FDIV:
+		if (is_const_double(ir, b, 1.0)) /* x * 1.0 => x, x / 1.0 => x (exact, NaN and -0 too) */
+			return a;
 		return IR_NONE;
 
 	default:
@@ -546,36 +958,38 @@ static ir_ref simplify_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b)
 
 static ir_ref build_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b)
 {
+	struct ctype from = ir_type(ir, a);
+	struct ctype t = ops[op].flags & OP_COMPARE ? IR_I32 : from;
 	i64 v;
 
 	/* Canonical operand order: constants right, otherwise lower ref first. */
-	if (commutative(op) && !ir_is_const(ir, b) && (ir_is_const(ir, a) || a > b)) {
-		ir_ref t = a;
+	if ((ops[op].flags & OP_COMMUTATIVE) && !ir_is_const(ir, b) && (ir_is_const(ir, a) || a > b)) {
+		ir_ref tmp = a;
 		a = b;
-		b = t;
+		b = tmp;
 	}
 
 	if (ir_is_const(ir, a) && ir_is_const(ir, b)
-			&& ir_fold(op, const_value(ir, a), const_value(ir, b), &v)) {
+			&& ir_fold(op, from, t, const_value(ir, a), const_value(ir, b), &v)) {
 		drop(ir, a);
 		drop(ir, b);
-		return ir_const(ir, v);
+		return ir_const(ir, t, v);
 	}
 
-	ir_ref r = simplify_binary(ir, op, a, b);
+	ir_ref r = simplify_binary(ir, op, a, b, t);
 	if (r) {
 		drop(ir, a);
 		drop(ir, b);
 		return r;
 	}
 
-	return value_node(ir, op, 2, a, b);
+	return value_node(ir, op, 2, a, b, t);
 }
 
-ir_ref ir_unary(struct ir *ir, enum ir_op op, ir_ref a)
+ir_ref ir_unary(struct ir *ir, enum ir_op op, struct ctype result, ir_ref a)
 {
 	u32 mark = ir->ngarbage;
-	return collect(ir, mark, build_unary(ir, op, a));
+	return collect(ir, mark, build_unary(ir, op, result, a));
 }
 
 ir_ref ir_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b)
@@ -584,13 +998,379 @@ ir_ref ir_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b)
 	return collect(ir, mark, build_binary(ir, op, a, b));
 }
 
+/* ---------------------------------------------------------------- */
+/* Control flow                                                     */
+/* ---------------------------------------------------------------- */
+
 ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref value)
 {
-	ir_ref r = node_new(ir, NODE_RETURN, value ? 2 : 1, type_void);
+	ir_ref r = node_new(ir, NODE_RETURN, value ? 2 : 1, type_ctrl);
 	set_input(ir, r, 0, ctrl);
 	if (value)
 		set_input(ir, r, 1, value);
+	add_input(ir, ir->stop, r);
 	return r;
+}
+
+ir_ref ir_if(struct ir *ir, ir_ref ctrl, ir_ref cond)
+{
+	ir_ref r = node_new(ir, NODE_IF, 2, type_tuple);
+	set_input(ir, r, 0, ctrl);
+	set_input(ir, r, 1, cond);
+	return r;
+}
+
+ir_ref ir_cproj(struct ir *ir, ir_ref if_node, u32 index)
+{
+	ir_ref r = node_new(ir, NODE_CPROJ, 1, type_ctrl);
+	set_input(ir, r, 0, if_node);
+	ir->nodes[r].u.in[1] = index;
+	return r;
+}
+
+ir_ref ir_region(struct ir *ir, u32 n, const ir_ref *ctrls)
+{
+	ir_ref r = node_new(ir, NODE_REGION, 0, type_ctrl);
+	ext_alloc(ir, r, n);
+	for (u32 i = 0; i < n; i++)
+		add_input(ir, r, ctrls[i]);
+	return r;
+}
+
+ir_ref ir_loop(struct ir *ir, ir_ref entry)
+{
+	ir_ref r = node_new(ir, NODE_LOOP, 0, type_ctrl);
+	ext_alloc(ir, r, 2);
+	add_input(ir, r, entry);
+	add_input(ir, r, IR_NONE); /* back edge, set when the body is done */
+	return r;
+}
+
+ir_ref ir_phi(struct ir *ir, ir_ref region, struct ctype t, u32 n, const ir_ref *values)
+{
+	ir_ref r = node_new(ir, NODE_PHI, 0, t);
+	ext_alloc(ir, r, n + 1);
+	add_input(ir, r, region);
+	for (u32 i = 0; i < n; i++)
+		add_input(ir, r, values[i]);
+	return r;
+}
+
+/* Delete input `i` of an IRF_EXT node, shifting the later ones down. */
+static void remove_input(struct ir *ir, ir_ref r, u32 i)
+{
+	struct ir_node *n = &ir->nodes[r];
+	ir_ref *ins = ir->ins + n->u.ext.off;
+	if (ins[i])
+		remove_use(ir, ins[i], r);
+	memmove(ins + i, ins + i + 1, (n->nin - i - 1) * sizeof(*ins));
+	n->nin -= 1;
+}
+
+void ir_region_remove_input(struct ir *ir, ir_ref region, u32 i)
+{
+	ir_ref stack[16];
+	ir_ref *phis = stack;
+	u32 nphis = 0;
+
+	/* Collect the Phis first: simplifying them edits the use list. */
+	struct ir_node *n = &ir->nodes[region];
+	for (u32 k = 0; k < n->nout; k++) {
+		ir_ref u = ir->uses[n->outoff + k];
+		if (u && ir->nodes[u].op == NODE_PHI && ir_in(ir, u, 0) == region) {
+			if (nphis == 16 && phis == stack) {
+				phis = xmalloc(n->nout * sizeof(*phis));
+				memcpy(phis, stack, sizeof(stack));
+			}
+			phis[nphis++] = u;
+		}
+	}
+	for (u32 k = 0; k < nphis; k++)
+		remove_input(ir, phis[k], i + 1);
+	remove_input(ir, region, i);
+	for (u32 k = 0; k < nphis; k++)
+		if (ir->nodes[phis[k]].op == NODE_PHI)
+			ir_phi_simplify(ir, phis[k]);
+	if (phis != stack)
+		free(phis);
+}
+
+ir_ref ir_phi_simplify(struct ir *ir, ir_ref phi)
+{
+	ir_ref unique = IR_NONE;
+	u32 nin = ir->nodes[phi].nin;
+
+	for (u32 i = 1; i < nin; i++) {
+		ir_ref v = ir_in(ir, phi, i);
+		if (v == IR_NONE)
+			return phi; /* incomplete */
+		if (v == phi)
+			continue;
+		if (unique && v != unique)
+			return phi;
+		unique = v;
+	}
+	if (!unique)
+		return phi;
+
+	ir_subsume(ir, phi, unique);
+	return unique;
+}
+
+static void remove_input(struct ir *ir, ir_ref r, u32 i);
+
+static bool is_control(const struct ir *ir, ir_ref r)
+{
+	u8 k = ir->nodes[r].type.kind;
+	return k == IRT_CTRL || k == IRT_TUPLE;
+}
+
+/* Delete a node unconditionally, detaching it from its inputs (which are queued for collection). */
+static void destroy(struct ir *ir, ir_ref r)
+{
+	struct ir_node *n = &ir->nodes[r];
+	if (gvn_eligible(n->op))
+		gvn_remove(ir, r);
+	u32 nin = n->op == NODE_PARAM || n->op == NODE_CPROJ ? 1 : n->nin;
+	for (u32 i = 0; i < nin; i++) {
+		ir_ref in = ir_in(ir, r, i);
+		if (in) {
+			*input_slot(ir, r, i) = IR_NONE;
+			remove_use(ir, in, r);
+			drop(ir, in);
+		}
+	}
+	n = &ir->nodes[r];
+	n->op = NODE_DEAD;
+	n->nin = 0;
+	n->flags = 0;
+	n->nout = 0;
+	n->u.next_free = ir->free_list;
+	ir->free_list = r;
+	ir->live -= 1;
+}
+
+void ir_prune_unreachable(struct ir *ir)
+{
+	/* Simplifying Phis below may create nodes (values, never control): only
+	 * the nodes that exist now are considered, and `reached` covers them. */
+	u32 count = ir->count;
+	u8 *reached = xcalloc(count, 1);
+	ir_ref *stack = xmalloc(count * sizeof(*stack));
+	u32 sp = 0;
+
+	/* Control reachable from Start (forward along control uses). */
+	reached[ir->start] = 1;
+	stack[sp++] = ir->start;
+	while (sp) {
+		ir_ref n = stack[--sp];
+		const struct ir_node *nd = &ir->nodes[n];
+		for (u32 k = 0; k < nd->nout; k++) {
+			ir_ref u = ir->uses[nd->outoff + k];
+			if (u && u < count && !reached[u] && is_control(ir, u) && ir->nodes[u].op != NODE_STOP) {
+				reached[u] = 1;
+				stack[sp++] = u;
+			}
+		}
+	}
+
+	/* Live merges lose their inputs from unreachable control. */
+	for (ir_ref r = 1; r < count; r++) {
+		u8 op = ir->nodes[r].op;
+		if (!reached[r] || (op != NODE_REGION && op != NODE_LOOP))
+			continue;
+		for (u32 i = ir->nodes[r].nin; i-- > 0;) {
+			ir_ref in = ir_in(ir, r, i);
+			if (in && !reached[in] && !(op == NODE_LOOP && i == 0))
+				ir_region_remove_input(ir, r, i);
+		}
+	}
+
+	/* Delete the unreachable control nodes and the Phis hanging off them. */
+	u32 mark = ir->ngarbage;
+	for (ir_ref r = 1; r < count; r++) {
+		struct ir_node *n = &ir->nodes[r];
+		if (n->op == NODE_DEAD || reached[r] || !is_control(ir, r) || n->op == NODE_STOP)
+			continue;
+		if (n->op == NODE_RETURN) {
+			const struct ir_node *stop = &ir->nodes[ir->stop];
+			for (u32 i = 0; i < stop->nin; i++) {
+				if (ir_in(ir, ir->stop, i) == r) {
+					remove_input(ir, ir->stop, i);
+					break;
+				}
+			}
+		}
+		for (u32 k = 0; k < ir->nodes[r].nout; k++) {
+			ir_ref u = ir->uses[ir->nodes[r].outoff + k];
+			if (u && ir->nodes[u].op == NODE_PHI)
+				drop(ir, u);
+		}
+	}
+	for (ir_ref r = 1; r < count; r++) {
+		u8 op = ir->nodes[r].op;
+		if (op != NODE_DEAD && !reached[r] && is_control(ir, r) && op != NODE_STOP)
+			destroy(ir, r);
+	}
+	/* Phis of deleted merges, then anything left without uses. */
+	for (u32 i = mark; i < ir->ngarbage; i++) {
+		ir_ref g = ir->garbage[i];
+		if (ir->nodes[g].op == NODE_PHI && ir_in(ir, g, 0) == IR_NONE)
+			destroy(ir, g);
+	}
+	for (u32 i = mark; i < ir->ngarbage; i++)
+		kill(ir, ir->garbage[i], IR_NONE);
+	ir->ngarbage = mark;
+
+	free(reached);
+	free(stack);
+}
+
+static bool has_phis(const struct ir *ir, ir_ref region)
+{
+	const struct ir_node *n = &ir->nodes[region];
+	for (u32 k = 0; k < n->nout; k++) {
+		ir_ref u = ir->uses[n->outoff + k];
+		if (u && ir->nodes[u].op == NODE_PHI)
+			return true;
+	}
+	return false;
+}
+
+/* Point every use of control node `old` at `ctrl`, then delete `old`. */
+static void replace_control(struct ir *ir, ir_ref old, ir_ref ctrl)
+{
+	while (ir->nodes[old].nout) {
+		struct ir_node *o = &ir->nodes[old];
+		ir_ref u = ir->uses[o->outoff + o->nout - 1];
+		for (u32 i = 0; i < ir->nodes[u].nin; i++)
+			if (ir_in(ir, u, i) == old)
+				set_input(ir, u, i, ctrl);
+	}
+	destroy(ir, old);
+}
+
+void ir_simplify_control(struct ir *ir)
+{
+	u32 mark = ir->ngarbage;
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (ir_ref r = 1; r < ir->count; r++) {
+			const struct ir_node *n = &ir->nodes[r];
+			if (n->op != NODE_REGION || has_phis(ir, r))
+				continue;
+			if (n->nin == 1 && ir_in(ir, r, 0)) {
+				/* A merge of a single path. */
+				replace_control(ir, r, ir_in(ir, r, 0));
+				changed = true;
+			} else if (n->nin == 2) {
+				/* An empty diamond: both projections of one If, nothing merged. */
+				ir_ref a = ir_in(ir, r, 0), b = ir_in(ir, r, 1);
+				if (!a || !b || ir->nodes[a].op != NODE_CPROJ || ir->nodes[b].op != NODE_CPROJ)
+					continue;
+				ir_ref iff = ir_in(ir, a, 0);
+				if (ir_in(ir, b, 0) != iff || ir->nodes[a].nout != 1 || ir->nodes[b].nout != 1)
+					continue;
+				replace_control(ir, r, ir_in(ir, iff, 0));
+				destroy(ir, a);
+				destroy(ir, b);
+				destroy(ir, iff);
+				changed = true;
+			}
+		}
+	}
+	for (u32 i = mark; i < ir->ngarbage; i++)
+		kill(ir, ir->garbage[i], IR_NONE);
+	ir->ngarbage = mark;
+}
+
+/* ---------------------------------------------------------------- */
+/* Replacement and re-optimization                                  */
+/* ---------------------------------------------------------------- */
+
+static void idealize(struct ir *ir, ir_ref u)
+{
+	struct ir_node *n = &ir->nodes[u];
+
+	if (n->op == NODE_PHI) {
+		ir_phi_simplify(ir, u);
+		return;
+	}
+	if (!gvn_eligible(n->op) || n->op == NODE_CONST || n->op == NODE_PARAM)
+		return;
+
+	ir_ref saved = ir->idealizing;
+	u32 mark = ir->ngarbage;
+	ir->idealizing = u;
+	ir_ref r = ops[n->op].flags & OP_UNARY
+		? build_unary(ir, (enum ir_op)n->op, n->type, n->u.in[0])
+		: build_binary(ir, (enum ir_op)n->op, n->u.in[0], n->u.in[1]);
+	ir->idealizing = saved;
+	r = collect(ir, mark, r);
+
+	if (r != u)
+		ir_subsume(ir, u, r);
+}
+
+void ir_subsume(struct ir *ir, ir_ref old, ir_ref replacement)
+{
+	ir_ref stack_users[16];
+	ir_ref *users = stack_users;
+	u32 nusers = 0, capusers = 16;
+
+	ir_keep(ir, replacement);
+
+	while (ir->nodes[old].nout) {
+		struct ir_node *o = &ir->nodes[old];
+		ir_ref u = ir->uses[o->outoff + o->nout - 1];
+
+		if (u == IR_NONE) { /* a pin: transfer it */
+			remove_use(ir, old, IR_NONE);
+			add_use(ir, replacement, IR_NONE);
+			continue;
+		}
+
+		/* The user's inputs (and so its GVN key) change: unhash it first. */
+		if (gvn_eligible(ir->nodes[u].op))
+			gvn_remove(ir, u);
+		for (u32 i = 0; i < ir->nodes[u].nin; i++)
+			if (ir_in(ir, u, i) == old)
+				set_input(ir, u, i, replacement);
+
+		if (nusers == capusers) {
+			capusers *= 2;
+			if (users == stack_users) {
+				users = xmalloc(capusers * sizeof(*users));
+				memcpy(users, stack_users, sizeof(stack_users));
+			} else {
+				users = xrealloc(users, capusers * sizeof(*users));
+			}
+		}
+		users[nusers++] = u;
+	}
+
+	if (ir->on_subsume)
+		ir->on_subsume(ir->on_subsume_ctx, old, replacement);
+	kill(ir, old, replacement);
+
+	/* Re-optimize the users with their new input (it may fold, simplify or merge). */
+	for (u32 i = 0; i < nusers; i++) {
+		ir_ref u = users[i];
+		if (ir->nodes[u].op == NODE_DEAD)
+			continue;
+		/* Still hashed under an old key if listed twice; make sure it is unhashed. */
+		if (gvn_eligible(ir->nodes[u].op))
+			gvn_remove(ir, u);
+		if (gvn_eligible(ir->nodes[u].op) && (ir->nodes[u].op == NODE_PARAM || ir->nodes[u].op == NODE_CONST))
+			gvn_insert(ir, u);
+		else if (gvn_eligible(ir->nodes[u].op) || ir->nodes[u].op == NODE_PHI)
+			idealize(ir, u);
+	}
+
+	if (users != stack_users)
+		free(users);
+	ir_unkeep(ir, replacement);
 }
 
 /* ---------------------------------------------------------------- */
@@ -626,14 +1406,9 @@ static void w_mem(struct writer *w, const char *s, usize n)
 /* String literals only: the length is known at compile time. */
 #define w_lit(w, s) w_mem((w), (s), sizeof(s) - 1)
 
-/* Format into the end of `tmp`; returns the start. */
-static char *fmt_u64(char *end, u64 u)
+static void w_str(struct writer *w, const char *s)
 {
-	do {
-		*--end = (char)('0' + u % 10);
-		u /= 10;
-	} while (u);
-	return end;
+	w_mem(w, s, strlen(s));
 }
 
 static char *fmt_u32(char *end, u32 u)
@@ -645,21 +1420,42 @@ static char *fmt_u32(char *end, u32 u)
 	return end;
 }
 
+static void w_u32(struct writer *w, u32 v)
+{
+	char tmp[10];
+	char *s = fmt_u32(tmp + sizeof(tmp), v);
+	w_mem(w, s, (usize)(tmp + sizeof(tmp) - s));
+}
+
 static void w_i64(struct writer *w, i64 v)
 {
 	char tmp[24];
-	char *s = fmt_u64(tmp + sizeof(tmp), v < 0 ? 0 - (u64)v : (u64)v);
+	char *end = tmp + sizeof(tmp), *s = end;
+	u64 u = v < 0 ? 0 - (u64)v : (u64)v;
+	do {
+		*--s = (char)('0' + u % 10);
+		u /= 10;
+	} while (u);
 	if (v < 0)
 		*--s = '-';
-	w_mem(w, s, (usize)(tmp + sizeof(tmp) - s));
+	w_mem(w, s, (usize)(end - s));
 }
 
 static void w_node(struct writer *w, ir_ref r)
 {
-	char tmp[10];
-	char *s = fmt_u32(tmp + sizeof(tmp), r);
 	w_mem(w, w->prefix, w->prefix_len);
-	w_mem(w, s, (usize)(tmp + sizeof(tmp) - s));
+	w_u32(w, r);
+}
+
+static void w_type(struct writer *w, struct ctype t)
+{
+	if (t.kind == IRT_INT)
+		w_lit(w, ":i");
+	else if (t.kind == IRT_FLOAT)
+		w_lit(w, ":f");
+	else
+		return;
+	w_u32(w, t.bits);
 }
 
 void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
@@ -676,7 +1472,7 @@ void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
 
 	for (ir_ref r = 1; r < ir->count; r++) {
 		const struct ir_node *n = &ir->nodes[r];
-		const char *label = NULL;
+		u32 nin = n->nin;
 
 		if (n->op == NODE_DEAD)
 			continue;
@@ -684,40 +1480,54 @@ void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
 		w_node(&w, r);
 		switch (n->op) {
 		case NODE_START:
-			w_lit(&w, " [shape=rect style=filled fillcolor=lemonchiffon1 label=\"Start\"]\n");
-			break;
+		case NODE_STOP:
 		case NODE_RETURN:
-			w_lit(&w, " [shape=rect style=filled fillcolor=lemonchiffon1 label=\"Return\"]\n");
+		case NODE_IF:
+		case NODE_REGION:
+		case NODE_LOOP:
+			w_lit(&w, " [shape=rect style=filled fillcolor=lemonchiffon1 label=\"");
+			w_str(&w, ops[n->op].name);
+			break;
+		case NODE_CPROJ:
+			w_lit(&w, " [shape=rect style=filled fillcolor=lemonchiffon1 label=\"");
+			if (n->u.in[1] == 0)
+				w_lit(&w, "True");
+			else
+				w_lit(&w, "False");
+			nin = 1;
 			break;
 		case NODE_PARAM:
 			w_lit(&w, " [shape=rect style=rounded label=\"Param ");
-			w_i64(&w, n->u.in[1]);
-			w_lit(&w, "\"]\n");
+			w_u32(&w, n->u.in[1]);
+			nin = 1;
 			break;
-		case NODE_CONST_INT:
+		case NODE_CONST:
 			w_lit(&w, " [shape=rect style=rounded label=\"#");
-			w_i64(&w, n->u.value);
-			w_lit(&w, "\"]\n");
+			if (n->type.kind == IRT_FLOAT) {
+				char fbuf[40];
+				snprintf(fbuf, sizeof(fbuf), "%.17g", ir_bits_double(n->u.value));
+				w_str(&w, fbuf);
+			} else {
+				w_i64(&w, n->u.value);
+			}
 			break;
-		case NODE_ADD: label = "+"; break;
-		case NODE_SUB: label = "-"; break;
-		case NODE_MUL: label = "*"; break;
-		case NODE_DIV: label = "/"; break;
-		case NODE_MINUS: label = "-"; break;
-		}
-
-		if (label) {
+		default:
 			w_lit(&w, " [shape=rect style=rounded label=\"");
-			w_mem(&w, label, 1);
-			w_lit(&w, "\"]\n");
+			w_str(&w, ops[n->op].name);
 		}
+		w_type(&w, n->type);
+		w_lit(&w, "\"]\n");
 
-		for (u8 i = 0; i < n->nin; i++) {
+		for (u32 i = 0; i < nin; i++) {
+			ir_ref in = ir_in(ir, r, i);
+			if (!in)
+				continue; /* unfilled placeholder */
 			w_node(&w, r);
 			w_lit(&w, " -> ");
-			w_node(&w, n->u.in[i]);
-			/* Input 0 of a control node is its control edge. */
-			if (i == 0 && n->op == NODE_RETURN)
+			w_node(&w, in);
+			/* Edges to control nodes are drawn red. */
+			u8 k = ir->nodes[in].type.kind;
+			if (k == IRT_CTRL || k == IRT_TUPLE)
 				w_lit(&w, " [color=red]\n");
 			else
 				w_lit(&w, "\n");

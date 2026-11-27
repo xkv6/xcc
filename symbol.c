@@ -66,7 +66,7 @@ u32 symbols_intern(struct symbols *s, u32 offset, u32 length)
 		s->syms = xrealloc(s->syms, s->cap * sizeof(*s->syms));
 	}
 	u32 id = s->count++;
-	s->syms[id] = (struct symbol) { offset, length, hash, -1 };
+	s->syms[id] = (struct symbol) { offset, length, hash, -1, -1 };
 
 	/* Keep the load factor under 1/2. */
 	if (s->count * 2 > s->table_cap) {

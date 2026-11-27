@@ -1,4 +1,9 @@
-error:1:25: unclosed string literal.
-error:2:1: expected expression.
-error:2:1: expected `}`.
+tests/cases/err_unclosed_string.c:1:25: error: missing terminating '"' character
+    1 | int main(void) { return "abc\" }
+      |                         ^
+tests/cases/err_unclosed_string.c:2:1: error: expected expression at end of input
+tests/cases/err_unclosed_string.c:2:1: error: expected '}' at end of input
+tests/cases/err_unclosed_string.c:1:16: note: to match this '{'
+    1 | int main(void) { return "abc\" }
+      |                ^
 exit: 1

@@ -1,0 +1,4 @@
+tests/cases/diag_unknown_type.c:3:2: error: unknown type name 'foo'
+    3 | 	foo x = 1;
+      | 	^~~
+exit: 1

@@ -1,5 +1,13 @@
-error:3:4: expression is not assignable.
-error:4:10: expression is not assignable.
-error:5:2: expression is not assignable.
-error:6:5: expression is not assignable.
+tests/cases/err_not_assignable.c:3:2: error: expression is not assignable
+    3 | 	3 = 4;
+      | 	^
+tests/cases/err_not_assignable.c:4:2: error: expression is not assignable
+    4 | 	(a + 1) = 2;
+      | 	^~~~~~~
+tests/cases/err_not_assignable.c:5:4: error: expression is not assignable
+    5 | 	++3;
+      | 	  ^
+tests/cases/err_not_assignable.c:6:2: error: expression is not assignable
+    6 | 	a++++;
+      | 	^~~
 exit: 1

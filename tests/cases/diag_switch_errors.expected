@@ -1,0 +1,22 @@
+tests/cases/diag_switch_errors.c:3:10: error: statement requires expression of integer type ('double' invalid)
+    3 | 	switch (d) { }
+      | 	        ^
+tests/cases/diag_switch_errors.c:6:7: error: duplicate case value '1'
+    6 | 	case 1: return 2;
+      | 	     ^
+tests/cases/diag_switch_errors.c:5:7: note: previous case defined here
+    5 | 	case 1: return 1;
+      | 	     ^
+tests/cases/diag_switch_errors.c:7:7: error: case value is not an integer constant expression
+    7 | 	case x: return 3;
+      | 	     ^
+tests/cases/diag_switch_errors.c:9:2: error: multiple default labels in one switch
+    9 | 	default: return 5;
+      | 	^~~~~~~
+tests/cases/diag_switch_errors.c:8:2: note: previous case defined here
+    8 | 	default: return 4;
+      | 	^~~~~~~
+tests/cases/diag_switch_errors.c:11:2: error: 'case' statement not in switch statement
+   11 | 	case 9: return 0;
+      | 	^~~~
+exit: 1

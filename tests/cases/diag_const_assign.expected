@@ -1,0 +1,13 @@
+tests/cases/diag_const_assign.c:4:2: error: cannot assign to variable 'k' with const-qualified type 'const int'
+    4 | 	k = 2;
+      | 	^
+tests/cases/diag_const_assign.c:3:12: note: variable 'k' declared const here
+    3 | 	const int k = 1;
+      | 	          ^
+tests/cases/diag_const_assign.c:5:2: error: cannot assign to variable 'k' with const-qualified type 'const int'
+    5 | 	k++;
+      | 	^
+tests/cases/diag_const_assign.c:3:12: note: variable 'k' declared const here
+    3 | 	const int k = 1;
+      | 	          ^
+exit: 1

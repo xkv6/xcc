@@ -1,0 +1,7 @@
+tests/cases/diag_missing_semicolon.c:3:11: error: expected ';' at end of declaration
+    3 | 	int y = x
+      | 	         ^
+tests/cases/diag_missing_semicolon.c:4:10: error: expected ';' after return statement
+    4 | 	return y
+      | 	        ^
+exit: 1

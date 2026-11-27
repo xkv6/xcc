@@ -1,2 +1,4 @@
-error:1:15: non-void function should return a value.
+tests/cases/err_int_returns_nothing.c:1:15: error: non-void function 'f' should return a value
+    1 | int f(void) { return; }
+      |               ^~~~~~
 exit: 1

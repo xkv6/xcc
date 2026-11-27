@@ -1,3 +1,7 @@
-error:1:27: unexpected character.
-error:1:29: expected `;`.
+tests/cases/err_bad_char.c:1:27: error: unexpected character '@'
+    1 | int main(void) { return 1 @ 2; }
+      |                           ^
+tests/cases/err_bad_char.c:1:26: error: expected ';' after return statement
+    1 | int main(void) { return 1 @ 2; }
+      |                          ^
 exit: 1

@@ -1,3 +1,8 @@
-error:1:28: unterminated comment.
-error:2:1: expected `}`.
+tests/cases/err_unterminated_comment.c:1:28: error: unterminated /* comment
+    1 | int main(void) { return 4; /* open }
+      |                            ^
+tests/cases/err_unterminated_comment.c:2:1: error: expected '}' at end of input
+tests/cases/err_unterminated_comment.c:1:16: note: to match this '{'
+    1 | int main(void) { return 4; /* open }
+      |                ^
 exit: 1

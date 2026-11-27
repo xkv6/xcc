@@ -1,0 +1,30 @@
+tests/cases/diag_conversion_warnings.c:3:11: warning: implicit conversion from 'int' to 'char' changes value from 300 to 44
+    3 | 	char c = 300;
+      | 	         ^~~
+tests/cases/diag_conversion_warnings.c:4:20: warning: implicit conversion from 'int' to 'unsigned char' changes value from -1 to 255
+    4 | 	unsigned char u = -1;
+      | 	                  ^~
+tests/cases/diag_conversion_warnings.c:5:10: warning: implicit conversion from 'double' to 'int' changes value from 3.7 to 3
+    5 | 	int i = 3.7;
+      | 	        ^~~
+tests/cases/diag_conversion_warnings.c:6:12: warning: implicit conversion from 'int' to 'short' changes value from 70000 to 4464
+    6 | 	short s = 70000;
+      | 	          ^~~~~
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+subgraph cluster_0 {
+label="f";
+f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_4 [color=red]
+f0_3 [shape=rect style=rounded label="#4766:i32"]
+f0_4 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_4 -> f0_1 [color=red]
+f0_4 -> f0_3
+}
+}
+exit: 0

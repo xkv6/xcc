@@ -1,2 +1,4 @@
-error:1:25: use of undeclared identifier `y`.
+tests/cases/err_undeclared.c:1:25: error: use of undeclared identifier 'y'
+    1 | int main(void) { return y; }
+      |                         ^
 exit: 1

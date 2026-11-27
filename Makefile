@@ -5,6 +5,8 @@ SRC:=xcc.c\
      lexer.c\
      parser.c\
      symbol.c\
+     types.c\
+     diag.c\
      ir.c
 
 OBJ:=$(SRC:.c=.o)

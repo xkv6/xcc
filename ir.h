@@ -16,9 +16,10 @@
  * across a call that can create nodes; keep the `ir_ref`.
  *
  * Def-use edges (outputs) are stored in a shared pool of refs;
- * each node owns a [outoff, outoff + outcap) slice of it.
- * Dead nodes go on a free list and are recycled (together with
- * their use slice) by the next node created.
+ * each node owns a [outoff, outoff + outcap) slice of it. Nodes
+ * with up to two fixed inputs store them inline; variable-arity
+ * nodes (Region, Loop, Phi, Stop) keep theirs in a shared input
+ * pool (IRF_EXT). Dead nodes go on a free list and are recycled.
  *
  * Pure value nodes are hash-consed (global value numbering): asking
  * for a node that already exists returns the existing one. A node
@@ -26,48 +27,97 @@
  * holds a ref while building more nodes must pin it with
  * ir_keep()/ir_unkeep(): a ref passed to a constructor is consumed,
  * and the constructor deletes operands that end up with no uses.
+ *
+ * Control flow: Start produces the initial control; If splits it
+ * into two CProj (true/false); Region and Loop merge control and
+ * Phi merges values (input 0 is the Region/Loop, input i the value
+ * arriving along the Region's input i - 1); Return ends a path; Stop
+ * collects all Returns.
+ *
+ * Values are typed by their machine representation (struct ctype):
+ * integers of 8/16/32/64 bits (signedness lives in the operations:
+ * SDIV/UDIV, SLT/ULT, SAR/SHR, SEXT/ZEXT, ...) and floats of 32/64
+ * bits. Integer constants are stored sign-extended from their width;
+ * float constants as the bits of a double (rounded to float for f32).
  */
 typedef u32 ir_ref;
 #define IR_NONE 0
 
-enum type_kind {
-	TYPE_VOID,
-	TYPE_INT,
-	TYPE_CONST_INT,
+enum ir_type_kind {
+	IRT_NONE,  /* no value (void) */
+	IRT_CTRL,  /* control */
+	IRT_TUPLE, /* Start, If: projected by Param/CProj */
+	IRT_INT,
+	IRT_FLOAT,
 };
 
 struct ctype {
-	u8 kind; /* enum type_kind */
-	/* Size of the integer in bits */
+	u8 kind; /* enum ir_type_kind */
 	u8 bits;
 };
 
+#define IR_I8  ((struct ctype) { IRT_INT, 8 })
+#define IR_I16 ((struct ctype) { IRT_INT, 16 })
+#define IR_I32 ((struct ctype) { IRT_INT, 32 })
+#define IR_I64 ((struct ctype) { IRT_INT, 64 })
+#define IR_F32 ((struct ctype) { IRT_FLOAT, 32 })
+#define IR_F64 ((struct ctype) { IRT_FLOAT, 64 })
+
+static inline bool ctype_eq(struct ctype a, struct ctype b)
+{
+	return a.kind == b.kind && a.bits == b.bits;
+}
+
 enum ir_op {
 	NODE_DEAD,
+	/* control */
 	NODE_START,
+	NODE_STOP,
 	NODE_RETURN,
-	NODE_PARAM, /* projection of Start: in[0] = Start, u.in[1] = index (not an edge) */
-	NODE_CONST_INT,
-	NODE_ADD,
-	NODE_SUB,
-	NODE_MUL,
-	NODE_DIV,
-	NODE_MINUS,
+	NODE_IF,
+	NODE_CPROJ,   /* in[0] = If; u.in[1] = 0 (true) or 1 (false), not an edge */
+	NODE_REGION,
+	NODE_LOOP,    /* in[0] = entry, in[1] = back edge */
+	/* values */
+	NODE_PARAM,   /* in[0] = Start; u.in[1] = index, not an edge */
+	NODE_PHI,
+	NODE_CONST,
+	NODE_ADD, NODE_SUB, NODE_MUL, NODE_SDIV, NODE_UDIV, NODE_SMOD, NODE_UMOD,
+	NODE_AND, NODE_OR, NODE_XOR, NODE_SHL, NODE_SAR, NODE_SHR,
+	NODE_NEG, NODE_NOT,
+	NODE_FADD, NODE_FSUB, NODE_FMUL, NODE_FDIV, NODE_FNEG,
+	/* comparisons: result is i32 0 or 1 */
+	NODE_EQ, NODE_NE, NODE_SLT, NODE_SLE, NODE_ULT, NODE_ULE,
+	NODE_FEQ, NODE_FNE, NODE_FLT, NODE_FLE,
+	/* conversions */
+	NODE_TRUNC, NODE_SEXT, NODE_ZEXT,
+	NODE_SITOFP, NODE_UITOFP, NODE_FPTOSI, NODE_FPTOUI, NODE_FPEXT, NODE_FPTRUNC,
+	NODE_COUNT,
 };
 
 /* Maximum number of inputs stored inline in a node. */
 #define IR_MAX_INPUTS 2
 
+enum {
+	IRF_EXT = 1, /* inputs live in ir->ins[u.ext.off ..] */
+};
+
 struct ir_node {
 	u8 op; /* enum ir_op */
-	u8 nin;
+	u8 flags;
 	struct ctype type;
+	u16 nin;
+	u8 out_log2; /* use slice capacity: 0, or 1 << (out_log2 - 1) */
+	u8 pad;
 	u32 nout;
-	u32 outcap;
 	u32 outoff;
 	union {
 		ir_ref in[IR_MAX_INPUTS];
-		i64 value;        /* NODE_CONST_INT */
+		i64 value;        /* NODE_CONST */
+		struct {
+			u32 off;
+			u32 cap;
+		} ext;            /* IRF_EXT */
 		ir_ref next_free; /* NODE_DEAD */
 	} u;
 };
@@ -77,8 +127,11 @@ struct ir {
 	u32 count, cap;
 	ir_ref *uses;
 	u32 nuses, usecap;
+	ir_ref *ins;      /* input pool for IRF_EXT nodes */
+	u32 nins, inscap;
 	ir_ref free_list;
 	u32 live;
+	ir_ref start, stop;
 	/* GVN table: linear probing, IR_NONE = empty slot. */
 	ir_ref *gvn;
 	u32 gvn_cap, gvn_used;
@@ -86,12 +139,20 @@ struct ir {
 	/* Nodes dropped by the constructor in progress (see drop()/collect()). */
 	ir_ref *garbage;
 	u32 ngarbage, garbagecap;
+	/* Node being re-optimized in place by ir_subsume() (see value_node()). */
+	ir_ref idealizing;
+	/* Called by ir_subsume() before `old` is deleted, so that holders of
+	 * plain refs (the parser's variable bindings) can follow the move. */
+	void (*on_subsume)(void *ctx, ir_ref old, ir_ref replacement);
+	void *on_subsume_ctx;
 };
 
 void ir_init(struct ir *ir);
 /* Empty the graph for the next function, keeping all allocated memory. */
 void ir_reset(struct ir *ir);
 void ir_free(struct ir *ir);
+
+const char *ir_op_name(enum ir_op op);
 
 static inline struct ir_node *ir_node(const struct ir *ir, ir_ref r)
 {
@@ -100,7 +161,8 @@ static inline struct ir_node *ir_node(const struct ir *ir, ir_ref r)
 
 static inline ir_ref ir_in(const struct ir *ir, ir_ref r, u32 i)
 {
-	return ir->nodes[r].u.in[i];
+	const struct ir_node *n = &ir->nodes[r];
+	return n->flags & IRF_EXT ? ir->ins[n->u.ext.off + i] : n->u.in[i];
 }
 
 static inline ir_ref ir_out(const struct ir *ir, ir_ref r, u32 i)
@@ -110,28 +172,60 @@ static inline ir_ref ir_out(const struct ir *ir, ir_ref r, u32 i)
 
 static inline bool ir_is_const(const struct ir *ir, ir_ref r)
 {
-	return ir->nodes[r].op == NODE_CONST_INT;
+	return ir->nodes[r].op == NODE_CONST;
 }
 
+static inline struct ctype ir_type(const struct ir *ir, ir_ref r)
+{
+	return ir->nodes[r].type;
+}
+
+/* Normalize a constant to its type (sign-extend integers, round f32). */
+i64 ir_normalize(struct ctype t, i64 v);
+i64 ir_double_bits(double d);
+double ir_bits_double(i64 bits);
+
 /*
- * Constant folding of `x op y` (y is ignored for unary ops).
- * Arithmetic wraps (done on u64), so folding never invokes undefined
- * behaviour in the compiler. Returns false when the operation must
- * not be folded (e.g. division by zero).
+ * Constant folding of `x op y` (y ignored for unary ops and
+ * conversions); `from` is the operand type, `to` the result type.
+ * Integer arithmetic wraps; returns false when the operation must not
+ * be folded because it is undefined (division by zero, INT_MIN / -1,
+ * out-of-range shifts and float-to-int conversions).
  */
-bool ir_fold(enum ir_op op, i64 x, i64 y, i64 *out);
+bool ir_fold(enum ir_op op, struct ctype from, struct ctype to, i64 x, i64 y, i64 *out);
 
 /*
  * Node constructors. They run peephole optimizations (constant
- * folding) before allocating, and may return an existing node.
+ * folding, algebraic simplification, GVN) before allocating, and
+ * may return an existing node.
  */
-ir_ref ir_start(struct ir *ir);
-ir_ref ir_param(struct ir *ir, ir_ref start, u32 index);
-ir_ref ir_const(struct ir *ir, i64 value);
-ir_ref ir_unary(struct ir *ir, enum ir_op op, ir_ref a);
+ir_ref ir_start(struct ir *ir);              /* also creates Stop */
+ir_ref ir_param(struct ir *ir, struct ctype t, u32 index);
+ir_ref ir_const(struct ir *ir, struct ctype t, i64 value);
+ir_ref ir_unary(struct ir *ir, enum ir_op op, struct ctype result, ir_ref a);
 ir_ref ir_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b);
-/* `value` may be IR_NONE (void function). */
-ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref value);
+ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref value); /* value may be IR_NONE */
+
+ir_ref ir_if(struct ir *ir, ir_ref ctrl, ir_ref cond);
+ir_ref ir_cproj(struct ir *ir, ir_ref if_node, u32 index);  /* 0 = true, 1 = false */
+/* Inputs may be IR_NONE placeholders, filled later with ir_set_input(). */
+ir_ref ir_region(struct ir *ir, u32 n, const ir_ref *ctrls);
+ir_ref ir_loop(struct ir *ir, ir_ref entry);
+ir_ref ir_phi(struct ir *ir, ir_ref region, struct ctype t, u32 n, const ir_ref *values);
+void ir_set_input(struct ir *ir, ir_ref r, u32 i, ir_ref def);
+/* Remove the (dead) control input `i` of a Region, and the matching input of its Phis. */
+void ir_region_remove_input(struct ir *ir, ir_ref region, u32 i);
+/* If `phi` merges a single value (ignoring itself), replace it by that value. */
+ir_ref ir_phi_simplify(struct ir *ir, ir_ref phi);
+
+/* Delete control not reachable from Start (and the Phis and values only it used). */
+void ir_prune_unreachable(struct ir *ir);
+
+/* Remove merges of a single path and empty if/else diamonds. */
+void ir_simplify_control(struct ir *ir);
+
+/* Replace every use of `old` by `replacement`, re-optimize the users, delete `old`. */
+void ir_subsume(struct ir *ir, ir_ref old, ir_ref replacement);
 
 /* Delete `r` if it has no uses, then any inputs left without uses. */
 void ir_kill_if_unused(struct ir *ir, ir_ref r);

@@ -1,0 +1,27 @@
+tests/cases/diag_overflow.c:3:10: warning: overflow in expression; result is -2147483648 with type 'int'
+    3 | 	int a = 2147483647 + 1;
+      | 	        ^~~~~~~~~~~~~~
+tests/cases/diag_overflow.c:4:11: warning: overflow in expression; result is -2 with type 'long'
+    4 | 	long b = 9223372036854775807L * 2;
+      | 	         ^~~~~~~~~~~~~~~~~~~~~~~~
+tests/cases/diag_overflow.c:6:9: warning: implicit conversion from 'long' to 'int' changes value from -2147483650 to 2147483646
+    6 | 	return a + b + c;
+      | 	       ^~~~~~~~~
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+subgraph cluster_0 {
+label="f";
+f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_4 [color=red]
+f0_3 [shape=rect style=rounded label="#2147483646:i32"]
+f0_4 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_4 -> f0_1 [color=red]
+f0_4 -> f0_3
+}
+}
+exit: 0

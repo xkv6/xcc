@@ -1,0 +1,10 @@
+tests/cases/diag_invalid_operands.c:3:9: error: invalid operands to binary expression ('double' and 'int')
+    3 | 	return d % 2 + (d << 1) + ~d;
+      | 	       ^~~~~
+tests/cases/diag_invalid_operands.c:3:18: error: invalid operands to binary expression ('double' and 'int')
+    3 | 	return d % 2 + (d << 1) + ~d;
+      | 	                ^~~~~~
+tests/cases/diag_invalid_operands.c:3:28: error: invalid argument type 'double' to unary expression
+    3 | 	return d % 2 + (d << 1) + ~d;
+      | 	                          ^~
+exit: 1

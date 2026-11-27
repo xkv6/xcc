@@ -1,2 +1,7 @@
-error:1:31: expected `)`.
+tests/cases/err_unclosed_paren.c:1:31: error: expected ')'
+    1 | int main(void) { return (1 + 2; }
+      |                               ^
+tests/cases/err_unclosed_paren.c:1:25: note: to match this '('
+    1 | int main(void) { return (1 + 2; }
+      |                         ^
 exit: 1

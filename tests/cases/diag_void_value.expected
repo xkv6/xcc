@@ -1,0 +1,7 @@
+tests/cases/diag_void_value.c:5:10: error: initializing 'int' with an expression of incompatible type 'void'
+    5 | 	int x = (void)0;
+      | 	        ^~~~~~~
+tests/cases/diag_void_value.c:6:9: error: returning 'void' from a function with incompatible result type 'int'
+    6 | 	return (void)1;
+      | 	       ^~~~~~~
+exit: 1

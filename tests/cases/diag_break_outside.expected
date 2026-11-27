@@ -1,0 +1,7 @@
+tests/cases/diag_break_outside.c:3:2: error: 'break' statement not in loop or switch statement
+    3 | 	break;
+      | 	^~~~~
+tests/cases/diag_break_outside.c:4:2: error: 'continue' statement not in loop statement
+    4 | 	continue;
+      | 	^~~~~~~~
+exit: 1

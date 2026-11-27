@@ -1,0 +1,161 @@
+#ifndef TYPES_H
+#define TYPES_H
+
+#include "utils.h"
+#include "ir.h"
+
+/*
+ * C types (LP64 data model: char 8, short 16, int 32, long 64,
+ * long long 64 bits; plain char is signed).
+ *
+ * Types are referenced by a 32-bit `type_id`. The unqualified
+ * builtin types have fixed ids equal to their kind; qualified and
+ * function types are interned (structurally identical types share
+ * one id, so type equality is an integer comparison); enums are
+ * nominal (each definition is a distinct type).
+ */
+typedef u32 type_id;
+
+enum type_kind {
+	TY_VOID,
+	TY_BOOL,
+	TY_CHAR,
+	TY_SCHAR,
+	TY_UCHAR,
+	TY_SHORT,
+	TY_USHORT,
+	TY_INT,
+	TY_UINT,
+	TY_LONG,
+	TY_ULONG,
+	TY_LLONG,
+	TY_ULLONG,
+	TY_FLOAT,
+	TY_DOUBLE,
+	TY_LDOUBLE,
+	TY_BUILTIN_COUNT,
+	TY_ENUM = TY_BUILTIN_COUNT,
+	TY_FUNCTION,
+};
+
+enum {
+	Q_CONST = 1,
+	Q_VOLATILE = 2,
+	Q_RESTRICT = 4,
+};
+
+enum {
+	TF_COMPLETE = 1,
+	TF_VARIADIC = 2,
+	TF_PROTOTYPED = 4,
+};
+
+/* Classification bits, precomputed per type so that queries are a load. */
+enum {
+	TC_INTEGER = 1, /* incl. _Bool, char and enums */
+	TC_FLOAT = 2,
+	TC_SIGNED = 4,
+};
+
+struct type {
+	u8 kind;
+	u8 quals;
+	u8 flags;
+	u32 size;
+	u32 align;
+	type_id unqual;   /* the unqualified version (itself if unqualified) */
+	type_id base;     /* function: return type; enum: underlying integer type */
+	u32 nparams;      /* function */
+	u32 params;       /* function: index of the parameter types in `types.params` */
+	u32 name_offset;  /* enum: tag name in the source (length 0 if anonymous) */
+	u32 name_length;
+	/* Cached properties (same for all qualified versions of a type): */
+	u8 cls;           /* TC_* */
+	struct ctype ir;  /* machine representation */
+	type_id promoted; /* after the integer promotions, unqualified */
+};
+
+struct types {
+	struct type *t;
+	u32 count, cap;
+	type_id *params;
+	u32 nparams, paramcap;
+	u32 *table; /* interning hash table: id + 1, 0 = empty */
+	u32 table_cap;
+	const char *source; /* for enum tag names */
+};
+
+void types_init(struct types *ts, const char *source);
+void types_free(struct types *ts);
+
+static inline const struct type *type_get(const struct types *ts, type_id id)
+{
+	return &ts->t[id];
+}
+
+static inline enum type_kind type_kind(const struct types *ts, type_id id)
+{
+	return (enum type_kind)ts->t[id].kind;
+}
+
+type_id type_qualified(struct types *ts, type_id id, u8 quals);
+static inline type_id type_unqualified(const struct types *ts, type_id id)
+{
+	return ts->t[id].unqual;
+}
+type_id type_function(struct types *ts, type_id ret, u32 nparams, const type_id *params, u8 flags);
+type_id type_enum(struct types *ts, u32 name_offset, u32 name_length);
+void type_enum_complete(struct types *ts, type_id e, type_id underlying);
+
+static inline bool type_is_integer(const struct types *ts, type_id id)
+{
+	return ts->t[id].cls & TC_INTEGER;
+}
+
+static inline bool type_is_float(const struct types *ts, type_id id)
+{
+	return ts->t[id].cls & TC_FLOAT;
+}
+
+static inline bool type_is_arith(const struct types *ts, type_id id)
+{
+	return ts->t[id].cls & (TC_INTEGER | TC_FLOAT);
+}
+
+static inline bool type_is_scalar(const struct types *ts, type_id id)
+{
+	return type_is_arith(ts, id);
+}
+
+/* Integer types only. */
+static inline bool type_is_signed(const struct types *ts, type_id id)
+{
+	return ts->t[id].cls & TC_SIGNED;
+}
+
+static inline bool type_is_complete(const struct types *ts, type_id id)
+{
+	return ts->t[id].flags & TF_COMPLETE;
+}
+
+/* Integer promotions (C11 6.3.1.1p2); other types are returned unchanged (unqualified). */
+static inline type_id type_promote(const struct types *ts, type_id id)
+{
+	return ts->t[id].promoted;
+}
+
+/* Usual arithmetic conversions (C11 6.3.1.8): the common real type. */
+type_id type_usual_arith(const struct types *ts, type_id a, type_id b);
+/* Compatible types (C11 6.2.7), ignoring nothing: qualifiers must match. */
+bool type_compatible(const struct types *ts, type_id a, type_id b);
+
+/* Machine representation in the IR. */
+static inline struct ctype type_ir(const struct types *ts, type_id id)
+{
+	return ts->t[id].ir;
+}
+
+/* Human-readable spelling for diagnostics, e.g. "const unsigned long". */
+const char *type_name(const struct types *ts, type_id id, char *buf, usize size);
+
+#endif

@@ -7,22 +7,24 @@ concentrate="true";
 subgraph cluster_0 {
 label="f";
 f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
-f0_2 [shape=rect style=rounded label="Param 0"]
-f0_2 -> f0_1
-f0_3 [shape=rect style=rounded label="#1"]
-f0_4 [shape=rect style=rounded label="+"]
-f0_4 -> f0_2
-f0_4 -> f0_3
-f0_5 [shape=rect style=rounded label="#2"]
-f0_6 [shape=rect style=rounded label="*"]
-f0_6 -> f0_4
-f0_6 -> f0_5
-f0_7 [shape=rect style=rounded label="-"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_9 [color=red]
+f0_3 [shape=rect style=rounded label="Param 0:i32"]
+f0_3 -> f0_1 [color=red]
+f0_4 [shape=rect style=rounded label="#1:i32"]
+f0_5 [shape=rect style=rounded label="+:i32"]
+f0_5 -> f0_3
+f0_5 -> f0_4
+f0_6 [shape=rect style=rounded label="#2:i32"]
+f0_7 [shape=rect style=rounded label="*:i32"]
+f0_7 -> f0_5
 f0_7 -> f0_6
-f0_7 -> f0_4
-f0_8 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f0_8 -> f0_1 [color=red]
+f0_8 [shape=rect style=rounded label="-:i32"]
 f0_8 -> f0_7
+f0_8 -> f0_5
+f0_9 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_9 -> f0_1 [color=red]
+f0_9 -> f0_8
 }
 }
 exit: 0

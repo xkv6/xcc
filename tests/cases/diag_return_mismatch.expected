@@ -1,0 +1,10 @@
+tests/cases/diag_return_mismatch.c:1:23: error: void function 'v' should not return a value
+    1 | void v(void) { return 1; }
+      |                       ^
+tests/cases/diag_return_mismatch.c:2:15: error: non-void function 'i' should return a value
+    2 | int i(void) { return; }
+      |               ^~~~~~
+tests/cases/diag_return_mismatch.c:3:22: error: function calls are not supported yet
+    3 | int m(void) { return v(); }
+      |                      ^
+exit: 1

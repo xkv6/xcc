@@ -1,3 +1,6 @@
+tests/cases/div_minus_one.c:1:25: warning: implicit conversion from 'long' to 'int' changes value from -9223372036854775806 to 2
+    1 | int main(void) { return -9223372036854775807 - 1 / -1; }
+      |                         ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 digraph D {
 bgcolor="white";
 splines=polyline;
@@ -7,10 +10,12 @@ concentrate="true";
 subgraph cluster_0 {
 label="main";
 f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
-f0_2 [shape=rect style=rounded label="#-9223372036854775806"]
-f0_3 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f0_3 -> f0_1 [color=red]
-f0_3 -> f0_2
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_4 [color=red]
+f0_3 [shape=rect style=rounded label="#2:i32"]
+f0_4 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_4 -> f0_1 [color=red]
+f0_4 -> f0_3
 }
 }
 exit: 0

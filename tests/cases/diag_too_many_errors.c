@@ -1,0 +1,29 @@
+int f(void)
+{
+	undeclared1;
+	undeclared2;
+	undeclared3;
+	undeclared4;
+	undeclared5;
+	undeclared6;
+	undeclared7;
+	undeclared8;
+	undeclared9;
+	undeclared10;
+	undeclared11;
+	undeclared12;
+	undeclared13;
+	undeclared14;
+	undeclared15;
+	undeclared16;
+	undeclared17;
+	undeclared18;
+	undeclared19;
+	undeclared20;
+	undeclared21;
+	undeclared22;
+	undeclared23;
+	undeclared24;
+	undeclared25;
+	return 0;
+}

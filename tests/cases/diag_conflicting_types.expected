@@ -1,0 +1,13 @@
+tests/cases/diag_conflicting_types.c:2:6: error: conflicting types for 'f'
+    2 | long f(int);
+      |      ^
+tests/cases/diag_conflicting_types.c:1:5: note: previous declaration is here (type 'int (int)', now 'long (int)')
+    1 | int f(int);
+      |     ^
+tests/cases/diag_conflicting_types.c:4:5: error: redefinition of 'g'
+    4 | int g(int a) { return a; }
+      |     ^
+tests/cases/diag_conflicting_types.c:3:5: note: previous definition is here
+    3 | int g(int a) { return a; }
+      |     ^
+exit: 1

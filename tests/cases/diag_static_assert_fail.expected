@@ -1,0 +1,7 @@
+tests/cases/diag_static_assert_fail.c:1:1: error: static assertion failed: int must be 64 bits
+    1 | _Static_assert(sizeof(int) == 8, "int must be 64 bits");
+      | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+tests/cases/diag_static_assert_fail.c:2:1: error: static assertion failed
+    2 | _Static_assert(0);
+      | ^~~~~~~~~~~~~~~~~~
+exit: 1

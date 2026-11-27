@@ -1,2 +1,18 @@
-error:3:2: only `int` variables are supported yet.
-exit: 1
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+subgraph cluster_0 {
+label="main";
+f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_4 [color=red]
+f0_3 [shape=rect style=rounded label="#0:i32"]
+f0_4 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_4 -> f0_1 [color=red]
+f0_4 -> f0_3
+}
+}
+exit: 0

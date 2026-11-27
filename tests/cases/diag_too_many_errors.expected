@@ -1,0 +1,62 @@
+tests/cases/diag_too_many_errors.c:3:2: error: use of undeclared identifier 'undeclared1'
+    3 | 	undeclared1;
+      | 	^~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:4:2: error: use of undeclared identifier 'undeclared2'
+    4 | 	undeclared2;
+      | 	^~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:5:2: error: use of undeclared identifier 'undeclared3'
+    5 | 	undeclared3;
+      | 	^~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:6:2: error: use of undeclared identifier 'undeclared4'
+    6 | 	undeclared4;
+      | 	^~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:7:2: error: use of undeclared identifier 'undeclared5'
+    7 | 	undeclared5;
+      | 	^~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:8:2: error: use of undeclared identifier 'undeclared6'
+    8 | 	undeclared6;
+      | 	^~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:9:2: error: use of undeclared identifier 'undeclared7'
+    9 | 	undeclared7;
+      | 	^~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:10:2: error: use of undeclared identifier 'undeclared8'
+   10 | 	undeclared8;
+      | 	^~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:11:2: error: use of undeclared identifier 'undeclared9'
+   11 | 	undeclared9;
+      | 	^~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:12:2: error: use of undeclared identifier 'undeclared10'
+   12 | 	undeclared10;
+      | 	^~~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:13:2: error: use of undeclared identifier 'undeclared11'
+   13 | 	undeclared11;
+      | 	^~~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:14:2: error: use of undeclared identifier 'undeclared12'
+   14 | 	undeclared12;
+      | 	^~~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:15:2: error: use of undeclared identifier 'undeclared13'
+   15 | 	undeclared13;
+      | 	^~~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:16:2: error: use of undeclared identifier 'undeclared14'
+   16 | 	undeclared14;
+      | 	^~~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:17:2: error: use of undeclared identifier 'undeclared15'
+   17 | 	undeclared15;
+      | 	^~~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:18:2: error: use of undeclared identifier 'undeclared16'
+   18 | 	undeclared16;
+      | 	^~~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:19:2: error: use of undeclared identifier 'undeclared17'
+   19 | 	undeclared17;
+      | 	^~~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:20:2: error: use of undeclared identifier 'undeclared18'
+   20 | 	undeclared18;
+      | 	^~~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:21:2: error: use of undeclared identifier 'undeclared19'
+   21 | 	undeclared19;
+      | 	^~~~~~~~~~~~
+tests/cases/diag_too_many_errors.c:22:2: error: use of undeclared identifier 'undeclared20'
+   22 | 	undeclared20;
+      | 	^~~~~~~~~~~~
+tests/cases/diag_too_many_errors.c: fatal error: too many errors emitted, stopping now
+exit: 1

@@ -20,21 +20,29 @@ Current pipeline:
    callback as soon as it is complete, then the IR memory is reused
    (`ir_reset`) for the next one.
 3. **IR** (`ir.c`): Sea of Nodes graph; `ir_dump_dot()` prints it as Graphviz.
-4. **Driver** (`xcc.c`): reads a file (argv[1], default `test.c`), parses,
-   prints one dot `digraph` with a `subgraph cluster_N` per function on
-   stdout. Diagnostics go to stderr; exit status is 1 on errors.
+4. **Driver** (`xcc.c`): `xcc [-Wall] [-Wextra] [-Werror] [-w] [file.c]`
+   (default `test.c`); prints one dot `digraph` with a `subgraph cluster_N`
+   per function on stdout. Diagnostics go to stderr; exit status 1 on errors.
 
-Supported language so far (straight-line code only, no codegen yet):
-- function definitions and prototypes returning `int` or `void`, with `int`
-  parameters (named or unnamed) or `(void)`/`()`;
-- `int` local declarations (`int a = 1, b;`), nested blocks with shadowing;
-- statements: declaration, `{ }`, `return`, expression statement, `;`;
-- expressions: integer constants (decimal, octal, hex, binary, `u`/`l`
-  suffixes), variables, `+ - * /`, unary `- +`, parentheses, `=`,
-  `+= -= *= /=`, prefix/postfix `++ --`.
-Not yet: control flow, calls, globals, other types (all diagnosed as errors).
-Known simplification: arithmetic is folded in 64-bit wrap-around, not C `int`
-width/promotions (there is no type system yet).
+Supported language (no code generation yet):
+- **Types**: all arithmetic types (`_Bool`, `char`/`signed`/`unsigned char`,
+  `short`, `int`, `long`, `long long` signed and unsigned, `float`, `double`,
+  `long double` computed as double), `enum` (tags, constants, GCC-style
+  underlying type), `typedef`, qualifiers (`const` is enforced), casts,
+  `sizeof`/`_Alignof`, integer promotions and the usual arithmetic
+  conversions, integer/floating/character literals with C typing rules,
+  `_Static_assert`. LP64 data model; plain `char` is signed.
+- **Operators**: all arithmetic, bitwise, shift, comparison and logical
+  operators (`&&`/`||` short-circuit), `?:`, comma, `=` and every compound
+  assignment, prefix/postfix `++`/`--`.
+- **Control flow**: `if`/`else`, `while`, `do`/`while`, `for` (with
+  declarations), `break`, `continue`, `switch` (fallthrough, `default`
+  anywhere); `case` labels must be directly in the switch body.
+- **Functions**: definitions and prototypes with arithmetic parameter and
+  return types; conflicting-declaration checks.
+- Not yet (diagnosed as "not supported yet"): pointers, arrays, structs,
+  unions, strings, function calls, globals, static locals, `goto`/labels,
+  variadic definitions. These need a memory model in the IR (next step).
 
 ## Layout
 
@@ -42,7 +50,9 @@ width/promotions (there is no type system yet).
 |------|---------|
 | `xcc.c` | `main()`, `read_file()`. |
 | `lexer.h` / `lexer.c` | `enum token_type`, 12-byte `struct token` (offset + length + type), `lexer_next()`, `lexer_position()` (offset → row/column, only for diagnostics). Keywords: gperf perfect hash → static `keywords[]` table. Character classes: static `char_class[]` table (not `<ctype.h>`). |
-| `parser.h` / `parser.c` | `parse_translation_unit()` + `function_callback`; private `struct parser` (all parser state, including the scope stack, lives here; no globals). |
+| `parser.h` / `parser.c` | `parse_translation_unit()`, `struct options`, `function_callback`; private `struct parser` (all parser state lives here; no globals). Semantic analysis (types, conversions, diagnostics) happens here while building the IR. |
+| `types.h` / `types.c` | C types: `type_id` handles, builtins at fixed ids, interned qualified/function types, nominal enums; promotions, usual arithmetic conversions, compatibility, `type_name()` for messages. Hot queries are inline loads of cached properties. |
+| `diag.h` / `diag.c` | Diagnostics: `file:line:col: error/warning/note:` with the source line and a `^~~~` range underline, colors on a terminal (`NO_COLOR` respected), error limit (20), edit distance for "did you mean". |
 | `symbol.h` / `symbol.c` | Identifier interning: name → dense u32 symbol id (FNV-1a + open addressing); names point into the source, nothing is copied. |
 | `ir.h` / `ir.c` | Node/type definitions, constructors (`ir_start`, `ir_param`, `ir_const`, `ir_unary`, `ir_binary`, `ir_return`), `ir_fold`, algebraic simplification, global value numbering, `ir_kill_if_unused`, `ir_keep`/`ir_unkeep`, `ir_dump_dot`. |
 | `mem.h` / `mem.c` | `xmalloc`/`xrealloc`/`xcalloc` (abort on OOM) and an arena allocator with `arena_snapshot`/`arena_restore`. |
@@ -51,7 +61,7 @@ width/promotions (there is no type system yet).
 | `test.c` | Default input program (not a test suite). |
 | `tests/ir_test.c` | IR unit tests + differential fuzzer (random expression trees: optimized graph vs. direct evaluation, plus leak check). |
 | `tests/run.sh`, `tests/cases/` | End-to-end golden tests: each `*.c` is compiled and stdout+stderr+exit status compared with `*.expected`. |
-| `tests/fuzz.py` | Differential fuzzer vs. the system C compiler (`make fuzz`): random functions with params, scopes, assignments, `++`/`--`; GCC runs them, the xcc graph is evaluated from the dot output, results must match. Skips samples with C undefined behaviour. |
+| `tests/fuzz.py` | Differential fuzzer vs. the system C compiler (`make fuzz`): random functions with all integer types and double, casts, every operator, if/loops/switch/break/continue; GCC runs them, the xcc graph is executed by an interpreter in the script (control flow, Phis), results must match. A reference evaluator skips argument sets with C undefined behaviour. |
 | `Makefile`, `config.mk` | Build. Compiler and flags live in `config.mk`. |
 
 ## Build and run
@@ -76,6 +86,12 @@ make clean
 - Run it under sanitizers for anything touching memory or the IR:
   `make clean check CFLAGS="-std=c11 -Wall -Wextra -pedantic -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=address,undefined"`
   (then `make clean` before a normal build).
+- When the fuzzer reports a mismatch, reduce it before debugging: the input
+  is printed (or saved as `fuzz-failure.c` if xcc failed). Check first that the
+  harness is right (GCC with `-fsanitize=undefined` must not report UB; the
+  Python reference and graph interpreter have had bugs too), then fix xcc and
+  add the reduced program as a golden case.
+- Golden cases can pass options with a first line `// xcc-flags: -Wall`.
 - New behaviour gets a golden case: add `tests/cases/<name>.c`, run
   `tests/run.sh --update`, and **review the generated `.expected` diff** before
   committing; never blindly regenerate to make failures go away. Node numbers
@@ -95,9 +111,31 @@ make clean
 - **The node array can be reallocated by any constructor.** Never hold a
   `struct ir_node *` across a call that may create nodes; hold the `ir_ref`
   and re-fetch with `ir_node(ir, r)`.
-- Inputs are stored inline (`u.in[IR_MAX_INPUTS]`, currently 2). Nodes with
-  more inputs (Region, Phi, calls) will need an out-of-line input slice; route
-  all input access through `ir_in()` so that change stays local.
+- Inputs: up to 2 inline (`u.in`); variable-arity nodes (Region, Loop, Phi,
+  Stop) use an out-of-line slice of `ir->ins` (`IRF_EXT`). Always go through
+  `ir_in()`. Param/CProj keep a non-edge payload in `u.in[1]` (`nin` is 1).
+- Values are typed by machine representation (`struct ctype`: i8/i16/i32/i64,
+  f32/f64); signedness is in the op (`SDIV`/`UDIV`, `SLT`/`ULT`,
+  `SAR`/`SHR`, `SEXT`/`ZEXT`, `SITOFP`/`UITOFP`, ...). Comparisons yield i32
+  0/1. Integer constants are stored sign-extended from their width, floats as
+  double bits (rounded to float for f32): use `ir_normalize()`. `ir_fold()`
+  folds with exact C semantics at the operand width and **refuses** undefined
+  cases (division by zero, INT_MIN/-1, bad shift counts, out-of-range
+  float-to-int); never fold those.
+- Control: Start (tuple) -> If -> CProj true/false -> Region/Loop merges, Phi
+  input `i` belongs to Region input `i - 1`, Return nodes collected by Stop.
+  Control nodes are never deleted by `kill()` (the parser holds the current
+  control unpinned); `ir_prune_unreachable()` and `ir_simplify_control()`
+  (end of each function) remove unreachable control, single-input Regions and
+  empty if/else diamonds. `ir_region_remove_input()` drops a dead Region input
+  together with the matching Phi inputs.
+- Integer-only rules must check the type: float rules are restricted
+  (NaN, -0.0), e.g. only `x * 1.0`, `x / 1.0`, and `==`/`!=` inversion.
+- `ir_subsume(old, new)` replaces a node everywhere and re-optimizes its users
+  (worklist via `idealize()`); it calls `ir->on_subsume` so holders of plain
+  refs (the parser's bindings and pending snapshots) can follow. In debug
+  builds an edge to a deleted node aborts with "internal error" (catches
+  use-after-free of refs early).
 - Outputs (def-use edges) live in the shared pool `ir->uses`; each node owns a
   `[outoff, outoff + outcap)` slice. Always use `set_input()` /
   `remove_use()` so both edge directions stay consistent.
@@ -120,6 +158,10 @@ make clean
   other nodes must pin it with `ir_keep()`/`ir_unkeep()` (the parser pins the
   left operand while parsing the right one). Pins are placeholder uses, popped
   in LIFO order (`remove_use` scans from the end, so this is O(1)).
+  **Aliasing hazard**: two values the caller holds may be the *same* node
+  (e.g. both operands of `(short)a != (unsigned short)a`). Before consuming or
+  discarding one, pin the other. Every bug found by the fuzzers so far in the
+  parser was a variant of this.
 - Inside `ir.c`, rules use the `build_*` functions, which **never delete
   anything**; dropped operands are recorded with `drop()` and deleted once by
   `collect()` in the public `ir_unary`/`ir_binary`, which protects the result.
@@ -147,30 +189,54 @@ make clean
   `ir_fold()` and never create nodes; `materialize()` creates a constant node
   only when it meets a non-constant operand. Keep folding logic in `ir_fold`,
   not in the parser.
-- `struct value.var` is non-zero (variable index + 1) when the expression is
-  an lvalue read straight from a variable; assignments, `++`/`--` require it.
-  Results of operators always have `var == 0`.
-- **Variables are not memory in Sea of Nodes**: a local is a name bound to
-  the node holding its current value; assignment re-binds it (`assign()`).
-  The scope stack is `p->vars` (`struct var`); each symbol's `binding` is the
-  index of its innermost variable and each var stores the previous binding,
-  so lookup is O(1) and `scope_pop()` restores shadowed names. A binding pins
-  its node (`ir_keep`); re-binding or leaving the scope unpins it and deletes
-  it if unused. Constants bound to variables stay immediates (no node).
-- A variable is in scope in its own initializer (C11 6.2.1p7): `declare()`
-  first, then parse the initializer and `assign()`.
-- After `return`, `p->ctrl` is `IR_NONE`: the rest of the function is
-  unreachable; it is still parsed and checked, but builds no Return.
-- Grammar: `parse_function` → `parse_block` → `parse_statement` →
-  `parse_expression` = `parse_assignment` → `parse_addition` → `parse_term` →
-  `parse_unary` → `parse_postfix` → `parse_primary`. Recursion (statements,
-  assignments, unary) goes through `enter()`/`leave()`, capped at
-  `MAX_NESTING` to protect the C stack.
-- Diagnostics: `error(p, fmt, ...)` reports at the current token and
-  resynchronizes (`parser_sync()`); `error_at(p, tok, fmt, ...)` reports
-  without resynchronizing; `warning(p, tok, fmt, ...)`. Format
-  `error:row:col: msg` on stderr. Aim for one error per real problem: avoid
-  cascades (e.g. a failed declaration still declares the name).
+- `struct value` carries the C type, the source range (for diagnostics) and
+  flags: `V_ICE` (integer constant expression, required for case labels,
+  enum values, `_Static_assert`), `V_EFFECT` (for "expression result unused"),
+  `V_ASSIGN` (for "assignment as condition"), `V_FLIT`. `var` is non-zero
+  (entity index + 1) for an lvalue read straight from a variable.
+- All arithmetic goes through `combine()` (binary operators: type checks,
+  usual conversions, constant folding with overflow warnings, op selection)
+  and `convert()` (C conversions incl. `_Bool`); implicit conversions with
+  diagnostics through `convert_implicit()`.
+- **Variables are not memory in Sea of Nodes**: a local is a name bound to the
+  node holding its current value; assignment re-binds it (`bind()`). The scope
+  stack is `p->ents` (`struct entity`: variables, typedefs, enumerators,
+  functions); each symbol's `binding` is its innermost entity, so lookup is
+  O(1). Tags (`enum`) have their own namespace (`p->tags`, `symbol.tag`).
+  Bindings pin their nodes. A variable is in scope in its own initializer.
+- **Control flow** (no AST): `snapshot_take()` copies the current function's
+  variable bindings (from `p->fn_base`; snapshots never cover file-scope
+  entities) at a split; `merge()` joins snapshots into a Region with a Phi per
+  variable whose binding differs. Statement-local snapshots live in the arena
+  (`arena_snapshot`/`arena_restore` around each construct); snapshots kept in
+  break/continue lists (`snaplist_add`) are heap-allocated because they
+  outlive nested statements. Loops create a header Phi per mutable variable
+  (pinned until the back edge is set), then delete or simplify them in
+  `loop_end()`. `for` steps are parsed after the body by saving and restoring
+  the lexer (`save_lex`/`restore_lex`). `switch` dispatches through a chain of
+  `==` tests; `default` gets a Region input filled in at the end
+  (`CTRL_PLACEHOLDER`). `sizeof` operands and short-circuited operands are
+  parsed in unevaluated mode (`begin_unevaluated`), which undoes their effects.
+- `p->ctrl == IR_NONE` means unreachable code: still parsed and checked, no
+  control nodes built.
+- Grammar: `parse_declaration` → `parse_init_declarators` →
+  `parse_function_body` → `parse_compound` → `parse_statement` →
+  `parse_expression` (comma) → `parse_assignment` → `parse_conditional` →
+  `parse_binary` (precedence climbing; `&&`/`||` in `parse_logical`) →
+  `parse_cast` → `parse_unary` → `parse_postfix` → `parse_primary`. Recursion
+  goes through `enter()`/`leave()` (capped at `MAX_NESTING`).
+- **Diagnostics** must be precise and helpful; follow clang's wording for
+  similar problems. `error_tok`/`error_at`/`error_value` (a value's source
+  range) report without resynchronizing; `error_expected()` /
+  `expect_closing()` (adds a "to match this '('" note) / `expect_semicolon()`
+  (points right after the previous token) resynchronize with
+  `parser_sync()`; file-scope errors use `sync_top()`. `warning_at` honours
+  `-w`/`-Werror`; `note_at` attaches context (previous definition, declared
+  here) and is suppressed with its warning. Aim for exactly one diagnostic per
+  real problem: unsupported constructs are reported once and skipped
+  (`skip_derived`, struct bodies), unknown type names declare as `int`, failed
+  initializers still declare the variable. Every new diagnostic gets a golden
+  case under `tests/cases/diag_*.c`.
 
 ## Code style
 
@@ -178,7 +244,8 @@ make clean
   `struct foo` / `enum foo` (typedefs only for scalar aliases like `ir_ref`).
 - Use `utils.h` typedefs (`u32`, `usize`, `i64`, ...). Prefer `u32` for
   indices/offsets/sizes inside compiler data structures to keep them compact.
-- Enum constants prefixed by kind: `TOKEN_*`, `NODE_*`, `TYPE_*`.
+- Enum constants prefixed by kind: `TOKEN_*`, `NODE_*`, `TY_*` (C types),
+  `IRT_*` (IR types), `TC_*`/`TF_*`/`Q_*` (type classes, flags, qualifiers).
 - File-local helpers are `static`; header guards `#ifndef FOO_H`.
 - Strict C11 (`-pedantic`): no GNU extensions. Use `<inttypes.h>` macros
   (`PRIu32`, `PRId64`) for printing fixed-width integers.

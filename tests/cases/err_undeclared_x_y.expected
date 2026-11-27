@@ -1,2 +1,4 @@
-error:1:18: use of undeclared identifier `x`.
+tests/cases/err_undeclared_x_y.c:1:18: error: unknown type name 'x'
+    1 | int main(void) { x y; }
+      |                  ^
 exit: 1

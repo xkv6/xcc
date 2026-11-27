@@ -1,0 +1,28 @@
+tests/cases/diag_literals.c:3:11: error: invalid digit '9' in octal constant
+    3 | 	int a = 09;
+      | 	         ^
+tests/cases/diag_literals.c:4:13: error: invalid digit '2' in binary constant
+    4 | 	int b = 0b12;
+      | 	           ^
+tests/cases/diag_literals.c:5:12: error: invalid suffix 'abc' on integer constant
+    5 | 	int c = 12abc;
+      | 	          ^~~
+tests/cases/diag_literals.c:6:16: error: invalid suffix 'q' on floating constant
+    6 | 	double d = 1.5q;
+      | 	              ^
+tests/cases/diag_literals.c:7:11: warning: unknown escape sequence '\q'
+    7 | 	int e = '\q';
+      | 	         ^~
+tests/cases/diag_literals.c:8:10: warning: multi-character character constant
+    8 | 	int g = 'ab';
+      | 	        ^~~~
+tests/cases/diag_literals.c:9:11: error: hex escape sequence out of range
+    9 | 	int h = '\x123';
+      | 	         ^~~~~
+tests/cases/diag_literals.c:10:10: error: hexadecimal floating constant requires an exponent
+   10 | 	int i = 0x1.8;
+      | 	        ^~~~~
+tests/cases/diag_literals.c:11:10: error: integer literal is too large to be represented in any integer type
+   11 | 	int j = 99999999999999999999;
+      | 	        ^~~~~~~~~~~~~~~~~~~~
+exit: 1
