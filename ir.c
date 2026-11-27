@@ -33,6 +33,17 @@ void ir_init(struct ir *ir)
 	ir->ngarbage = ir->garbagecap = 0;
 }
 
+void ir_reset(struct ir *ir)
+{
+	ir->count = 1;
+	ir->nuses = 0;
+	ir->free_list = IR_NONE;
+	ir->live = 0;
+	memset(ir->gvn, 0, ir->gvn_cap * sizeof(*ir->gvn));
+	ir->gvn_used = 0;
+	ir->ngarbage = 0;
+}
+
 void ir_free(struct ir *ir)
 {
 	free(ir->nodes);
@@ -475,6 +486,10 @@ static ir_ref simplify_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b)
 				ir_const(ir, (i64)((u64)const_value(ir, ir_in(ir, a, 1)) + (u64)c)));
 		if (op_of(ir, b) == NODE_MINUS) /* x + (-y) => x - y */
 			return build_binary(ir, NODE_SUB, a, ir_in(ir, b, 0));
+		if (op_of(ir, a) == NODE_SUB && ir_in(ir, a, 1) == b) /* (x - y) + y => x */
+			return ir_in(ir, a, 0);
+		if (op_of(ir, b) == NODE_SUB && ir_in(ir, b, 1) == a) /* y + (x - y) => x */
+			return ir_in(ir, b, 0);
 		if (op_of(ir, a) == NODE_MINUS) /* (-x) + y => y - x */
 			return build_binary(ir, NODE_SUB, b, ir_in(ir, a, 0));
 		return IR_NONE;
@@ -488,6 +503,20 @@ static ir_ref simplify_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b)
 			return build_unary(ir, NODE_MINUS, b);
 		if (op_of(ir, b) == NODE_MINUS) /* x - (-y) => x + y */
 			return build_binary(ir, NODE_ADD, a, ir_in(ir, b, 0));
+		if (op_of(ir, a) == NODE_ADD) {
+			if (ir_in(ir, a, 0) == b) /* (x + y) - x => y */
+				return ir_in(ir, a, 1);
+			if (ir_in(ir, a, 1) == b) /* (x + y) - y => x */
+				return ir_in(ir, a, 0);
+		}
+		if (op_of(ir, b) == NODE_ADD) {
+			if (ir_in(ir, b, 0) == a) /* x - (x + y) => -y */
+				return build_unary(ir, NODE_MINUS, ir_in(ir, b, 1));
+			if (ir_in(ir, b, 1) == a) /* y - (x + y) => -x */
+				return build_unary(ir, NODE_MINUS, ir_in(ir, b, 0));
+		}
+		if (op_of(ir, a) == NODE_SUB && ir_in(ir, a, 0) == b) /* (x - y) - x => -y */
+			return build_unary(ir, NODE_MINUS, ir_in(ir, a, 1));
 		return IR_NONE;
 
 	case NODE_MUL:
@@ -557,9 +586,10 @@ ir_ref ir_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b)
 
 ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref value)
 {
-	ir_ref r = node_new(ir, NODE_RETURN, 2, type_void);
+	ir_ref r = node_new(ir, NODE_RETURN, value ? 2 : 1, type_void);
 	set_input(ir, r, 0, ctrl);
-	set_input(ir, r, 1, value);
+	if (value)
+		set_input(ir, r, 1, value);
 	return r;
 }
 
@@ -567,29 +597,107 @@ ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref value)
 /* Output                                                           */
 /* ---------------------------------------------------------------- */
 
-void ir_dump_dot(const struct ir *ir, FILE *out)
+/*
+ * Small buffered writer for the dot dump: formatting with fprintf
+ * dominated the run time on large inputs.
+ */
+struct writer {
+	FILE *out;
+	u32 len;
+	char prefix[16]; /* "f<fn>_", formatted once */
+	u32 prefix_len;
+	char buf[8192];
+};
+
+static void w_flush(struct writer *w)
 {
-	fputs("digraph D {\nbgcolor=\"white\";\nsplines=polyline;\nrankdir=BT;\n"
-	      "ordering=\"in\";\nconcentrate=\"true\";\n", out);
+	fwrite(w->buf, 1, w->len, w->out);
+	w->len = 0;
+}
+
+static void w_mem(struct writer *w, const char *s, usize n)
+{
+	if (w->len + n > sizeof(w->buf))
+		w_flush(w);
+	memcpy(w->buf + w->len, s, n);
+	w->len += (u32)n;
+}
+
+/* String literals only: the length is known at compile time. */
+#define w_lit(w, s) w_mem((w), (s), sizeof(s) - 1)
+
+/* Format into the end of `tmp`; returns the start. */
+static char *fmt_u64(char *end, u64 u)
+{
+	do {
+		*--end = (char)('0' + u % 10);
+		u /= 10;
+	} while (u);
+	return end;
+}
+
+static char *fmt_u32(char *end, u32 u)
+{
+	do {
+		*--end = (char)('0' + u % 10);
+		u /= 10;
+	} while (u);
+	return end;
+}
+
+static void w_i64(struct writer *w, i64 v)
+{
+	char tmp[24];
+	char *s = fmt_u64(tmp + sizeof(tmp), v < 0 ? 0 - (u64)v : (u64)v);
+	if (v < 0)
+		*--s = '-';
+	w_mem(w, s, (usize)(tmp + sizeof(tmp) - s));
+}
+
+static void w_node(struct writer *w, ir_ref r)
+{
+	char tmp[10];
+	char *s = fmt_u32(tmp + sizeof(tmp), r);
+	w_mem(w, w->prefix, w->prefix_len);
+	w_mem(w, s, (usize)(tmp + sizeof(tmp) - s));
+}
+
+void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
+{
+	struct writer w; /* not `= {...}`: that would zero the 8 KiB buffer each call */
+	w.out = out;
+	w.len = 0;
+	char tmp[10];
+	char *num = fmt_u32(tmp + sizeof(tmp), fn);
+	w.prefix[0] = 'f';
+	w.prefix_len = 1 + (u32)(tmp + sizeof(tmp) - num);
+	memcpy(w.prefix + 1, num, w.prefix_len - 1);
+	w.prefix[w.prefix_len++] = '_';
 
 	for (ir_ref r = 1; r < ir->count; r++) {
 		const struct ir_node *n = &ir->nodes[r];
 		const char *label = NULL;
 
-		switch (n->op) {
-		case NODE_DEAD:
+		if (n->op == NODE_DEAD)
 			continue;
+
+		w_node(&w, r);
+		switch (n->op) {
 		case NODE_START:
-			fprintf(out, "%" PRIu32 " [shape=rect style=filled fillcolor=lemonchiffon1 label=\"Start\"]\n", r);
+			w_lit(&w, " [shape=rect style=filled fillcolor=lemonchiffon1 label=\"Start\"]\n");
 			break;
 		case NODE_RETURN:
-			fprintf(out, "%" PRIu32 " [shape=rect style=filled fillcolor=lemonchiffon1 label=\"Return\"]\n", r);
+			w_lit(&w, " [shape=rect style=filled fillcolor=lemonchiffon1 label=\"Return\"]\n");
 			break;
 		case NODE_PARAM:
-			fprintf(out, "%" PRIu32 " [shape=rect style=rounded label=\"Param %" PRIu32 "\"]\n", r, n->u.in[1]);
+			w_lit(&w, " [shape=rect style=rounded label=\"Param ");
+			w_i64(&w, n->u.in[1]);
+			w_lit(&w, "\"]\n");
 			break;
 		case NODE_CONST_INT:
-			fprintf(out, "%" PRIu32 " [shape=rect style=rounded label=\"#%" PRId64 "\"]\n", r, n->u.value);
+			w_lit(&w, " [shape=rect style=rounded label=\"#");
+			w_i64(&w, n->u.value);
+			w_lit(&w, "\"]\n");
 			break;
 		case NODE_ADD: label = "+"; break;
 		case NODE_SUB: label = "-"; break;
@@ -598,15 +706,23 @@ void ir_dump_dot(const struct ir *ir, FILE *out)
 		case NODE_MINUS: label = "-"; break;
 		}
 
-		if (label)
-			fprintf(out, "%" PRIu32 " [shape=rect style=rounded label=\"%s\"]\n", r, label);
+		if (label) {
+			w_lit(&w, " [shape=rect style=rounded label=\"");
+			w_mem(&w, label, 1);
+			w_lit(&w, "\"]\n");
+		}
 
 		for (u8 i = 0; i < n->nin; i++) {
+			w_node(&w, r);
+			w_lit(&w, " -> ");
+			w_node(&w, n->u.in[i]);
 			/* Input 0 of a control node is its control edge. */
-			bool ctrl = i == 0 && n->op == NODE_RETURN;
-			fprintf(out, "%" PRIu32 " -> %" PRIu32 "%s\n", r, n->u.in[i], ctrl ? " [color=red]" : "");
+			if (i == 0 && n->op == NODE_RETURN)
+				w_lit(&w, " [color=red]\n");
+			else
+				w_lit(&w, "\n");
 		}
 	}
 
-	fputs("}\n", out);
+	w_flush(&w);
 }

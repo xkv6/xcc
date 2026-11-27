@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -38,6 +39,26 @@ static char *read_file(const char *path, u32 *size)
 	return source;
 }
 
+/* Print each function's graph as a cluster of one digraph, as soon as it is built. */
+struct dot_output {
+	FILE *out;
+	u32 functions;
+};
+
+static void emit_function(void *ctx, const struct ir *ir, const char *name, u32 name_length)
+{
+	struct dot_output *d = ctx;
+
+	if (d->functions == 0)
+		fputs("digraph D {\nbgcolor=\"white\";\nsplines=polyline;\nrankdir=BT;\n"
+		      "ordering=\"in\";\nconcentrate=\"true\";\n", d->out);
+
+	fprintf(d->out, "subgraph cluster_%" PRIu32 " {\nlabel=\"%.*s\";\n", d->functions, (int)name_length, name);
+	ir_dump_dot(ir, d->out, d->functions);
+	fputs("}\n", d->out);
+	d->functions += 1;
+}
+
 int main(int argc, char **argv)
 {
 	const char *path = argc > 1 ? argv[1] : "test.c";
@@ -46,15 +67,11 @@ int main(int argc, char **argv)
 	if (!source)
 		return 1;
 
-	struct ir ir;
-	ir_init(&ir);
+	struct dot_output dot = { .out = stdout, .functions = 0 };
+	bool ok = parse_translation_unit(source, size, emit_function, &dot);
+	if (dot.functions)
+		fputs("}\n", stdout);
 
-	bool ok = ir_parse(&ir, source, size);
-	if (ok)
-		ir_dump_dot(&ir, stdout);
-
-	ir_free(&ir);
 	free(source);
-
 	return ok ? 0 : 1;
 }

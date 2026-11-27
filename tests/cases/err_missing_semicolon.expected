@@ -1,2 +1,2 @@
-error:2:1: expected `;`.
+error:1:27: expected `;`.
 exit: 1

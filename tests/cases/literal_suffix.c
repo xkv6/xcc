@@ -1,1 +1,1 @@
-return 10u + 5UL;
+int main(void) { return 10u + 5UL; }

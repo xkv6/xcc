@@ -1,1 +1,2 @@
-return /* c */ 4; // trailing
+int main(void) { return /* c */ 4; // trailing
+}

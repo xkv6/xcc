@@ -1,0 +1,2 @@
+error:1:25: use of undeclared identifier `y`.
+exit: 1

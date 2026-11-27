@@ -1,2 +1,2 @@
-error:1:8: invalid integer constant.
+error:1:25: invalid integer constant.
 exit: 1

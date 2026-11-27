@@ -1,0 +1,2 @@
+error:1:15: non-void function should return a value.
+exit: 1

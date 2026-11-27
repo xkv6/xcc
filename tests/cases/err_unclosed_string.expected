@@ -1,3 +1,4 @@
-error:1:8: unclosed string literal.
+error:1:25: unclosed string literal.
 error:2:1: expected expression.
+error:2:1: expected `}`.
 exit: 1

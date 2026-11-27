@@ -130,6 +130,12 @@ static void test_identities(void)
 	setup(); r = add(neg(x), y); CHECK(is_node(r, NODE_SUB, y, x)); expect_live(r, BASE + 1);
 	setup(); r = sub(x, neg(y)); CHECK(r == add(x, y)); expect_live(r, BASE + 1);
 	setup(); r = neg(sub(x, y)); CHECK(is_node(r, NODE_SUB, y, x)); expect_live(r, BASE + 1);
+	setup(); r = add(x, y); r = sub(r, y); CHECK(r == x); expect_live(r, BASE);
+	setup(); r = add(x, y); r = sub(r, x); CHECK(r == y); expect_live(r, BASE);
+	setup(); r = add(x, y); r = sub(x, r); CHECK(is_node(r, NODE_MINUS, y, IR_NONE)); expect_live(r, BASE + 1);
+	setup(); r = sub(x, y); r = add(r, y); CHECK(r == x); expect_live(r, BASE);
+	setup(); r = sub(x, y); r = sub(r, x); CHECK(is_node(r, NODE_MINUS, y, IR_NONE)); expect_live(r, BASE + 1);
+	setup(); r = add(x, c(1)); r = sub(r, x); CHECK(is_const(r, 1)); expect_live(r, BASE + 1);
 }
 
 static void test_reassociation(void)

@@ -1,1 +1,1 @@
-return 08;
+int main(void) { return 08; }

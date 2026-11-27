@@ -89,6 +89,8 @@ struct ir {
 };
 
 void ir_init(struct ir *ir);
+/* Empty the graph for the next function, keeping all allocated memory. */
+void ir_reset(struct ir *ir);
 void ir_free(struct ir *ir);
 
 static inline struct ir_node *ir_node(const struct ir *ir, ir_ref r)
@@ -128,6 +130,7 @@ ir_ref ir_param(struct ir *ir, ir_ref start, u32 index);
 ir_ref ir_const(struct ir *ir, i64 value);
 ir_ref ir_unary(struct ir *ir, enum ir_op op, ir_ref a);
 ir_ref ir_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b);
+/* `value` may be IR_NONE (void function). */
 ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref value);
 
 /* Delete `r` if it has no uses, then any inputs left without uses. */
@@ -141,7 +144,11 @@ void ir_kill_if_unused(struct ir *ir, ir_ref r);
 void ir_keep(struct ir *ir, ir_ref r);
 void ir_unkeep(struct ir *ir, ir_ref r);
 
-/* Print the live graph in Graphviz dot format. */
-void ir_dump_dot(const struct ir *ir, FILE *out);
+/*
+ * Print the live graph's nodes and edges in Graphviz dot syntax, with
+ * node names prefixed by `f<fn>_` so several functions can share one
+ * digraph. The caller prints the surrounding digraph/subgraph.
+ */
+void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn);
 
 #endif

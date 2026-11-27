@@ -1,0 +1,5 @@
+error:3:4: expression is not assignable.
+error:4:10: expression is not assignable.
+error:5:2: expression is not assignable.
+error:6:5: expression is not assignable.
+exit: 1

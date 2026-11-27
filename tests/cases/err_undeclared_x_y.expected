@@ -1,0 +1,2 @@
+error:1:18: use of undeclared identifier `x`.
+exit: 1

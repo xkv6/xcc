@@ -4,6 +4,7 @@ SRC:=xcc.c\
      mem.c\
      lexer.c\
      parser.c\
+     symbol.c\
      ir.c
 
 OBJ:=$(SRC:.c=.o)
@@ -18,7 +19,12 @@ xcc: $(OBJ)
 %.o: %.c
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-.PHONY: all graph clean check
+.PHONY: all graph clean check fuzz
+# Differential fuzzing against the system C compiler (needs python3).
+FUZZ_N:=500
+fuzz: xcc
+	./tests/fuzz.py $(FUZZ_N)
+
 check: xcc tests/ir_test
 	./tests/ir_test
 	./tests/run.sh

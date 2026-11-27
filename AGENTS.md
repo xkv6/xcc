@@ -16,14 +16,25 @@ Current pipeline:
    token list is ever stored.
 2. **Parser** (`parser.c`): recursive descent; builds the IR directly while
    parsing, through IR constructors that run peephole optimizations first.
+   Works **one function at a time**: each function's graph is handed to a
+   callback as soon as it is complete, then the IR memory is reused
+   (`ir_reset`) for the next one.
 3. **IR** (`ir.c`): Sea of Nodes graph; `ir_dump_dot()` prints it as Graphviz.
 4. **Driver** (`xcc.c`): reads a file (argv[1], default `test.c`), parses,
-   prints the IR as `dot` on stdout. Diagnostics go to stderr; exit status is
-   1 on errors.
+   prints one dot `digraph` with a `subgraph cluster_N` per function on
+   stdout. Diagnostics go to stderr; exit status is 1 on errors.
 
-Supported language so far: one `return <expr>;` statement, where `<expr>` uses
-integer constants (decimal, octal, hex, binary, `u`/`l` suffixes), `+ - * /`,
-unary `-`, and parentheses. No code generation yet.
+Supported language so far (straight-line code only, no codegen yet):
+- function definitions and prototypes returning `int` or `void`, with `int`
+  parameters (named or unnamed) or `(void)`/`()`;
+- `int` local declarations (`int a = 1, b;`), nested blocks with shadowing;
+- statements: declaration, `{ }`, `return`, expression statement, `;`;
+- expressions: integer constants (decimal, octal, hex, binary, `u`/`l`
+  suffixes), variables, `+ - * /`, unary `- +`, parentheses, `=`,
+  `+= -= *= /=`, prefix/postfix `++ --`.
+Not yet: control flow, calls, globals, other types (all diagnosed as errors).
+Known simplification: arithmetic is folded in 64-bit wrap-around, not C `int`
+width/promotions (there is no type system yet).
 
 ## Layout
 
@@ -31,7 +42,8 @@ unary `-`, and parentheses. No code generation yet.
 |------|---------|
 | `xcc.c` | `main()`, `read_file()`. |
 | `lexer.h` / `lexer.c` | `enum token_type`, 12-byte `struct token` (offset + length + type), `lexer_next()`, `lexer_position()` (offset → row/column, only for diagnostics). Keywords: gperf perfect hash → static `keywords[]` table. Character classes: static `char_class[]` table (not `<ctype.h>`). |
-| `parser.h` / `parser.c` | `ir_parse()`; private `struct parser` (all parser state lives here, no globals). |
+| `parser.h` / `parser.c` | `parse_translation_unit()` + `function_callback`; private `struct parser` (all parser state, including the scope stack, lives here; no globals). |
+| `symbol.h` / `symbol.c` | Identifier interning: name → dense u32 symbol id (FNV-1a + open addressing); names point into the source, nothing is copied. |
 | `ir.h` / `ir.c` | Node/type definitions, constructors (`ir_start`, `ir_param`, `ir_const`, `ir_unary`, `ir_binary`, `ir_return`), `ir_fold`, algebraic simplification, global value numbering, `ir_kill_if_unused`, `ir_keep`/`ir_unkeep`, `ir_dump_dot`. |
 | `mem.h` / `mem.c` | `xmalloc`/`xrealloc`/`xcalloc` (abort on OOM) and an arena allocator with `arena_snapshot`/`arena_restore`. |
 | `utils.h` | Fixed-width typedefs (`u8`..`u64`, `i8`..`i64`, `usize`, `f32`, `f64`), `<stdbool.h>`, `struct string`. |
@@ -39,6 +51,7 @@ unary `-`, and parentheses. No code generation yet.
 | `test.c` | Default input program (not a test suite). |
 | `tests/ir_test.c` | IR unit tests + differential fuzzer (random expression trees: optimized graph vs. direct evaluation, plus leak check). |
 | `tests/run.sh`, `tests/cases/` | End-to-end golden tests: each `*.c` is compiled and stdout+stderr+exit status compared with `*.expected`. |
+| `tests/fuzz.py` | Differential fuzzer vs. the system C compiler (`make fuzz`): random functions with params, scopes, assignments, `++`/`--`; GCC runs them, the xcc graph is evaluated from the dot output, results must match. Skips samples with C undefined behaviour. |
 | `Makefile`, `config.mk` | Build. Compiler and flags live in `config.mk`. |
 
 ## Build and run
@@ -55,7 +68,11 @@ make clean
   are tracked automatically (`-MMD -MP`).
 - The build is **warning-free**; keep it that way.
 - **Run `make check` after every change.** It runs `tests/ir_test` (unit
-  tests + fuzzer) and `tests/run.sh` (golden tests).
+  tests + fuzzer) and `tests/run.sh` (golden tests). For front-end or
+  optimizer changes also run `make fuzz` (needs python3 and `cc`;
+  `FUZZ_N=...` sets the number of functions, `tests/fuzz.py N SEED`
+  reproduces a run). Extend the generator in `tests/fuzz.py` when adding
+  language features.
 - Run it under sanitizers for anything touching memory or the IR:
   `make clean check CFLAGS="-std=c11 -Wall -Wextra -pedantic -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=address,undefined"`
   (then `make clean` before a normal build).
@@ -130,11 +147,30 @@ make clean
   `ir_fold()` and never create nodes; `materialize()` creates a constant node
   only when it meets a non-constant operand. Keep folding logic in `ir_fold`,
   not in the parser.
-- Grammar: `parse_statement` → `parse_expression` → `parse_addition` →
-  `parse_term` → `parse_unary`. Nesting is capped at `MAX_NESTING` to
-  protect the C stack. Report errors with `error(p, msg)` (prints
-  `error:row:col: msg` to stderr and resynchronises via `parser_sync()`) or
-  `warning(p, tok, msg)`.
+- `struct value.var` is non-zero (variable index + 1) when the expression is
+  an lvalue read straight from a variable; assignments, `++`/`--` require it.
+  Results of operators always have `var == 0`.
+- **Variables are not memory in Sea of Nodes**: a local is a name bound to
+  the node holding its current value; assignment re-binds it (`assign()`).
+  The scope stack is `p->vars` (`struct var`); each symbol's `binding` is the
+  index of its innermost variable and each var stores the previous binding,
+  so lookup is O(1) and `scope_pop()` restores shadowed names. A binding pins
+  its node (`ir_keep`); re-binding or leaving the scope unpins it and deletes
+  it if unused. Constants bound to variables stay immediates (no node).
+- A variable is in scope in its own initializer (C11 6.2.1p7): `declare()`
+  first, then parse the initializer and `assign()`.
+- After `return`, `p->ctrl` is `IR_NONE`: the rest of the function is
+  unreachable; it is still parsed and checked, but builds no Return.
+- Grammar: `parse_function` → `parse_block` → `parse_statement` →
+  `parse_expression` = `parse_assignment` → `parse_addition` → `parse_term` →
+  `parse_unary` → `parse_postfix` → `parse_primary`. Recursion (statements,
+  assignments, unary) goes through `enter()`/`leave()`, capped at
+  `MAX_NESTING` to protect the C stack.
+- Diagnostics: `error(p, fmt, ...)` reports at the current token and
+  resynchronizes (`parser_sync()`); `error_at(p, tok, fmt, ...)` reports
+  without resynchronizing; `warning(p, tok, fmt, ...)`. Format
+  `error:row:col: msg` on stderr. Aim for one error per real problem: avoid
+  cascades (e.g. a failed declaration still declares the name).
 
 ## Code style
 

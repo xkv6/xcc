@@ -1,2 +1,2 @@
-error:1:8: expected expression.
+error:1:18: non-void function should return a value.
 exit: 1

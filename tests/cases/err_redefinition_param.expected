@@ -1,0 +1,2 @@
+error:1:18: redefinition of `a`.
+exit: 1

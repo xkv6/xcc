@@ -1,0 +1,2 @@
+error:1:16: void function should not return a value.
+exit: 1

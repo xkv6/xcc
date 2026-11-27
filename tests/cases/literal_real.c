@@ -1,1 +1,1 @@
-return 2.5;
+int main(void) { return 2.5; }

@@ -1,2 +1,2 @@
-error:1:8: expected expression.
+error:1:25: expression is not assignable.
 exit: 1

@@ -1,0 +1,20 @@
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+subgraph cluster_0 {
+label="f";
+f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_2 -> f0_1 [color=red]
+}
+subgraph cluster_1 {
+label="g";
+f1_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f1_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f1_2 -> f1_1 [color=red]
+}
+}
+exit: 0

@@ -1,1 +1,1 @@
-return "abc\"
+int main(void) { return "abc\" }

@@ -1,0 +1,4 @@
+error:3:10: expected expression.
+error:4:9: expected expression.
+error:10:22: use of undeclared identifier `z`.
+exit: 1

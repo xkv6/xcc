@@ -1,2 +1,2 @@
-error:1:4104: expression nested too deeply.
+error:1:2072: nested too deeply.
 exit: 1
