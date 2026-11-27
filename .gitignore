@@ -2,3 +2,4 @@
 **/*.d
 **/*.pdf
 xcc
+tests/ir_test

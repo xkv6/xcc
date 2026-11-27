@@ -7,7 +7,7 @@ SRC:=xcc.c\
      ir.c
 
 OBJ:=$(SRC:.c=.o)
-DEP:=$(SRC:.c=.d)
+DEP:=$(SRC:.c=.d) tests/ir_test.d
 
 all: xcc
 
@@ -18,11 +18,18 @@ xcc: $(OBJ)
 %.o: %.c
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-.PHONY: all graph clean
+.PHONY: all graph clean check
+check: xcc tests/ir_test
+	./tests/ir_test
+	./tests/run.sh
+
+tests/ir_test: tests/ir_test.o ir.o mem.o
+	$(CC) $(LDFLAGS) tests/ir_test.o ir.o mem.o -o $@ $(LIBS)
+
 graph: xcc
 	./xcc | dot -Tpdf -o test.pdf && zathura test.pdf
 
 clean:
-	@rm -fv $(OBJ) $(DEP) xcc
+	@rm -fv $(OBJ) $(DEP) xcc tests/ir_test tests/ir_test.o
 
 -include $(DEP)

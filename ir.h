@@ -19,6 +19,13 @@
  * each node owns a [outoff, outoff + outcap) slice of it.
  * Dead nodes go on a free list and are recycled (together with
  * their use slice) by the next node created.
+ *
+ * Pure value nodes are hash-consed (global value numbering): asking
+ * for a node that already exists returns the existing one. A node
+ * can therefore be shared by unrelated expressions, so code that
+ * holds a ref while building more nodes must pin it with
+ * ir_keep()/ir_unkeep(): a ref passed to a constructor is consumed,
+ * and the constructor deletes operands that end up with no uses.
  */
 typedef u32 ir_ref;
 #define IR_NONE 0
@@ -39,6 +46,7 @@ enum ir_op {
 	NODE_DEAD,
 	NODE_START,
 	NODE_RETURN,
+	NODE_PARAM, /* projection of Start: in[0] = Start, u.in[1] = index (not an edge) */
 	NODE_CONST_INT,
 	NODE_ADD,
 	NODE_SUB,
@@ -71,6 +79,13 @@ struct ir {
 	u32 nuses, usecap;
 	ir_ref free_list;
 	u32 live;
+	/* GVN table: linear probing, IR_NONE = empty slot. */
+	ir_ref *gvn;
+	u32 gvn_cap, gvn_used;
+	u32 gvn_shift; /* 64 - log2(gvn_cap) */
+	/* Nodes dropped by the constructor in progress (see drop()/collect()). */
+	ir_ref *garbage;
+	u32 ngarbage, garbagecap;
 };
 
 void ir_init(struct ir *ir);
@@ -97,10 +112,19 @@ static inline bool ir_is_const(const struct ir *ir, ir_ref r)
 }
 
 /*
+ * Constant folding of `x op y` (y is ignored for unary ops).
+ * Arithmetic wraps (done on u64), so folding never invokes undefined
+ * behaviour in the compiler. Returns false when the operation must
+ * not be folded (e.g. division by zero).
+ */
+bool ir_fold(enum ir_op op, i64 x, i64 y, i64 *out);
+
+/*
  * Node constructors. They run peephole optimizations (constant
  * folding) before allocating, and may return an existing node.
  */
 ir_ref ir_start(struct ir *ir);
+ir_ref ir_param(struct ir *ir, ir_ref start, u32 index);
 ir_ref ir_const(struct ir *ir, i64 value);
 ir_ref ir_unary(struct ir *ir, enum ir_op op, ir_ref a);
 ir_ref ir_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b);
@@ -108,6 +132,14 @@ ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref value);
 
 /* Delete `r` if it has no uses, then any inputs left without uses. */
 void ir_kill_if_unused(struct ir *ir, ir_ref r);
+
+/*
+ * Pin `r` (with a placeholder use) so it survives while the caller
+ * builds other nodes; unpin with ir_unkeep(). Unpinning does not
+ * delete the node.
+ */
+void ir_keep(struct ir *ir, ir_ref r);
+void ir_unkeep(struct ir *ir, ir_ref r);
 
 /* Print the live graph in Graphviz dot format. */
 void ir_dump_dot(const struct ir *ir, FILE *out);

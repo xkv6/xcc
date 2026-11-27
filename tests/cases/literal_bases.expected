@@ -1,0 +1,13 @@
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+2 [shape=rect style=rounded label="#42"]
+3 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+3 -> 1 [color=red]
+3 -> 2
+}
+exit: 0

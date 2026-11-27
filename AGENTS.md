@@ -32,11 +32,13 @@ unary `-`, and parentheses. No code generation yet.
 | `xcc.c` | `main()`, `read_file()`. |
 | `lexer.h` / `lexer.c` | `enum token_type`, 12-byte `struct token` (offset + length + type), `lexer_next()`, `lexer_position()` (offset → row/column, only for diagnostics). Keywords: gperf perfect hash → static `keywords[]` table. Character classes: static `char_class[]` table (not `<ctype.h>`). |
 | `parser.h` / `parser.c` | `ir_parse()`; private `struct parser` (all parser state lives here, no globals). |
-| `ir.h` / `ir.c` | Node/type definitions, constructors (`ir_const`, `ir_unary`, `ir_binary`, `ir_return`, `ir_start`), `ir_kill_if_unused`, constant folding, `ir_dump_dot`. |
-| `mem.h` / `mem.c` | `xmalloc`/`xrealloc` (abort on OOM) and an arena allocator with `arena_snapshot`/`arena_restore`. |
+| `ir.h` / `ir.c` | Node/type definitions, constructors (`ir_start`, `ir_param`, `ir_const`, `ir_unary`, `ir_binary`, `ir_return`), `ir_fold`, algebraic simplification, global value numbering, `ir_kill_if_unused`, `ir_keep`/`ir_unkeep`, `ir_dump_dot`. |
+| `mem.h` / `mem.c` | `xmalloc`/`xrealloc`/`xcalloc` (abort on OOM) and an arena allocator with `arena_snapshot`/`arena_restore`. |
 | `utils.h` | Fixed-width typedefs (`u8`..`u64`, `i8`..`i64`, `usize`, `f32`, `f64`), `<stdbool.h>`, `struct string`. |
 | `stb_ds.h` | Vendored third-party library; **currently unused** by the build. Do not edit. |
 | `test.c` | Default input program (not a test suite). |
+| `tests/ir_test.c` | IR unit tests + differential fuzzer (random expression trees: optimized graph vs. direct evaluation, plus leak check). |
+| `tests/run.sh`, `tests/cases/` | End-to-end golden tests: each `*.c` is compiled and stdout+stderr+exit status compared with `*.expected`. |
 | `Makefile`, `config.mk` | Build. Compiler and flags live in `config.mk`. |
 
 ## Build and run
@@ -52,11 +54,17 @@ make clean
 - New `.c` files must be added to `SRC` in the `Makefile`. Header dependencies
   are tracked automatically (`-MMD -MP`).
 - The build is **warning-free**; keep it that way.
-- No automated test suite yet. Verify changes by running `./xcc` on small
-  inputs and inspecting the graph/diagnostics. Example: `return 3 + 4 + 5 * 6 / 3 + 7;`
-  must fold to `Start`, `#24`, `Return`.
-- Run risky changes under sanitizers:
-  `cc -std=c11 -g -fsanitize=address,undefined xcc.c mem.c lexer.c parser.c ir.c -o /tmp/xcc-asan`
+- **Run `make check` after every change.** It runs `tests/ir_test` (unit
+  tests + fuzzer) and `tests/run.sh` (golden tests).
+- Run it under sanitizers for anything touching memory or the IR:
+  `make clean check CFLAGS="-std=c11 -Wall -Wextra -pedantic -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=address,undefined"`
+  (then `make clean` before a normal build).
+- New behaviour gets a golden case: add `tests/cases/<name>.c`, run
+  `tests/run.sh --update`, and **review the generated `.expected` diff** before
+  committing; never blindly regenerate to make failures go away. Node numbers
+  in the dot output are allowed to change; labels and edges must stay correct.
+- New IR rules get a unit test in `tests/ir_test.c`; the fuzzer covers
+  interactions, and should be extended (`gen()`) when new node kinds appear.
 - For performance work, measure with `valgrind --tool=callgrind` (instruction
   counts) and `valgrind --tool=massif` (heap peak) on a large generated
   input, and compare against the previous build. Don't claim a speedup
@@ -79,13 +87,29 @@ make clean
 - Dead nodes are marked `NODE_DEAD` and pushed on `ir->free_list`; the next
   `node_new()` recycles the slot (and its use slice). Delete through
   `ir_kill_if_unused()`, which also kills inputs that become unused.
-- Peephole optimizations run **in the constructors, before allocation**.
-  Constant folding reuses an operand's slot when it has no other uses, so
-  folding a long constant expression needs O(1) nodes. Folding arithmetic is
-  done on `u64` to avoid undefined behaviour in the compiler itself; division
-  by zero is never folded (the parser warns).
-- Adding a node kind: add to `enum ir_op`, write/extend a constructor (with
-  folding where applicable), and add a case to `ir_dump_dot()`.
+- Peephole optimizations run **in the constructors, before allocation**:
+  constant folding (`ir_fold`, on `u64` so the compiler never hits signed
+  overflow UB; division by zero is never folded), then algebraic rules in
+  `simplify_unary`/`simplify_binary`, then GVN lookup. Canonical forms the rules
+  rely on: for commutative ops a constant operand is on the right (otherwise
+  the lower ref first); `x - c` becomes `x + (-c)`; constants are reassociated
+  (`(x + c1) + c2 => x + (c1 + c2)`, same for `*`).
+- **Global value numbering**: pure value nodes (`gvn_eligible()`) are
+  hash-consed in `ir->gvn` (linear probing, Fibonacci hashing, backward-shift
+  deletion, no tombstones) keyed by op + the 8-byte payload `u.value` (unused
+  input slots must stay zero). Consequence: **any node may be shared**.
+- **Ownership**: a ref passed to a public constructor is consumed; operands the
+  result doesn't use are deleted. A caller that holds a ref while building
+  other nodes must pin it with `ir_keep()`/`ir_unkeep()` (the parser pins the
+  left operand while parsing the right one). Pins are placeholder uses, popped
+  in LIFO order (`remove_use` scans from the end, so this is O(1)).
+- Inside `ir.c`, rules use the `build_*` functions, which **never delete
+  anything**; dropped operands are recorded with `drop()` and deleted once by
+  `collect()` in the public `ir_unary`/`ir_binary`, which protects the result.
+  Never call the public constructors or `ir_kill_if_unused` from rule code.
+- Adding a node kind: add to `enum ir_op`, decide if it is `gvn_eligible`,
+  write a `build_*`/constructor (with folding/rules where applicable), add a
+  case to `ir_dump_dot()`, unit tests, and extend the fuzzer.
 
 ## Lexer / parser notes
 
@@ -101,6 +125,11 @@ make clean
 - New keyword: it must already be in the perfect hash (`keywords[]` slot ==
   `hash_keyword(word)`). Adding a word not in the current set requires
   regenerating the hash (gperf) and both tables.
+- Expressions are `struct value`: either an IR node or (when `node ==
+  IR_NONE`) an immediate constant. Constant subexpressions are folded with
+  `ir_fold()` and never create nodes; `materialize()` creates a constant node
+  only when it meets a non-constant operand. Keep folding logic in `ir_fold`,
+  not in the parser.
 - Grammar: `parse_statement` → `parse_expression` → `parse_addition` →
   `parse_term` → `parse_unary`. Nesting is capped at `MAX_NESTING` to
   protect the C stack. Report errors with `error(p, msg)` (prints

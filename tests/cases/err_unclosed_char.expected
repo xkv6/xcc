@@ -1,0 +1,3 @@
+error:1:8: unclosed character literal.
+error:2:1: expected expression.
+exit: 1

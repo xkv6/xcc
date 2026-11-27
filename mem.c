@@ -24,6 +24,14 @@ void *xrealloc(void *ptr, usize size)
 	return p;
 }
 
+void *xcalloc(usize count, usize size)
+{
+	void *p = calloc(count, size);
+	if (!p && count && size)
+		out_of_memory();
+	return p;
+}
+
 struct arena arena_init(usize chunk_size)
 {
 	return (struct arena) {

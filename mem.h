@@ -3,9 +3,10 @@
 
 #include "utils.h"
 
-/* malloc/realloc that abort with a message on failure. */
+/* malloc/realloc/calloc that abort with a message on failure. */
 void *xmalloc(usize size);
 void *xrealloc(void *ptr, usize size);
+void *xcalloc(usize count, usize size);
 
 /*
  * Chunked bump allocator. Chunks are a single allocation each

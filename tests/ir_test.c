@@ -1,0 +1,372 @@
+/*
+ * Unit tests for the IR: value numbering, algebraic simplification,
+ * dead-node collection. Builds graphs directly through the
+ * constructors, using Param nodes as opaque (non-constant) values.
+ */
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+#include "../ir.h"
+
+static int failures;
+static int checks;
+
+#define CHECK(cond) \
+	do { \
+		checks++; \
+		if (!(cond)) { \
+			failures++; \
+			fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #cond); \
+		} \
+	} while (0)
+
+static struct ir ir;
+static ir_ref start, x, y;
+
+static void setup(void)
+{
+	ir_init(&ir);
+	start = ir_start(&ir);
+	x = ir_param(&ir, start, 0);
+	y = ir_param(&ir, start, 1);
+	/* Params are unused until a test uses them; pin them so they stay alive. */
+	ir_keep(&ir, x);
+	ir_keep(&ir, y);
+}
+
+/* Discard an unanchored result (and whatever only it was using). */
+static void drop(ir_ref r)
+{
+	ir_kill_if_unused(&ir, r);
+}
+
+static u8 op(ir_ref r) { return ir_node(&ir, r)->op; }
+static i64 value(ir_ref r) { return ir_node(&ir, r)->u.value; }
+static bool is_const(ir_ref r, i64 v) { return op(r) == NODE_CONST_INT && value(r) == v; }
+static bool is_node(ir_ref r, u8 o, ir_ref a, ir_ref b)
+{
+	return op(r) == o && ir_in(&ir, r, 0) == a && (b == IR_NONE || ir_in(&ir, r, 1) == b);
+}
+
+/* Anchor a result with a Return and check that nothing else is alive. */
+static void expect_live_at(int line, ir_ref result, u32 expected)
+{
+	ir_return(&ir, start, result);
+	CHECK(ir.live == expected);
+	if (ir.live != expected)
+		fprintf(stderr, "  line %d: live = %" PRIu32 ", expected %" PRIu32 "\n", line, ir.live, expected);
+	ir_free(&ir);
+}
+
+#define expect_live(r, n) expect_live_at(__LINE__, (r), (n))
+
+static ir_ref c(i64 v) { return ir_const(&ir, v); }
+static ir_ref add(ir_ref a, ir_ref b) { return ir_binary(&ir, NODE_ADD, a, b); }
+static ir_ref sub(ir_ref a, ir_ref b) { return ir_binary(&ir, NODE_SUB, a, b); }
+static ir_ref mul(ir_ref a, ir_ref b) { return ir_binary(&ir, NODE_MUL, a, b); }
+static ir_ref dvd(ir_ref a, ir_ref b) { return ir_binary(&ir, NODE_DIV, a, b); }
+static ir_ref neg(ir_ref a) { return ir_unary(&ir, NODE_MINUS, a); }
+
+/* Start, x, y and Return are always alive. */
+#define BASE 4
+
+static void test_gvn(void)
+{
+	setup();
+	ir_ref k = c(7);
+	CHECK(c(7) == k);
+	drop(k);
+	CHECK(ir_param(&ir, start, 0) == x);
+	ir_ref s = add(x, y);
+	CHECK(add(y, x) == s);           /* commutative canonical order */
+	ir_ref d1 = sub(x, y), d2 = sub(y, x);
+	CHECK(d1 != d2);                 /* SUB is not commutative */
+	drop(d1);
+	drop(d2);
+	ir_ref m = mul(x, y);
+	CHECK(mul(y, x) == m);
+	drop(m);
+	expect_live(s, BASE + 1);
+
+	setup();
+	ir_ref a = sub(add(x, y), add(y, x)); /* same node twice => x - x */
+	CHECK(is_const(a, 0));
+	expect_live(a, BASE + 1);
+}
+
+static void test_folding(void)
+{
+	setup();
+	ir_ref r = mul(c(4), c(5));
+	r = add(c(3), r);
+	CHECK(is_const(r, 23));
+	expect_live(r, BASE + 1);
+
+	setup();
+	CHECK(is_const(r = neg(c(5)), -5)); drop(r);
+	CHECK(is_const(r = dvd(c(-7), c(2)), -3)); drop(r);                /* C truncates */
+	CHECK(is_const(r = dvd(c(INT64_MIN), c(-1)), INT64_MIN)); drop(r); /* wraps, no UB */
+	CHECK(is_const(r = add(c(INT64_MAX), c(1)), INT64_MIN)); drop(r);
+	r = dvd(c(1), c(0)); /* never folded */
+	CHECK(op(r) == NODE_DIV);
+	expect_live(r, BASE + 3);
+}
+
+static void test_identities(void)
+{
+	setup(); CHECK(add(x, c(0)) == x); CHECK(add(c(0), x) == x); expect_live(x, BASE);
+	setup(); CHECK(sub(x, c(0)) == x); expect_live(x, BASE);
+	setup(); CHECK(mul(x, c(1)) == x); CHECK(mul(c(1), x) == x); expect_live(x, BASE);
+	setup(); CHECK(dvd(x, c(1)) == x); expect_live(x, BASE);
+	setup(); CHECK(neg(neg(x)) == x); expect_live(x, BASE);
+
+	ir_ref r;
+	setup(); r = mul(x, c(0)); CHECK(is_const(r, 0)); expect_live(r, BASE + 1);
+	setup(); r = sub(x, x); CHECK(is_const(r, 0)); expect_live(r, BASE + 1);
+	setup(); r = mul(x, c(-1)); CHECK(is_node(r, NODE_MINUS, x, IR_NONE)); expect_live(r, BASE + 1);
+	setup(); r = dvd(x, c(-1)); CHECK(is_node(r, NODE_MINUS, x, IR_NONE)); expect_live(r, BASE + 1);
+	setup(); r = sub(c(0), x); CHECK(is_node(r, NODE_MINUS, x, IR_NONE)); expect_live(r, BASE + 1);
+	setup(); r = add(x, neg(y)); CHECK(is_node(r, NODE_SUB, x, y)); expect_live(r, BASE + 1);
+	setup(); r = add(neg(x), y); CHECK(is_node(r, NODE_SUB, y, x)); expect_live(r, BASE + 1);
+	setup(); r = sub(x, neg(y)); CHECK(r == add(x, y)); expect_live(r, BASE + 1);
+	setup(); r = neg(sub(x, y)); CHECK(is_node(r, NODE_SUB, y, x)); expect_live(r, BASE + 1);
+}
+
+static void test_reassociation(void)
+{
+	ir_ref r;
+
+	setup();
+	r = add(add(x, c(1)), c(2));
+	CHECK(op(r) == NODE_ADD && ir_in(&ir, r, 0) == x && is_const(ir_in(&ir, r, 1), 3));
+	expect_live(r, BASE + 2);
+
+	setup();
+	r = sub(x, c(3)); /* canonicalized to x + -3 */
+	CHECK(op(r) == NODE_ADD && is_const(ir_in(&ir, r, 1), -3));
+	expect_live(r, BASE + 2);
+
+	setup();
+	/*
+	 * Build inner expressions first: C leaves argument evaluation order
+	 * unspecified, and with value numbering an outer c(5) created first
+	 * would be the same node the inner call consumes (callers must
+	 * ir_keep() refs they hold across construction, as the parser does).
+	 */
+	r = sub(x, c(5));
+	r = add(r, c(5));
+	CHECK(r == x);
+	expect_live(r, BASE);
+
+	setup();
+	r = mul(mul(x, c(2)), c(3));
+	CHECK(op(r) == NODE_MUL && ir_in(&ir, r, 0) == x && is_const(ir_in(&ir, r, 1), 6));
+	expect_live(r, BASE + 2);
+
+	setup();
+	r = add(x, c(3));
+	r = add(c(2), r);
+	r = add(c(1), r); /* constants gather from either side */
+	CHECK(op(r) == NODE_ADD && ir_in(&ir, r, 0) == x && is_const(ir_in(&ir, r, 1), 6));
+	expect_live(r, BASE + 2);
+}
+
+static void test_sharing_and_keep(void)
+{
+	setup();
+	/* A shared operand must survive when one of its users is simplified away. */
+	ir_ref s = add(x, y);
+	ir_keep(&ir, s);
+	ir_ref t = add(s, c(1));
+	ir_ref u = sub(t, c(1)); /* (s + 1) - 1 => s, t becomes dead */
+	ir_unkeep(&ir, s);
+	CHECK(u == s);
+	CHECK(op(s) == NODE_ADD);
+	expect_live(u, BASE + 1);
+
+	setup();
+	/* Dead nodes are recycled: building and discarding does not grow the array. */
+	for (int i = 0; i < 1000; i++)
+		ir_kill_if_unused(&ir, add(mul(x, c(i + 2)), y));
+	CHECK(ir.count < 16);
+	expect_live(x, BASE);
+}
+
+static void test_gvn_table_growth(void)
+{
+	setup();
+	ir_ref first = c(0);
+	ir_keep(&ir, first);
+	for (int i = 1; i < 5000; i++)
+		ir_keep(&ir, c(i));
+	for (int i = 0; i < 5000; i++)
+		CHECK(c(i) == (ir_ref)(first + (ir_ref)i));
+	for (int i = 0; i < 5000; i += 2) {
+		ir_unkeep(&ir, c(i));
+		ir_kill_if_unused(&ir, c(i));
+	}
+	for (int i = 1; i < 5000; i += 2)
+		CHECK(c(i) == (ir_ref)(first + (ir_ref)i)); /* survives tombstones and rehash */
+	ir_free(&ir);
+}
+
+
+/*
+ * Differential fuzzing: build random expression trees through the IR
+ * constructors (as the parser does, pinning the left operand while the
+ * right one is built), then check that evaluating the optimized graph
+ * gives the same result as evaluating the original tree, and that no
+ * dead nodes are left behind.
+ */
+struct ast {
+	u8 op;      /* NODE_CONST_INT, NODE_PARAM or an arithmetic op */
+	i64 value;  /* constant value or param index */
+	struct ast *l, *r;
+};
+
+static struct ast ast_pool[1 << 12];
+static u32 ast_used;
+static u64 rng = 0x853c49e6748fea9bu;
+
+static u64 next_random(void)
+{
+	rng ^= rng << 13;
+	rng ^= rng >> 7;
+	rng ^= rng << 17;
+	return rng;
+}
+
+#define NPARAMS 3
+static ir_ref params[NPARAMS];
+
+static struct ast *gen(int depth, ir_ref *out)
+{
+	static const i64 interesting[] = { 0, 1, -1, 2, 3, -2, 7, INT64_MIN, INT64_MAX };
+	static const u8 ops[] = { NODE_ADD, NODE_SUB, NODE_MUL, NODE_DIV, NODE_MINUS };
+	struct ast *t = &ast_pool[ast_used++];
+
+	if (depth == 0 || next_random() % 4 == 0) {
+		if (next_random() % 2) {
+			t->op = NODE_CONST_INT;
+			t->value = interesting[next_random() % (sizeof(interesting) / sizeof(*interesting))];
+			*out = c(t->value);
+		} else {
+			t->op = NODE_PARAM;
+			t->value = (i64)(next_random() % NPARAMS);
+			*out = params[t->value];
+		}
+		return t;
+	}
+
+	ir_ref a, b;
+	t->op = ops[next_random() % (sizeof(ops) / sizeof(*ops))];
+	t->l = gen(depth - 1, &a);
+	if (t->op == NODE_MINUS) {
+		*out = neg(a);
+		return t;
+	}
+	ir_keep(&ir, a);
+	t->r = gen(depth - 1, &b);
+	ir_unkeep(&ir, a);
+	*out = ir_binary(&ir, t->op, a, b);
+	return t;
+}
+
+/* Evaluate with the same semantics as the IR (ir_fold); false on division by zero. */
+static bool eval_ast(const struct ast *t, const i64 *args, i64 *out)
+{
+	i64 x, y = 0;
+	switch (t->op) {
+	case NODE_CONST_INT: *out = t->value; return true;
+	case NODE_PARAM: *out = args[t->value]; return true;
+	}
+	if (!eval_ast(t->l, args, &x) || (t->r && !eval_ast(t->r, args, &y)))
+		return false;
+	return ir_fold(t->op, x, y, out);
+}
+
+static bool eval_ir(ir_ref r, const i64 *args, i64 *out)
+{
+	const struct ir_node *n = ir_node(&ir, r);
+	i64 x, y = 0;
+	switch (n->op) {
+	case NODE_CONST_INT: *out = n->u.value; return true;
+	case NODE_PARAM: *out = args[n->u.in[1]]; return true;
+	}
+	if (!eval_ir(n->u.in[0], args, &x) || (n->nin > 1 && !eval_ir(n->u.in[1], args, &y)))
+		return false;
+	return ir_fold(n->op, x, y, out);
+}
+
+static u32 mark_reachable(ir_ref r, u8 *seen)
+{
+	if (seen[r])
+		return 0;
+	seen[r] = 1;
+	u32 count = 1;
+	const struct ir_node *n = ir_node(&ir, r);
+	for (u8 i = 0; i < n->nin; i++)
+		count += mark_reachable(n->u.in[i], seen);
+	return count;
+}
+
+static void test_fuzz(void)
+{
+	static u8 seen[1 << 16];
+	int compared = 0, leaks = 0, mismatches = 0;
+
+	for (int iter = 0; iter < 20000; iter++) {
+		ir_init(&ir);
+		start = ir_start(&ir);
+		for (int i = 0; i < NPARAMS; i++) {
+			params[i] = ir_param(&ir, start, (u32)i);
+			ir_keep(&ir, params[i]);
+		}
+
+		ast_used = 0;
+		ir_ref result;
+		struct ast *tree = gen(1 + (int)(next_random() % 6), &result);
+		ir_ref ret = ir_return(&ir, start, result);
+
+		/* No leaks: everything alive is reachable from Return (params are pinned). */
+		memset(seen, 0, ir.count);
+		u32 reachable = mark_reachable(ret, seen);
+		for (int i = 0; i < NPARAMS; i++)
+			reachable += mark_reachable(params[i], seen);
+		if (reachable != ir.live)
+			leaks++;
+
+		for (int k = 0; k < 8; k++) {
+			i64 args[NPARAMS];
+			for (int i = 0; i < NPARAMS; i++)
+				args[i] = k < 4 ? (i64)(next_random() % 7) - 3 : (i64)next_random();
+			i64 expect, got;
+			if (!eval_ast(tree, args, &expect))
+				continue; /* division by zero is UB: any result is allowed */
+			compared++;
+			if (!eval_ir(result, args, &got) || got != expect)
+				mismatches++;
+		}
+		ir_free(&ir);
+	}
+
+	CHECK(leaks == 0);
+	CHECK(mismatches == 0);
+	CHECK(compared > 50000);
+	if (leaks || mismatches)
+		fprintf(stderr, "  fuzz: %d leaks, %d mismatches out of %d evaluations\n", leaks, mismatches, compared);
+}
+
+int main(void)
+{
+	test_gvn();
+	test_folding();
+	test_identities();
+	test_reassociation();
+	test_sharing_and_keep();
+	test_gvn_table_growth();
+	test_fuzz();
+
+	printf("ir_test: %d/%d checks passed\n", checks - failures, checks);
+	return failures != 0;
+}

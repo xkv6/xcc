@@ -1,0 +1,15 @@
+warning:1:9: division by zero.
+warning:1:15: division by zero.
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+2 -> 1 [color=red]
+2 -> 3
+3 [shape=rect style=rounded label="#0"]
+}
+exit: 0

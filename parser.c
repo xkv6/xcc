@@ -162,113 +162,170 @@ static bool parse_integer(struct parser *p, struct token t, u64 *out)
 	return true;
 }
 
-static ir_ref parse_expression(struct parser *p);
+/*
+ * An expression value: either an IR node, or (when `node` is
+ * IR_NONE) the compile-time constant `imm`. Constants are only
+ * turned into IR nodes when they meet a non-constant operand, so
+ * constant subexpressions never touch the graph.
+ */
+struct value {
+	ir_ref node;
+	i64 imm;
+};
 
-static ir_ref parse_unary_inner(struct parser *p);
+static bool value_is_const(struct value v)
+{
+	return v.node == IR_NONE;
+}
 
-static ir_ref parse_unary(struct parser *p)
+/* The IR node for `v`, creating a constant node if needed. */
+static ir_ref materialize(struct parser *p, struct value v)
+{
+	return v.node ? v.node : ir_const(p->ir, v.imm);
+}
+
+/* Wrap a constructor result, turning an unused constant node back into an immediate. */
+static struct value from_node(struct parser *p, ir_ref r)
+{
+	if (ir_is_const(p->ir, r) && ir_node(p->ir, r)->nout == 0) {
+		i64 imm = ir_node(p->ir, r)->u.value;
+		ir_kill_if_unused(p->ir, r);
+		return (struct value) { IR_NONE, imm };
+	}
+	return (struct value) { r, 0 };
+}
+
+static bool parse_expression(struct parser *p, struct value *out);
+static bool parse_unary_inner(struct parser *p, struct value *out);
+
+static bool parse_unary(struct parser *p, struct value *out)
 {
 	if (p->depth >= MAX_NESTING) {
 		error(p, "expression nested too deeply.");
-		return IR_NONE;
+		return false;
 	}
 	p->depth += 1;
-	ir_ref node = parse_unary_inner(p);
+	bool ok = parse_unary_inner(p, out);
 	p->depth -= 1;
-	return node;
+	return ok;
 }
 
-static ir_ref parse_unary_inner(struct parser *p)
+static bool parse_unary_inner(struct parser *p, struct value *out)
 {
 	struct token t = p->tok;
-	ir_ref node;
-	u64 value;
+	struct value v;
+	u64 n;
 
 	switch (t.type) {
 		case TOKEN_INTEGER:
-			if (!parse_integer(p, t, &value))
-				return IR_NONE;
+			if (!parse_integer(p, t, &n))
+				return false;
 			advance(p);
-			return ir_const(p->ir, (i64)value);
+			*out = (struct value) { IR_NONE, (i64)n };
+			return true;
 		case TOKEN_LPAREN:
 			advance(p);
-			node = parse_expression(p);
-			if (!node)
-				return IR_NONE;
+			if (!parse_expression(p, out))
+				return false;
 			if (!match(p, TOKEN_RPAREN)) {
 				error(p, "expected `)`.");
-				return IR_NONE;
+				return false;
 			}
-			return node;
+			return true;
 		case TOKEN_MINUS:
 			advance(p);
-			node = parse_unary(p);
-			if (!node)
-				return IR_NONE;
-			return ir_unary(p->ir, NODE_MINUS, node);
+			if (!parse_unary(p, &v))
+				return false;
+			if (value_is_const(v) && ir_fold(NODE_MINUS, v.imm, 0, &out->imm)) {
+				out->node = IR_NONE;
+				return true;
+			}
+			*out = from_node(p, ir_unary(p->ir, NODE_MINUS, materialize(p, v)));
+			return true;
 		default:
 			error(p, "expected expression.");
-			return IR_NONE;
+			return false;
 	}
 }
 
-static ir_ref parse_binary_rhs(struct parser *p, enum ir_op op, ir_ref lhs, ir_ref (*operand)(struct parser *))
+/* Parse the right operand of `op` (the current token) and combine it with `lhs`. */
+static bool parse_binary_rhs(struct parser *p, enum ir_op op, struct value *lhs,
+		bool (*operand)(struct parser *, struct value *))
 {
 	struct token op_tok = p->tok;
+	struct value rhs;
 	advance(p);
 
-	ir_ref rhs = operand(p);
-	if (!rhs)
-		return IR_NONE;
+	/*
+	 * With value numbering, nodes built while parsing the rhs may
+	 * share or delete nodes, so pin lhs until it gets a real use.
+	 */
+	if (lhs->node)
+		ir_keep(p->ir, lhs->node);
+	bool ok = operand(p, &rhs);
+	if (lhs->node)
+		ir_unkeep(p->ir, lhs->node);
+	if (!ok)
+		return false;
 
-	if (op == NODE_DIV && ir_is_const(p->ir, rhs) && ir_node(p->ir, rhs)->u.value == 0)
+	if (op == NODE_DIV && value_is_const(rhs) && rhs.imm == 0)
 		warning(p, op_tok, "division by zero.");
 
-	return ir_binary(p->ir, op, lhs, rhs);
+	if (value_is_const(*lhs) && value_is_const(rhs) && ir_fold(op, lhs->imm, rhs.imm, &lhs->imm))
+		return true;
+
+	ir_ref a = materialize(p, *lhs);
+	ir_ref b = materialize(p, rhs); /* ir_const() never deletes nodes */
+	*lhs = from_node(p, ir_binary(p->ir, op, a, b));
+	return true;
 }
 
-static ir_ref parse_term(struct parser *p)
+static bool parse_term(struct parser *p, struct value *out)
 {
-	ir_ref lhs = parse_unary(p);
+	if (!parse_unary(p, out))
+		return false;
 
-	while (lhs) {
-		if (match_peek(p, TOKEN_STAR))
-			lhs = parse_binary_rhs(p, NODE_MUL, lhs, parse_unary);
-		else if (match_peek(p, TOKEN_SLASH))
-			lhs = parse_binary_rhs(p, NODE_DIV, lhs, parse_unary);
-		else
-			break;
+	for (;;) {
+		if (match_peek(p, TOKEN_STAR)) {
+			if (!parse_binary_rhs(p, NODE_MUL, out, parse_unary))
+				return false;
+		} else if (match_peek(p, TOKEN_SLASH)) {
+			if (!parse_binary_rhs(p, NODE_DIV, out, parse_unary))
+				return false;
+		} else {
+			return true;
+		}
 	}
-
-	return lhs;
 }
 
-static ir_ref parse_addition(struct parser *p)
+static bool parse_addition(struct parser *p, struct value *out)
 {
-	ir_ref lhs = parse_term(p);
+	if (!parse_term(p, out))
+		return false;
 
-	while (lhs) {
-		if (match_peek(p, TOKEN_PLUS))
-			lhs = parse_binary_rhs(p, NODE_ADD, lhs, parse_term);
-		else if (match_peek(p, TOKEN_MINUS))
-			lhs = parse_binary_rhs(p, NODE_SUB, lhs, parse_term);
-		else
-			break;
+	for (;;) {
+		if (match_peek(p, TOKEN_PLUS)) {
+			if (!parse_binary_rhs(p, NODE_ADD, out, parse_term))
+				return false;
+		} else if (match_peek(p, TOKEN_MINUS)) {
+			if (!parse_binary_rhs(p, NODE_SUB, out, parse_term))
+				return false;
+		} else {
+			return true;
+		}
 	}
-
-	return lhs;
 }
 
-static ir_ref parse_expression(struct parser *p)
+static bool parse_expression(struct parser *p, struct value *out)
 {
-	return parse_addition(p);
+	return parse_addition(p, out);
 }
 
 static ir_ref parse_statement(struct parser *p)
 {
 	if (match(p, TOKEN_RETURN)) {
-		ir_ref expr = parse_expression(p);
-		if (!expr)
+		struct value v;
+		if (!parse_expression(p, &v))
 			return IR_NONE;
 
 		if (!match(p, TOKEN_SEMICOLON)) {
@@ -276,7 +333,7 @@ static ir_ref parse_statement(struct parser *p)
 			return IR_NONE;
 		}
 
-		return ir_return(p->ir, p->ctrl, expr);
+		return ir_return(p->ir, p->ctrl, materialize(p, v));
 	}
 
 	error(p, "expected statement.");
