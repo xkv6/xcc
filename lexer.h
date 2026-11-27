@@ -2,11 +2,10 @@
 #define LEXER_H
 
 #include "utils.h"
-#include "mem.h"
 
 struct source_pos {
-	usize row;
-	usize column;
+	u32 row;
+	u32 column;
 };
 
 enum token_type {
@@ -50,6 +49,7 @@ enum token_type {
 	TOKEN_DOT, // .
 	TOKEN_TRIPLE_DOT, // ...
 	TOKEN_BANG, // !
+	TOKEN_TILDE, // ~
 	TOKEN_COMMA, // ,
 	TOKEN_LPAREN, // (
 	TOKEN_RPAREN, // )
@@ -69,6 +69,7 @@ enum token_type {
 	TOKEN_UNSIGNED,
 	TOKEN_SIGNED,
 	TOKEN_BOOL,
+	TOKEN_VOID,
 
 	TOKEN_INTEGER,
 	TOKEN_REAL,
@@ -94,24 +95,52 @@ enum token_type {
 	TOKEN_STRUCT,
 	TOKEN_ENUM,
 	TOKEN_UNION,
+
+	TOKEN_AUTO,
+	TOKEN_REGISTER,
+	TOKEN_RESTRICT,
+	TOKEN_INLINE,
+	TOKEN_TYPEDEF,
+	TOKEN_SIZEOF,
+	TOKEN_TYPEOF,
+	TOKEN_TYPEOF_UNQUAL,
+	TOKEN_ALIGNAS,
+	TOKEN_ALIGNOF,
+	TOKEN_ATOMIC,
+	TOKEN_BITINT,
+	TOKEN_COMPLEX,
+	TOKEN_IMAGINARY,
+	TOKEN_GENERIC,
+	TOKEN_NORETURN,
+	TOKEN_STATIC_ASSERT,
+	TOKEN_THREAD_LOCAL,
 };
 
+/*
+ * Tokens are 12 bytes and are produced on demand, so the
+ * compiler never holds a token list in memory. The lexeme
+ * is `source[offset .. offset + length)`; for string and
+ * character literals it excludes the quotes. Row and
+ * column are only computed when needed (diagnostics), via
+ * `lexer_position()`.
+ */
 struct token {
-	enum token_type type;
-	struct source_pos position;
-	struct string lexeme;
-	struct token *next;
+	u32 offset;
+	u32 length;
+	u8 type; /* enum token_type */
 };
-
 
 struct lexer {
-	usize column, row, index, size;
-	char *source;
-	struct token *tokens;
-	struct token *tail;
-	struct arena *allocator;
+	/* Must be NUL-terminated: `source[size] == '\0'`. */
+	const char *source;
+	u32 pos;
+	u32 size;
+	/* Message for the last TOKEN_ERROR returned. */
+	const char *error;
 };
 
-struct lexer *lexer_init(char *source, usize size, struct arena *allocator);
+void lexer_init(struct lexer *l, const char *source, u32 size);
+struct token lexer_next(struct lexer *l);
+struct source_pos lexer_position(const char *source, u32 offset);
 
 #endif

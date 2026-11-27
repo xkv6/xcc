@@ -3,20 +3,26 @@ include config.mk
 SRC:=xcc.c\
      mem.c\
      lexer.c\
-     parser.c
+     parser.c\
+     ir.c
 
 OBJ:=$(SRC:.c=.o)
+DEP:=$(SRC:.c=.d)
 
-all: $(OBJ)
-	$(CC) $(LIBS) $(OBJ) -o xcc
+all: xcc
 
+xcc: $(OBJ)
+	$(CC) $(LDFLAGS) $(OBJ) -o $@ $(LIBS)
+
+# -MMD -MP: track header dependencies so editing a .h rebuilds its users.
 %.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-.PHONY: graph
-graph: all
-	$(shell ./xcc | dot -Tpdf -o test.pdf && zathura test.pdf)
+.PHONY: all graph clean
+graph: xcc
+	./xcc | dot -Tpdf -o test.pdf && zathura test.pdf
 
-.PHONY: clean
 clean:
-	@rm -rfv $(OBJ) xcc
+	@rm -fv $(OBJ) $(DEP) xcc
+
+-include $(DEP)

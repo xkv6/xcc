@@ -1,81 +1,60 @@
 #include <stdio.h>
-#include <stdalign.h>
+#include <stdlib.h>
 
 #include "utils.h"
 #include "mem.h"
-#include "lexer.h"
+#include "ir.h"
 #include "parser.h"
 
-void print_ir(struct ir_node *node)
+/* Read a whole file into a NUL-terminated heap buffer. */
+static char *read_file(const char *path, u32 *size)
 {
-	char op;
-	switch (node->type) {
-		case NODE_CONST_INT:
-			printf("%lu [shape=rect style=rounded label=\"#%ld\"]\n", node->id, node->data.integer);
-			break;
-		case NODE_START:
-			printf("%lu [shape=rect style=filled fillcolor=lemonchiffon1 label=\"Start\"]\n", node->id);
-			break;
-		case NODE_RETURN:
-			print_ir(node->inputs[0]);
-			print_ir(node->inputs[1]);
-
-			printf("%lu [shape=rect style=filled fillcolor=lemonchiffon1 label=\"Return\"]\n", node->id);
-
-			printf("%lu -> %lu [color=red]\n", node->id, node->inputs[0]->id);
-			printf("%lu -> %lu\n", node->id, node->inputs[1]->id);
-			break;
-		case NODE_ADD:
-		case NODE_SUB:
-		case NODE_MUL:
-		case NODE_DIV:
-			print_ir(node->inputs[0]);
-			print_ir(node->inputs[1]);
-
-			switch(node->type) {
-				case NODE_ADD:
-					op = '+';
-					break;
-				case NODE_SUB:
-					op = '-';
-					break;
-				case NODE_MUL:
-					op = '*';
-					break;
-				case NODE_DIV:
-					op = '/';
-					break;
-			}
-
-			printf("%lu [shape=rect style=rounded label=\"%c\"]\n", node->id, op);
-
-			printf("%lu -> %lu\n", node->id, node->inputs[0]->id);
-			printf("%lu -> %lu\n", node->id, node->inputs[1]->id);
-			break;
+	FILE *fp = fopen(path, "rb");
+	if (!fp) {
+		perror(path);
+		return NULL;
 	}
-}
 
-int main(void)
-{
-	FILE *fp = fopen("test.c", "r");
-	fseek(fp, 0, SEEK_END);
-	usize file_len = ftell(fp);
-	fseek(fp, 0, SEEK_SET);
-	char source[file_len+1];
-	fread(source, file_len, 1, fp);
-	source[file_len] = '\0';
+	long len = -1;
+	if (fseek(fp, 0, SEEK_END) == 0)
+		len = ftell(fp);
+	if (len < 0 || (unsigned long)len >= UINT32_MAX || fseek(fp, 0, SEEK_SET) != 0) {
+		fprintf(stderr, "%s: cannot read file (unseekable or larger than 4 GiB)\n", path);
+		fclose(fp);
+		return NULL;
+	}
+
+	char *source = xmalloc((usize)len + 1);
+	if (fread(source, 1, (usize)len, fp) != (usize)len) {
+		perror(path);
+		fclose(fp);
+		free(source);
+		return NULL;
+	}
+	source[len] = '\0';
 	fclose(fp);
 
-	struct arena token_allocator = arena_init(sizeof(struct token) * 512, alignof(struct token));
-	struct lexer *lex = lexer_init(source, file_len, &token_allocator);
+	*size = (u32)len;
+	return source;
+}
 
-	struct arena ir_allocator = arena_init(sizeof(struct ir_node) * 512, alignof(struct ir_node));
+int main(int argc, char **argv)
+{
+	const char *path = argc > 1 ? argv[1] : "test.c";
+	u32 size;
+	char *source = read_file(path, &size);
+	if (!source)
+		return 1;
 
-	struct parser *p = ir_parse(lex->tokens, &ir_allocator);
+	struct ir ir;
+	ir_init(&ir);
 
-	printf("digraph D {\nbgcolor=\"white\";\nsplines=polyline;\nrankdir=BT;\nordering=\"in\";\nconcentrate=\"true\";\n");
-	print_ir(p->ir);
-	printf("}\n");
+	bool ok = ir_parse(&ir, source, size);
+	if (ok)
+		ir_dump_dot(&ir, stdout);
 
-	return 0;
+	ir_free(&ir);
+	free(source);
+
+	return ok ? 0 : 1;
 }
