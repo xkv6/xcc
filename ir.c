@@ -86,6 +86,7 @@ static const struct {
 	[NODE_ALLOCA] = { "Alloca", 0 },
 	[NODE_STACKSAVE] = { "StackSave", 0 },
 	[NODE_STACKRESTORE] = { "StackRestore", 0 },
+	[NODE_JUMPTABLE] = { "JumpTable", 0 },
 };
 
 const char *ir_op_name(enum ir_op op)
@@ -139,6 +140,7 @@ void ir_reset(struct ir *ir)
 	ir->nslots = 0;
 	ir->is_variadic = false;
 	ir->nsigs = ir->nargs = ir->nfields = 0;
+	ir->ntables = ir->ntable_entries = 0;
 }
 
 void ir_free(struct ir *ir)
@@ -153,6 +155,11 @@ void ir_free(struct ir *ir)
 	free(ir->sigs);
 	free(ir->args);
 	free(ir->fields);
+	free(ir->tables);
+	free(ir->table_entries);
+	ir->tables = NULL;
+	ir->table_entries = NULL;
+	ir->ntables = ir->captables = ir->ntable_entries = ir->captable_entries = 0;
 	ir->sigs = NULL;
 	ir->args = NULL;
 	ir->fields = NULL;
@@ -1707,6 +1714,28 @@ ir_ref ir_cproj(struct ir *ir, ir_ref if_node, u32 index)
 	return r;
 }
 
+ir_ref ir_jumptable(struct ir *ir, ir_ref ctrl, ir_ref index, u32 n, const u32 *entries, u32 ntargets)
+{
+	GROW(ir->tables, ir->ntables, ir->captables);
+	struct ir_table *t = &ir->tables[ir->ntables];
+	t->first = ir->ntable_entries;
+	t->n = n;
+	t->ntargets = ntargets;
+	for (u32 i = 0; i < n; i++) {
+		GROW(ir->table_entries, ir->ntable_entries, ir->captable_entries);
+		ir->table_entries[ir->ntable_entries++] = entries[i];
+	}
+	ir_keep(ir, index);
+	ir_ref k = ir_const(ir, IR_I32, ir->ntables++);
+	ir_unkeep(ir, index);
+	ir_ref r = node_new(ir, NODE_JUMPTABLE, 0, type_tuple);
+	ext_alloc(ir, r, 3);
+	add_input(ir, r, ctrl);
+	add_input(ir, r, index);
+	add_input(ir, r, k);
+	return r;
+}
+
 ir_ref ir_region(struct ir *ir, u32 n, const ir_ref *ctrls)
 {
 	ir_ref r = node_new(ir, NODE_REGION, 0, type_ctrl);
@@ -2005,7 +2034,7 @@ void ir_simplify_control(struct ir *ir)
 				if (!a || !b || ir->nodes[a].op != NODE_CPROJ || ir->nodes[b].op != NODE_CPROJ)
 					continue;
 				ir_ref iff = ir_in(ir, a, 0);
-				if (ir_in(ir, b, 0) != iff || ir->nodes[a].nout != 1 || ir->nodes[b].nout != 1)
+				if (ir_in(ir, b, 0) != iff || ir->nodes[iff].op != NODE_IF || ir->nodes[a].nout != 1 || ir->nodes[b].nout != 1)
 					continue;
 				replace_control(ir, r, ir_in(ir, iff, 0));
 				destroy(ir, a);
@@ -2224,12 +2253,27 @@ void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
 			w_lit(&w, " [shape=rect style=filled fillcolor=lemonchiffon1 label=\"");
 			w_str(&w, ops[n->op].name);
 			break;
+		case NODE_JUMPTABLE: {
+			/* JumpTable t0 t1 ...: the target of each entry */
+			w_lit(&w, " [shape=rect style=filled fillcolor=lemonchiffon1 label=\"JumpTable");
+			const struct ir_table *t = &ir->tables[ir->nodes[ir_in(ir, r, 2)].u.value];
+			for (u32 i = 0; i < t->n; i++) {
+				w_lit(&w, " ");
+				w_u32(&w, ir->table_entries[t->first + i]);
+			}
+			nin = 2; /* (the table constant is not drawn) */
+			break;
+		}
 		case NODE_CPROJ:
 			w_lit(&w, " [shape=rect style=filled fillcolor=lemonchiffon1 label=\"");
-			if (n->u.in[1] == 0)
+			if (ir->nodes[ir_in(ir, r, 0)].op == NODE_JUMPTABLE) {
+				w_lit(&w, "Target ");
+				w_u32(&w, n->u.in[1]);
+			} else if (n->u.in[1] == 0) {
 				w_lit(&w, "True");
-			else
+			} else {
 				w_lit(&w, "False");
+			}
 			nin = 1;
 			break;
 		case NODE_PARAM:

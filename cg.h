@@ -93,7 +93,7 @@ struct mblock {
 	struct minst *insts;
 	u32 ninsts, capinsts;
 	u32 *preds, npreds;    /* preds[i]: where Phi input i comes from */
-	u32 succs[2], nsuccs;
+	u32 *succs, nsuccs, capsuccs; /* (jump tables: more than two) */
 	u32 idom;
 	u32 loop_depth;
 	u32 order;             /* in the layout (and dominance-compatible) order */
@@ -111,6 +111,7 @@ struct vreg {
 	u64 allowed;           /* registers it may get (one: a fixed register) */
 	u64 forbidden;         /* registers it must not get (clobbered or fixed while it is live) */
 	u32 hint;              /* preferred register (or 0) */
+	u32 affinity;          /* a virtual register whose register it would rather share (copies, Phis), or 0 */
 	u32 preg;              /* the assigned register */
 	u32 slot;              /* spilled: frame slot + 1 */
 	float cost;            /* spill cost (uses weighted by loop depth) */
@@ -146,6 +147,8 @@ struct target {
 	void (*swap)(struct cg *g, struct minst *out, u32 a, u32 b, u8 cls);
 	/* Append an unconditional jump from block `from` to `to`. */
 	void (*jump)(struct cg *g, u32 from, u32 to);
+	/* Can instruction m (one definition, no register inputs) be repeated anywhere instead of spilling its value? */
+	bool (*rematerializable)(struct cg *g, const struct minst *m);
 	/* The opcode's name (for --mir dumps). */
 	const char *(*op_name)(u16 op);
 };
@@ -162,6 +165,9 @@ struct cg {
 	struct arena arena;            /* per function */
 	const struct ir *ir;
 	bool dump;                     /* print the machine code (--mir) */
+	bool no_red_zone;              /* -mno-red-zone: nothing below the stack pointer (kernels) */
+	bool frame_pointer;            /* -fno-omit-frame-pointer: always a frame pointer */
+	u64 allocatable[RC_COUNT];     /* this function's (the target may add a register it doesn't need, e.g. rbp) */
 	u32 rodata_sym;                /* the .rodata section symbol (constants), + 1 */
 
 	/* blocks */
@@ -190,6 +196,11 @@ struct cg {
 
 	u64 *live_buf;                 /* liveness sets of all blocks (reused) */
 	usize live_cap;
+
+	/* --stats: totals over the functions compiled */
+	struct {
+		u64 functions, insts, moves, spill_stores, reloads, rounds;
+	} stats;
 };
 
 /* Run the whole pipeline for one function (its symbol: an obj symbol index). */

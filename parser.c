@@ -139,6 +139,8 @@ struct snaplist {
 struct case_label {
 	i64 value;
 	u32 offset, length;
+	ir_ref region;         /* the label's merge, whose input `slot` the dispatch fills */
+	u32 slot;
 };
 
 enum { JUMP_LOOP, JUMP_SWITCH };
@@ -5276,6 +5278,172 @@ static void parse_break_continue(struct parser *p, struct token kw)
 	expect_semicolon(p, is_break ? "after 'break'" : "after 'continue'");
 }
 
+/* Case order by value (for the search), under the selector's signedness. */
+static bool case_less(const struct case_label *a, const struct case_label *b, bool is_signed)
+{
+	return is_signed ? a->value < b->value : (u64)a->value < (u64)b->value;
+}
+
+/*
+ * The dispatch of a switch, built once all its cases are known: a binary
+ * search on the case values, with short chains of equality tests at the
+ * leaves. The jumps to the cases fill their labels' inputs; the paths that
+ * matched nothing are returned (at most 64: they are few, one per leaf).
+ */
+/* The span of the (sorted) cases idx[0..n), as an unsigned count of values, in the selector's width. */
+static u64 case_span(struct parser *p, struct jump_ctx *sw, const u32 *idx, u32 n)
+{
+	struct ctype t = irt(p, sw->sel_type);
+	u64 d = (u64)sw->cases[idx[n - 1]].value - (u64)sw->cases[idx[0]].value;
+	if (t.bits < 64)
+		d &= (1ull << t.bits) - 1;
+	return d;
+}
+
+/*
+ * A jump table for the cases idx[0..n): one unsigned test of the range
+ * (sel - lo <= hi - lo), then an entry per value; the values without a
+ * case go to no match.
+ */
+static void switch_table(struct parser *p, struct jump_ctx *sw, const u32 *idx, u32 n, ir_ref ctrl, ir_ref *nomatch,
+			 u32 *nnomatch, u64 span)
+{
+	struct ctype t = irt(p, sw->sel_type);
+	i64 lo = sw->cases[idx[0]].value;
+	ir_ref k = ir_const(&p->ir, t, lo);
+	ir_ref diff = ir_binary(&p->ir, NODE_SUB, sw->sel, k);
+	pin(p, diff);
+	ir_ref limit = ir_const(&p->ir, t, ir_normalize(t, (i64)span));
+	ir_ref in_range = ir_binary(&p->ir, NODE_ULE, diff, limit);
+	ir_ref iff = ir_if(&p->ir, ctrl, in_range);
+	ir_ref yes = ir_cproj(&p->ir, iff, 0);
+	nomatch[(*nnomatch)++] = ir_cproj(&p->ir, iff, 1);
+	unpin(p, diff);
+	ir_ref index = t.bits < 64 ? ir_unary(&p->ir, NODE_ZEXT, IR_I64, diff) : diff;
+
+	/* targets: one per case (in order), then "no case" if the range has holes */
+	u32 count = (u32)span + 1, hole = n;
+	u32 *entries = xmalloc(count * sizeof(*entries));
+	for (u32 i = 0; i < count; i++)
+		entries[i] = hole;
+	for (u32 i = 0; i < n; i++) {
+		u64 at = (u64)sw->cases[idx[i]].value - (u64)lo;
+		if (t.bits < 64)
+			at &= (1ull << t.bits) - 1;
+		entries[at] = i;
+	}
+	bool holes = count > n;
+	ir_ref jt = ir_jumptable(&p->ir, yes, index, count, entries, n + (holes ? 1 : 0));
+	free(entries);
+	for (u32 i = 0; i < n; i++) {
+		const struct case_label *c = &sw->cases[idx[i]];
+		ir_set_input(&p->ir, c->region, c->slot, ir_cproj(&p->ir, jt, i));
+	}
+	if (holes)
+		nomatch[(*nnomatch)++] = ir_cproj(&p->ir, jt, hole);
+}
+
+/* A run of consecutive sorted cases: a table when dense, else single cases. */
+struct case_cluster {
+	u32 first, n;
+	bool table;
+};
+
+/* Binary search over clusters cl[0..n); single cases at the leaves are tested in chains of up to 3. */
+static void switch_tree(struct parser *p, struct jump_ctx *sw, const u32 *idx, const struct case_cluster *cl, u32 n,
+			ir_ref ctrl, ir_ref *nomatch, u32 *nnomatch, bool is_signed)
+{
+	struct ctype t = irt(p, sw->sel_type);
+	if (n == 1 && cl[0].table) {
+		switch_table(p, sw, idx + cl[0].first, cl[0].n, ctrl, nomatch, nnomatch, case_span(p, sw, idx + cl[0].first, cl[0].n));
+		return;
+	}
+	if (n <= 3 || *nnomatch >= 60) {
+		bool simple = true;
+		for (u32 i = 0; i < n; i++)
+			simple &= !cl[i].table;
+		if (simple || *nnomatch >= 60) {
+			for (u32 i = 0; i < n; i++) {
+				for (u32 j = 0; j < cl[i].n; j++) {
+					const struct case_label *c = &sw->cases[idx[cl[i].first + j]];
+					ir_ref k = ir_const(&p->ir, t, c->value);
+					ir_ref cmp = ir_binary(&p->ir, NODE_EQ, sw->sel, k);
+					ir_ref iff = ir_if(&p->ir, ctrl, cmp);
+					ir_set_input(&p->ir, c->region, c->slot, ir_cproj(&p->ir, iff, 0));
+					ctrl = ir_cproj(&p->ir, iff, 1);
+				}
+			}
+			nomatch[(*nnomatch)++] = ctrl;
+			return;
+		}
+	}
+	u32 mid = n / 2;
+	ir_ref k = ir_const(&p->ir, t, sw->cases[idx[cl[mid].first]].value);
+	ir_ref cmp = ir_binary(&p->ir, is_signed ? NODE_SLT : NODE_ULT, sw->sel, k);
+	ir_ref iff = ir_if(&p->ir, ctrl, cmp);
+	ir_ref below = ir_cproj(&p->ir, iff, 0), above = ir_cproj(&p->ir, iff, 1);
+	switch_tree(p, sw, idx, cl, mid, below, nomatch, nnomatch, is_signed);
+	switch_tree(p, sw, idx, cl + mid, n - mid, above, nomatch, nnomatch, is_signed);
+}
+
+static u32 switch_dispatch(struct parser *p, struct jump_ctx *sw, ir_ref *nomatch)
+{
+	u32 nnomatch = 0;
+	if (!live(sw->dispatch)) {
+		for (u32 i = 0; i < sw->ncases; i++)
+			if (sw->cases[i].region)
+				ir_region_remove_input(&p->ir, sw->cases[i].region, sw->cases[i].slot);
+		return 0;
+	}
+	if (!sw->sel) {
+		/* a constant selector: straight to its case */
+		ir_ref ctrl = sw->dispatch;
+		for (u32 i = 0; i < sw->ncases; i++) {
+			if (sw->cases[i].value == sw->sel_imm) {
+				ir_set_input(&p->ir, sw->cases[i].region, sw->cases[i].slot, ctrl);
+				ctrl = IR_NONE;
+			} else {
+				ir_region_remove_input(&p->ir, sw->cases[i].region, sw->cases[i].slot);
+			}
+		}
+		if (ctrl)
+			nomatch[nnomatch++] = ctrl;
+		return nnomatch;
+	}
+	bool is_signed = type_is_signed(&p->types, sw->sel_type);
+	u32 *idx = xmalloc((sw->ncases + 1) * sizeof(*idx));
+	for (u32 i = 0; i < sw->ncases; i++) {
+		/* insertion sort: switches are small, and mostly in order already */
+		u32 j = i;
+		while (j > 0 && case_less(&sw->cases[i], &sw->cases[idx[j - 1]], is_signed)) {
+			idx[j] = idx[j - 1];
+			j--;
+		}
+		idx[j] = i;
+	}
+	/*
+	 * Clusters, greedily from the smallest value: the longest run of 4 or
+	 * more cases where at least a third of the values have one is a table
+	 * (an indirect jump); the other cases stand alone.
+	 */
+	struct case_cluster *cl = xmalloc((sw->ncases + 1) * sizeof(*cl));
+	u32 ncl = 0;
+	for (u32 i = 0; i < sw->ncases;) {
+		u32 best = 1;
+		for (u32 j = i + 3; j < sw->ncases; j++) {
+			u64 span = case_span(p, sw, idx + i, j - i + 1);
+			if (span < 4096 && span + 1 <= 3 * (u64)(j - i + 1))
+				best = j - i + 1;
+		}
+		cl[ncl++] = (struct case_cluster) { i, best, best >= 4 };
+		i += best;
+	}
+	switch_tree(p, sw, idx, cl, ncl, sw->dispatch, nomatch, &nnomatch, is_signed);
+	free(cl);
+	free(idx);
+	return nnomatch;
+}
+
 static void parse_switch(struct parser *p)
 {
 	struct value sel;
@@ -5310,14 +5478,21 @@ static void parse_switch(struct parser *p)
 
 	/* Falling off the end leaves the switch; so does "no case matched" without a default. */
 	snaplist_add(p, &ctx.breaks, p->ctrl);
+	ir_ref nomatch[64];
+	u32 nnomatch = switch_dispatch(p, &ctx, nomatch);
 	if (ctx.has_default) {
-		if (live(ctx.dispatch))
-			ir_set_input(&p->ir, ctx.default_region, ctx.default_slot, ctx.dispatch);
-		else /* every value has a case: the default is only reached by falling through */
+		if (nnomatch) {
+			/* (the paths that matched nothing all have the bindings at the switch: no Phis) */
+			ir_ref c = nnomatch == 1 ? nomatch[0] : ir_region(&p->ir, nnomatch, nomatch);
+			ir_set_input(&p->ir, ctx.default_region, ctx.default_slot, c);
+		} else { /* every value has a case: the default is only reached by falling through */
 			ir_region_remove_input(&p->ir, ctx.default_region, ctx.default_slot);
+		}
 	} else {
-		snaplist_add(p, &ctx.breaks, ctx.dispatch);
-		snapshot_set_values(p, &ctx.breaks.v[ctx.breaks.n - 1], &ctx.entry);
+		for (u32 i = 0; i < nnomatch; i++) {
+			snaplist_add(p, &ctx.breaks, nomatch[i]);
+			snapshot_set_values(p, &ctx.breaks.v[ctx.breaks.n - 1], &ctx.entry);
+		}
 	}
 	merge_list(p, &ctx.breaks);
 
@@ -5338,8 +5513,8 @@ static struct jump_ctx *innermost_switch(struct parser *p)
 	return NULL;
 }
 
-/* A label: merge falling through with a jump from the switch (bindings at the switch). */
-static void enter_label(struct parser *p, struct jump_ctx *sw, ir_ref taken)
+/* A label: merge falling through with a jump from the switch (bindings at the switch), filled in at its end. */
+static void enter_label(struct parser *p, struct jump_ctx *sw, ir_ref taken, ir_ref *region, u32 *region_slot)
 {
 	struct arena_mark mark = arena_snapshot(&p->arena);
 	struct snapshot s[2];
@@ -5350,8 +5525,8 @@ static void enter_label(struct parser *p, struct jump_ctx *sw, ir_ref taken)
 	snapshot_set_values(p, &s[1], &sw->entry);
 	merge(p, s, 2, order, &slot);
 	if (taken == CTRL_PLACEHOLDER) {
-		sw->default_region = p->ctrl;
-		sw->default_slot = slot;
+		*region = p->ctrl;
+		*region_slot = slot;
 	}
 	snapshot_release(p, &s[0]);
 	snapshot_release(p, &s[1]);
@@ -5397,25 +5572,18 @@ static void parse_case(struct parser *p, struct token kw)
 		sw->capcases = sw->capcases ? sw->capcases * 2 : 16;
 		sw->cases = xrealloc(sw->cases, sw->capcases * sizeof(*sw->cases));
 	}
-	sw->cases[sw->ncases++] = (struct case_label) { v.imm, orig.begin, orig.end - orig.begin };
+	struct case_label *c = &sw->cases[sw->ncases++];
+	*c = (struct case_label) { v.imm, orig.begin, orig.end - orig.begin, IR_NONE, 0 };
 	vla_jump_ok(p, sw->vla_seq, kw.offset, kw.length, "cannot jump from switch statement to this case label");
 
-	/* Dispatch: test this value on the "nothing matched yet" path. */
-	ir_ref taken = IR_NONE;
+	/* The jump from the dispatch: built when all the cases are known (end of the switch). */
 	if (live(sw->dispatch)) {
-		if (!sw->sel) {
-			if (sw->sel_imm == v.imm) {
-				taken = sw->dispatch;
-				sw->dispatch = IR_NONE;
-			}
-		} else {
-			ir_ref cmp = ir_binary(&p->ir, NODE_EQ, sw->sel, ir_const(&p->ir, irt(p, sw->sel_type), v.imm));
-			ir_ref iff = ir_if(&p->ir, sw->dispatch, cmp);
-			taken = ir_cproj(&p->ir, iff, 0);
-			sw->dispatch = ir_cproj(&p->ir, iff, 1);
-		}
+		ir_ref region = IR_NONE;
+		u32 slot = 0;
+		enter_label(p, sw, CTRL_PLACEHOLDER, &region, &slot);
+		sw->cases[sw->ncases - 1].region = region;
+		sw->cases[sw->ncases - 1].slot = slot;
 	}
-	enter_label(p, sw, taken);
 }
 
 static void parse_default(struct parser *p, struct token kw)
@@ -5439,7 +5607,7 @@ static void parse_default(struct parser *p, struct token kw)
 	sw->default_offset = kw.offset;
 	vla_jump_ok(p, sw->vla_seq, kw.offset, kw.length, "cannot jump from switch statement to this case label");
 	/* "Nothing matched" reaches the label once all the cases are known. */
-	enter_label(p, sw, CTRL_PLACEHOLDER);
+	enter_label(p, sw, CTRL_PLACEHOLDER, &sw->default_region, &sw->default_slot);
 }
 
 /* ---------------------------------------------------------------- */

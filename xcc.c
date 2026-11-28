@@ -124,6 +124,9 @@ static void usage(FILE *out)
 	      "  -l lib, -L dir  passed to the linker (and any file not ending in .c)\n"
 	      "  --dot         print the optimized Sea of Nodes graphs (Graphviz) instead\n"
 	      "  --mir         print the machine code before and after register allocation\n"
+	      "  --stats       print register allocation statistics (to stderr)\n"
+	      "  -mno-red-zone do not use the 128 bytes below the stack pointer (kernel code)\n"
+	      "  -fno-omit-frame-pointer  keep rbp as the frame pointer in every function\n"
 	      "  -I dir        search dir for #include files (before the system directories)\n"
 	      "  -D name[=v]   define a macro (value 1 by default)\n"
 	      "  -U name       undefine a macro\n"
@@ -196,7 +199,7 @@ int main(int argc, char **argv)
 {
 	struct options opt = { 0 };
 	struct strs files = { 0 }, incs = { 0 }, defs = { 0 }, undefs = { 0 }, sys = { 0 }, link = { 0 };
-	bool only_pp = false, deps = false, nostdinc = false, dot_mode = false, mir = false, compile_only = false;
+	bool only_pp = false, deps = false, nostdinc = false, dot_mode = false, mir = false, stats = false, no_red_zone = false, frame_pointer = false, compile_only = false;
 	const char *output = NULL;
 
 	for (int i = 1; i < argc; i++) {
@@ -217,6 +220,16 @@ int main(int argc, char **argv)
 			dot_mode = true;
 		} else if (strcmp(a, "--mir") == 0) {
 			mir = true;
+		} else if (strcmp(a, "--stats") == 0) {
+			stats = true;
+		} else if (strcmp(a, "-mno-red-zone") == 0) {
+			no_red_zone = true;
+		} else if (strcmp(a, "-mred-zone") == 0) {
+			no_red_zone = false;
+		} else if (strcmp(a, "-fno-omit-frame-pointer") == 0) {
+			frame_pointer = true;
+		} else if (strcmp(a, "-fomit-frame-pointer") == 0) {
+			frame_pointer = false;
 		} else if (strcmp(a, "--pp-deps") == 0) {
 			deps = true;
 		} else if (strcmp(a, "-nostdinc") == 0) {
@@ -301,6 +314,8 @@ int main(int argc, char **argv)
 			obj_init(&c.obj);
 			cg_init(&c.cg, &target_x86_64, &c.obj);
 			c.cg.dump = mir;
+			c.cg.no_red_zone = no_red_zone;
+			c.cg.frame_pointer = frame_pointer;
 			bool parsed = parse_translation_unit(r.text, r.size, &d, &opt, code_function, code_global, &c);
 			ok &= parsed;
 			if (parsed && pp_ok) {
@@ -340,6 +355,10 @@ int main(int argc, char **argv)
 				if (compile_only)
 					free(path);
 			}
+			if (stats)
+				fprintf(stderr, "%s: %" PRIu64 " functions, %" PRIu64 " instructions, %" PRIu64 " moves, %" PRIu64
+					" spill stores, %" PRIu64 " reloads, %" PRIu64 " allocation rounds\n", files.v[i], c.cg.stats.functions,
+					c.cg.stats.insts, c.cg.stats.moves, c.cg.stats.spill_stores, c.cg.stats.reloads, c.cg.stats.rounds);
 			cg_free(&c.cg);
 			obj_free(&c.obj);
 		}

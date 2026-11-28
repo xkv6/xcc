@@ -28,7 +28,7 @@ u32 cg_vreg(struct cg *g, u8 cls, u8 size)
 	memset(v, 0, sizeof(*v));
 	v->cls = cls;
 	v->size = size;
-	v->allowed = g->t->allocatable[cls];
+	v->allowed = g->allocatable[cls];
 	return VREG0 + g->nvregs++;
 }
 
@@ -56,6 +56,15 @@ u32 cg_block(struct cg *g)
 void cg_edge(struct cg *g, u32 from, u32 to)
 {
 	struct mblock *f = &g->blocks[from];
+	if (f->nsuccs == f->capsuccs) {
+		u32 cap = f->capsuccs ? f->capsuccs * 2 : 2;
+		u32 *s = alloc(g, cap * sizeof(*s));
+		if (f->nsuccs)
+			memcpy(s, f->succs, f->nsuccs * sizeof(*s));
+		f = &g->blocks[from];
+		f->succs = s;
+		f->capsuccs = cap;
+	}
 	f->succs[f->nsuccs++] = to;
 }
 
@@ -131,7 +140,7 @@ static ir_ref control_next(const struct ir *ir, ir_ref cur)
 		if (!u)
 			continue;
 		u8 op = op_of(ir, u);
-		if ((op == NODE_IF || op == NODE_RETURN || op == NODE_CALL) && ir_in(ir, u, 0) == cur)
+		if ((op == NODE_IF || op == NODE_JUMPTABLE || op == NODE_RETURN || op == NODE_CALL) && ir_in(ir, u, 0) == cur)
 			return u;
 		if (op == NODE_REGION || op == NODE_LOOP)
 			return u;
@@ -197,10 +206,32 @@ static void build_cfg(struct cg *g)
 				cur = p0;
 				continue;
 			}
-			if (op == NODE_RETURN || op == NODE_IF)
+			if (op == NODE_RETURN || op == NODE_IF || op == NODE_JUMPTABLE)
 				g->block_of[next] = b; /* a merge is the head of its own block */
 			if (op == NODE_RETURN)
 				break;
+			if (op == NODE_JUMPTABLE) {
+				/* the successors in target order */
+				const struct ir_table *t = &ir->tables[ir_node(ir, ir_in(ir, next, 2))->u.value];
+				ir_ref *proj = xcalloc(t->ntargets + 1, sizeof(*proj));
+				const struct ir_node *n = ir_node(ir, next);
+				for (u32 k = 0; k < n->nout; k++) {
+					ir_ref u = ir_out(ir, next, k);
+					if (u && op_of(ir, u) == NODE_CPROJ && ir_in(ir, u, 0) == next && ir_node(ir, u)->u.in[1] < t->ntargets)
+						proj[ir_node(ir, u)->u.in[1]] = u;
+				}
+				for (u32 k = 0; k < t->ntargets; k++) {
+					if (!proj[k]) {
+						fprintf(stderr, "xcc: internal error: jump table target %u missing\n", k);
+						abort();
+					}
+					u32 bk = head_block(g, proj[k], stack, &sp);
+					cg_edge(g, b, bk);
+					add_pred(g, bk, 0, b);
+				}
+				free(proj);
+				break;
+			}
 			if (op == NODE_IF) {
 				ir_ref t = IR_NONE, f = IR_NONE;
 				const struct ir_node *n = ir_node(ir, next);
@@ -400,7 +431,7 @@ static u8 node_kind(const struct ir *ir, ir_ref r)
 		return K_NONE;
 	case NODE_CONST: case NODE_SLOT: case NODE_GLOBAL:
 		return K_REMAT;
-	case NODE_IF: case NODE_RETURN: case NODE_PARAM:
+	case NODE_IF: case NODE_JUMPTABLE: case NODE_RETURN: case NODE_PARAM:
 		return K_PINNED;
 	case NODE_PHI:
 		return n->type.kind == IRT_MEM ? K_MEMSTATE : K_PINNED;
@@ -430,7 +461,7 @@ static u32 pinned_block(struct cg *g, ir_ref r)
 		return 0;
 	if (op == NODE_PROJ)
 		return pinned_block(g, ir_in(ir, r, 0));
-	if (op == NODE_IF || op == NODE_RETURN || op == NODE_CALL)
+	if (op == NODE_IF || op == NODE_JUMPTABLE || op == NODE_RETURN || op == NODE_CALL)
 		return g->block_of[r];
 	/* memory operations: the block of their control input */
 	ir_ref c = ir_in(ir, r, 0);
@@ -651,7 +682,7 @@ static void schedule(struct cg *g)
 			if (op == NODE_PHI || op == NODE_PARAM) {
 				out[n++] = r;
 				state[r] = 2;
-			} else if (op == NODE_IF || op == NODE_RETURN) {
+			} else if (op == NODE_IF || op == NODE_JUMPTABLE || op == NODE_RETURN) {
 				term = r;
 			}
 		}
@@ -1070,7 +1101,7 @@ static bool check_pressure(struct cg *g, u8 *spill)
 				}
 			}
 			for (u8 c = 0; c < RC_COUNT; c++) {
-				u32 cap = popcount64(g->t->allocatable[c] & ~clob);
+				u32 cap = popcount64(g->allocatable[c] & ~clob);
 				if (count[c] - defs[c] <= cap)
 					continue;
 				ok = false;
@@ -1139,13 +1170,60 @@ static u32 block_end(const struct mblock *mb)
 }
 
 /* Spill everywhere: a store after each definition, a reload (into a new short-lived register) before each use. */
+/* Before instruction `at` of block b: t = the spilled value v (reloaded, or computed again). */
+static struct minst *reload(struct cg *g, u32 b, u32 at, const struct minst *remat, u32 t, const struct vreg *v)
+{
+	if (remat) {
+		struct minst *c = cg_insert(g, b, at, remat->op, remat->nops);
+		u16 n = c->nops;
+		struct mop *o = c->o;
+		*c = *remat;
+		c->nops = n;
+		c->o = o;
+		memcpy(c->o, remat->o, n * sizeof(struct mop));
+		c->o[0].reg = t;
+		return c;
+	}
+	struct minst *c = cg_insert(g, b, at, MOP_COPY, 2);
+	c->o[0] = mreg(t, v->size, OF_DEF);
+	c->o[1] = (struct mop) { .kind = MO_MEM, .slot = v->slot, .size = v->size > 8 ? 16 : 8 };
+	return c;
+}
+
 static void insert_spills(struct cg *g, const u8 *spill)
 {
 	u32 nv = g->nvregs;
+	/* only the values spilled now: the earlier ones were rewritten in their rounds */
+	u8 *fresh = xcalloc(nv + 1, 1);
+	for (u32 i = 0; i < nv; i++)
+		if (spill[i] && !g->vregs[i].spilled)
+			fresh[i] = 1;
+	/*
+	 * Rematerialization: a value whose definition can be repeated
+	 * (constants, addresses) is computed again before each use instead
+	 * of stored and reloaded; its definition goes away.
+	 */
+	struct minst **remat = xcalloc(nv + 1, sizeof(*remat));
+	for (u32 b = 0; g->t->rematerializable && b < g->nblocks; b++) {
+		const struct mblock *mb = &g->blocks[b];
+		for (u32 x = 0; x < mb->ninsts; x++) {
+			const struct minst *m = &mb->insts[x];
+			if (!m->nops || !op_is_def(&m->o[0]) || m->o[0].reg - VREG0 >= nv || !fresh[m->o[0].reg - VREG0]
+					|| !g->t->rematerializable(g, m))
+				continue;
+			struct minst *c = alloc(g, sizeof(*c));
+			*c = *m;
+			c->o = alloc(g, m->nops * sizeof(struct mop));
+			memcpy(c->o, m->o, m->nops * sizeof(struct mop));
+			c->o[0].flags &= (u8)~(OF_KILL | OF_DEAD | OF_KILLX);
+			remat[m->o[0].reg - VREG0] = c;
+		}
+	}
 	for (u32 i = 0; i < nv; i++) {
-		if (spill[i] && !g->vregs[i].spilled) {
+		if (fresh[i]) {
 			g->vregs[i].spilled = true;
-			g->vregs[i].slot = (g->vregs[i].size > 8 ? cg_slot(g, 16, 16) : cg_slot(g, 8, 8)) + 1;
+			if (!remat[i])
+				g->vregs[i].slot = (g->vregs[i].size > 8 ? cg_slot(g, 16, 16) : cg_slot(g, 8, 8)) + 1;
 		}
 	}
 	for (u32 b = 0; b < g->nblocks; b++) {
@@ -1163,15 +1241,13 @@ static void insert_spills(struct cg *g, const u8 *spill)
 				/* inputs: reloaded at the end of the predecessor */
 				for (u32 j = 1; j < m->nops; j++) {
 					struct mop *a = &m->o[j];
-					if (a->kind != MO_REG || !is_vreg(a->reg) || !cg_v(g, a->reg)->spilled)
+					if (a->kind != MO_REG || !is_vreg(a->reg) || a->reg - VREG0 >= nv || !fresh[a->reg - VREG0])
 						continue;
 					struct vreg v = *cg_v(g, a->reg);
 					u32 pred = g->blocks[b].preds[j - 1];
 					u32 t = cg_vreg(g, v.cls, v.size);
 					cg_v(g, t)->no_spill = true;
-					struct minst *c = cg_insert(g, pred, block_end(&g->blocks[pred]), MOP_COPY, 2);
-					c->o[0] = mreg(t, v.size, OF_DEF);
-					c->o[1] = (struct mop) { .kind = MO_MEM, .slot = v.slot, .size = v.size > 8 ? 16 : 8 };
+					reload(g, pred, block_end(&g->blocks[pred]), remat[a->reg - VREG0], t, &v);
 					if (pred == b) {
 						/* a loop to itself: the reload went before the branches, after the Phis */
 						x++;
@@ -1186,7 +1262,7 @@ static void insert_spills(struct cg *g, const u8 *spill)
 				u32 done[MAX_USES][2], nd = 0;
 				for (u32 q = 0; q < nu; q++) {
 					u32 r = us[q].reg;
-					if (!cg_v(g, r)->spilled)
+					if (r - VREG0 >= nv || !fresh[r - VREG0])
 						continue;
 					u32 t = 0;
 					for (u32 z = 0; z < nd; z++)
@@ -1197,9 +1273,7 @@ static void insert_spills(struct cg *g, const u8 *spill)
 						t = cg_vreg(g, v.cls, v.size);
 						cg_v(g, t)->no_spill = true;
 						cg_v(g, t)->allowed = v.allowed;
-						struct minst *c = cg_insert(g, b, x, MOP_COPY, 2);
-						c->o[0] = mreg(t, v.size, OF_DEF);
-						c->o[1] = (struct mop) { .kind = MO_MEM, .slot = v.slot, .size = v.size > 8 ? 16 : 8 };
+						reload(g, b, x, remat[r - VREG0], t, &v);
 						x++;
 						done[nd][0] = r;
 						done[nd++][1] = t;
@@ -1216,9 +1290,11 @@ static void insert_spills(struct cg *g, const u8 *spill)
 			u32 nops = g->blocks[b].insts[x].nops;
 			for (u32 k = 0; k < nops; k++) {
 				m = &g->blocks[b].insts[x]; /* (inserting may move the instructions) */
-				if (!op_is_def(&m->o[k]) || !cg_v(g, m->o[k].reg)->spilled)
+				if (!op_is_def(&m->o[k]) || m->o[k].reg - VREG0 >= nv || !fresh[m->o[k].reg - VREG0])
 					continue;
 				u32 reg = m->o[k].reg;
+				if (remat[reg - VREG0])
+					continue; /* (no store: recomputed where used) */
 				struct vreg v = *cg_v(g, reg);
 				bool phi = m->op == MOP_PHI;
 				u32 at = phi ? nphi : x + 1;
@@ -1238,9 +1314,23 @@ static void insert_spills(struct cg *g, const u8 *spill)
 		}
 	}
 	/* The spilled values now live only from their definition to its store. */
+	/* the rematerialized definitions are not needed any more */
+	for (u32 b = 0; b < g->nblocks; b++) {
+		struct mblock *mb = &g->blocks[b];
+		u32 k = 0;
+		for (u32 x = 0; x < mb->ninsts; x++) {
+			const struct minst *m = &mb->insts[x];
+			if (m->nops && op_is_def(&m->o[0]) && m->o[0].reg - VREG0 < nv && remat[m->o[0].reg - VREG0])
+				continue;
+			mb->insts[k++] = *m;
+		}
+		mb->ninsts = k;
+	}
 	for (u32 i = 0; i < nv; i++)
 		if (g->vregs[i].spilled)
 			g->vregs[i].no_spill = true;
+	free(fresh);
+	free(remat);
 }
 
 /* Mark the last uses (OF_KILL, OF_KILLX) and unused defs (OF_DEAD), with a backward walk. */
@@ -1287,8 +1377,52 @@ static u32 choose(struct cg *g, struct vreg *v, u64 free)
 		return 0;
 	if (v->hint && (ok >> v->hint & 1))
 		return v->hint;
+	if (v->affinity) {
+		u32 r = cg_v(g, v->affinity)->preg;
+		if (r && (ok >> r & 1))
+			return r;
+	}
 	u64 cheap = ok & g->t->caller_saved;
 	return lowest_bit(cheap ? cheap : ok);
+}
+
+/*
+ * Hints from where values go (assign gives hints from where they come
+ * from): a value copied into a fixed register (arguments, results) is
+ * hinted to it; a Phi input prefers the Phi's register (known when the
+ * input is defined after the Phi: loops).
+ */
+static void forward_hints(struct cg *g)
+{
+	for (u32 i = 0; i < g->nvregs; i++) {
+		g->vregs[i].hint = 0; /* (an earlier round's are stale) */
+		g->vregs[i].affinity = 0;
+	}
+	for (u32 b = 0; b < g->nblocks; b++) {
+		const struct mblock *mb = &g->blocks[b];
+		for (u32 x = 0; x < mb->ninsts; x++) {
+			const struct minst *m = &mb->insts[x];
+			if (m->op == MOP_PHI) {
+				for (u32 j = 1; j < m->nops; j++)
+					if (m->o[j].kind == MO_REG && is_vreg(m->o[j].reg) && m->o[j].reg != m->o[0].reg)
+						cg_v(g, m->o[j].reg)->affinity = m->o[0].reg;
+				continue;
+			}
+			if (m->op != MOP_COPY && m->op != MOP_PCOPY)
+				continue;
+			for (u32 k = 0; k + 1 < m->nops; k += 2) {
+				const struct mop *d = &m->o[k], *src = &m->o[k + 1];
+				if (d->kind != MO_REG || !is_vreg(d->reg) || src->kind != MO_REG || !is_vreg(src->reg))
+					continue;
+				const struct vreg *dv = cg_v(g, d->reg);
+				struct vreg *sv = cg_v(g, src->reg);
+				if (popcount64(dv->allowed) == 1 && !sv->hint)
+					sv->hint = lowest_bit(dv->allowed);
+				else if (!sv->affinity)
+					sv->affinity = d->reg; /* (an ordinary copy: the same register if it is free) */
+			}
+		}
+	}
 }
 
 /* Assign registers walking the blocks in dominance order. False: a value had to be spilled (start over). */
@@ -1449,23 +1583,19 @@ static void split_critical_edges(struct cg *g)
 			mb->preds = alloc(g, sizeof(*mb->preds));
 			mb->preds[0] = b;
 			mb->npreds = 1;
-			mb->succs[0] = s;
-			mb->nsuccs = 1;
+			cg_edge(g, nb, s);
 			g->blocks[b].succs[k] = nb;
 			for (u32 j = 0; j < g->blocks[s].npreds; j++)
 				if (g->blocks[s].preds[j] == b) {
 					g->blocks[s].preds[j] = nb;
 					break;
 				}
-			/* the branch of b now targets the new block */
+			/* the branches of b now target the new block (all of them: jump table entries share targets) */
 			struct mblock *bb = &g->blocks[b];
 			for (u32 x = 0; x < bb->ninsts; x++)
 				for (u32 q = 0; q < bb->insts[x].nops; q++)
-					if (bb->insts[x].o[q].kind == MO_BLOCK && bb->insts[x].o[q].imm == (i64)s) {
+					if (bb->insts[x].o[q].kind == MO_BLOCK && bb->insts[x].o[q].imm == (i64)s)
 						bb->insts[x].o[q].imm = nb;
-						goto done;
-					}
-done:;
 			g->t->jump(g, nb, s);
 		}
 	}
@@ -1543,6 +1673,20 @@ static void parallel_moves(struct cg *g, struct move *mv, u32 n, struct minst **
 	}
 }
 
+/* --stats: what a move produced by the allocator is. */
+static void count_moves(struct cg *g, const struct minst *seq, u32 n)
+{
+	for (u32 i = 0; i < n; i++) {
+		const struct mop *d = &seq[i].o[0], *src = seq[i].nops > 1 ? &seq[i].o[1] : NULL;
+		if (d->kind == MO_MEM && d->slot && src && src->kind == MO_REG)
+			g->stats.spill_stores++;
+		else if (d->kind == MO_REG && src && src->kind == MO_MEM && src->slot && !src->sym && !src->reg)
+			g->stats.reloads++;
+		else
+			g->stats.moves++;
+	}
+}
+
 /* Replace virtual registers by their registers; Phis, copies and parallel copies by moves. */
 static void lower_moves(struct cg *g)
 {
@@ -1566,6 +1710,7 @@ static void lower_moves(struct cg *g)
 			struct minst *seq = NULL;
 			u32 nseq = 0, capseq = 0;
 			parallel_moves(g, mv, n, &seq, &nseq, &capseq);
+			count_moves(g, seq, nseq);
 			u32 pred = mb->preds[j];
 			u32 at = block_end(&g->blocks[pred]);
 			for (u32 q = 0; q < nseq; q++) {
@@ -1595,6 +1740,7 @@ static void lower_moves(struct cg *g)
 						 : s.kind == MO_REG && is_vreg(s.reg) ? cg_v(g, s.reg)->cls : RC_INT;
 					mv[k] = (struct move) { location(g, d), location(g, s), cls };
 				}
+				u32 first = nout;
 				if (m->op == MOP_COPY && mv[0].dst.kind != MO_REG) {
 					/* a spill store */
 					GROW(out, nout, capout, 16);
@@ -1602,6 +1748,7 @@ static void lower_moves(struct cg *g)
 				} else {
 					parallel_moves(g, mv, n, &out, &nout, &capout);
 				}
+				count_moves(g, out + first, nout - first);
 				free(mv);
 				continue;
 			}
@@ -1614,7 +1761,9 @@ static void lower_moves(struct cg *g)
 		mb->insts = out;
 		mb->ninsts = nout;
 		mb->capinsts = capout;
+		g->stats.insts += nout;
 	}
+	g->stats.functions++;
 }
 
 static void regalloc(struct cg *g)
@@ -1622,6 +1771,7 @@ static void regalloc(struct cg *g)
 	split_critical_edges(g);
 	u8 *spill = NULL;
 	for (u32 round = 0;; round++) {
+		g->stats.rounds++;
 		liveness(g);
 		u32 before = g->nvregs;
 		fix_tied(g);
@@ -1642,6 +1792,7 @@ static void regalloc(struct cg *g)
 			continue;
 		}
 		mark_kills(g);
+		forward_hints(g);
 		if (assign(g, spill))
 			break;
 		insert_spills(g, spill);
@@ -1746,6 +1897,7 @@ void cg_function(struct cg *g, const struct ir *ir, u32 sym)
 	g->used_callee_saved = 0;
 	g->has_alloca = false;
 	g->outgoing = 0;
+	memcpy(g->allocatable, g->t->allocatable, sizeof(g->allocatable));
 	g->block_of = alloc(g, ir->count * sizeof(*g->block_of));
 	memset(g->block_of, 0xff, ir->count * sizeof(*g->block_of));
 	g->vreg_of = alloc(g, ir->count * sizeof(*g->vreg_of));

@@ -316,7 +316,9 @@ class Gen:
             elif k < 0.78 and depth < 3 and self.switch_depth < 1:
                 self.switch_depth += 1
                 cases = []
-                values = r.sample(range(-2, 6), r.randint(1, 4))
+                # dense ranges (jump tables), sparse ones (searches), few (chains)
+                pool = range(-2, 12) if r.random() < 0.6 else [-1000, -7, -3, 0, 1, 2, 5, 9, 33, 100, 255, 4096]
+                values = r.sample(pool, r.randint(1, 9))
                 for v in values:
                     self.scopes.append([])
                     cases.append((v, self.stmts(r.randint(0, 2), depth + 1), r.random() < 0.7))
@@ -1117,8 +1119,8 @@ class Graph:
     def ctrl_successors(self, n):
         out = []
         for user in self.users.get(n, []):
-            name = self.label(user)[0]
-            if name in ('If', 'Return', 'Region', 'Loop', 'True', 'False', 'Call') or self.nodes[user] == 'Proj 0':
+            name = self.label(user)[0].split()[0]
+            if name in ('If', 'JumpTable', 'Return', 'Region', 'Loop', 'True', 'False', 'Target', 'Call') or self.nodes[user] == 'Proj 0':
                 if name == 'Call' and self.inputs[user][0] != n:
                     continue
                 out.append(user)
@@ -1129,7 +1131,7 @@ class Graph:
         cur, prev = self.start, None
         phis, memo = {}, {}
         for _ in range(MAX_STEPS):
-            name = self.label(cur)[0]
+            name = self.label(cur)[0].split()[0]
             if name == 'Return':
                 ins = self.inputs[cur]
                 rmem = self.value(ins[1], args, phis, memo)
@@ -1156,6 +1158,14 @@ class Graph:
                 c = self.value(self.inputs[cur][1], args, phis, memo)
                 want = 'True' if c != 0 else 'False'
                 succ = [s for s in succ if self.label(s)[0] == want]
+            elif name == 'JumpTable':
+                # "JumpTable t0 t1 ...": entry i goes to the CProj "Target t_i"
+                entries = self.nodes[cur].split()[1:]
+                i = self.value(self.inputs[cur][1], args, phis, memo)
+                if not 0 <= i < len(entries):
+                    raise RuntimeError('jump table index %d out of range at %s' % (i, cur))
+                want = 'Target ' + entries[i]
+                succ = [s for s in succ if self.nodes[s] == want]
             if len(succ) != 1:
                 raise RuntimeError('bad control at %s (%s): %s' % (cur, name, succ))
             prev, cur = cur, succ[0]

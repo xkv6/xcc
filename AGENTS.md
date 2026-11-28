@@ -101,6 +101,7 @@ Supported language:
 | `test.c` | Default input program (not a test suite). |
 | `tests/ir_test.c` | IR unit tests + differential fuzzer (random expression trees: optimized graph vs. direct evaluation, plus leak check). |
 | `tests/run.sh`, `tests/cases/` | End-to-end golden tests: each `*.c` is compiled (`--dot`) and stdout+stderr+exit status compared with `*.expected`. Cases with a `// xcc-run` line (`run_*.c`) are compiled to a program and run instead: its output is compared (code generation). |
+| `tests/bench/` | Benchmarks of the generated code: small kernels (`*.c`) and xcc compiled by itself; `bench.py` checks outputs against GCC, reports run time, `.text` size, compile time and memory, `--save`/`--compare` a JSON baseline. |
 | `tests/abi.py` | Calling-convention test: random signatures (every scalar, long double, structs/unions of all class mixes, sret, stack and variadic arguments incl. structs), callee and caller compiled by different compilers, both ways; output must match GCC's. |
 | `tests/fuzz.py` (gotos) | Also generates forward gotos out of blocks (`gblock`), backward gotos bounded by a counter (`gloop`) and Duff's devices; the reference evaluator implements them with exceptions. The interpreter also runs `VaStart`/`VaArg` and `Alloca`. |
 | `tests/fuzz.py` (memory) | The generator also emits local arrays (indices kept in bounds), pointers to locals, struct locals and copies, globals (reset by the harness before each call) and calls to earlier functions; the interpreter models memory as persistent states, stack frames per call and static data read back from the dot output. |
@@ -115,6 +116,8 @@ make                  # builds ./xcc with -std=c11 -Wall -Wextra -pedantic -O2
 ./xcc -c file.c       # file.o
 ./xcc --dot file.c | dot -Tpdf -o test.pdf
 ./xcc --mir -c file.c # machine code before/after register allocation (stderr)
+./xcc --stats -c file.c # instructions, moves, spill stores, reloads, allocation rounds
+tests/bench/bench.py --save base.json      # benchmarks; later: --compare base.json
 make graph            # renders test.c and opens in zathura (interactive; avoid in automation)
 make clean
 ```
@@ -128,7 +131,9 @@ make clean
   graph fuzzer, native fuzzer and `tests/abi.py`; `FUZZ_N=...` sets the
   number of functions, `tests/fuzz.py [--native] N SEED` and
   `tests/abi.py N SEED` reproduce a run). Backend changes: `--native` and
-  `abi.py` with several seeds. Extend the generator in `tests/fuzz.py` when adding
+  `abi.py` with several seeds, and `tests/bench/bench.py --compare` against
+  a baseline saved before the change (code quality is measured, not
+  assumed; `--stats` shows what register allocation did). Extend the generator in `tests/fuzz.py` when adding
   language features.
 - Run it under sanitizers for anything touching memory or the IR:
   `make clean check CFLAGS="-std=c11 -Wall -Wextra -pedantic -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=address,undefined"`
@@ -430,10 +435,18 @@ make clean
   clobbers and live fixed registers, collected per value through time-
   stamped events, and propagated through tied pairs), `check_pressure`
   (spill everywhere: cheapest values until every point fits the
-  registers), `assign` (greedy in dominance order with copy hints; a
-  failure spills a value in the way and goes on with the next block,
+  registers), `insert_spills` (only the values spilled in this round;
+  a value whose definition the target says is `rematerializable` -
+  constants, static/slot addresses, GOT and .rodata loads - is computed
+  again before each use instead of stored), `forward_hints` (a value
+  copied into a fixed register is hinted to it; copies and Phi inputs get
+  an affinity for their destination's register), `assign` (greedy in
+  dominance order with hints; a failure spills the cheapest value holding
+  a register the failing one could take, and goes on with the next block,
   then the round restarts), out of SSA (`lower_moves`: Phis become
   parallel moves on split critical edges, cycles broken with `swap`).
+  Plain register copies from isel are `MOP_COPY` (coalescable), not
+  target moves.
 - **`cg_vreg()`, `cg_insert()`, `cg_slot()` reallocate their arrays**:
   never hold a `struct vreg *`/`struct minst *` across them (copy the
   struct, or re-fetch). The fix_tied use-after-free was this bug.
@@ -458,9 +471,32 @@ make clean
   is empty between instructions (except st0 between `X87_RET` and the
   return, and between a call and its `X87_POP`, emitted even when the
   result is unused).
-- Frame: rbp-based, 16-aligned; slots aligned beyond 16 get room to be
+- Frame: without `alloca`/VLAs, no frame pointer: slots are
+  rsp-relative (outgoing arguments at the bottom), rsp 16-aligned after
+  the prologue, rbp is a sixth callee-saved register; leaves with a frame
+  of at most 128 bytes use the red zone (no rsp adjustment). With
+  `alloca` (or `-fno-omit-frame-pointer`) rbp-based as before;
+  `-mno-red-zone` for kernel code. Slots aligned beyond 16 get room to be
   rounded up and are addressed through a register computed in the entry
-  block (`x->aligned`). TLS is initial-exec (`GOTTPOFF`), global data
+  block (`x->aligned`).
+- `switch`: the parser builds the dispatch at the end of the statement
+  (`switch_dispatch`), when all case values are known: sorted cases are
+  grouped into clusters (a run of 4+ cases covering at most 3x their
+  number of values becomes a `JumpTable` node: one unsigned range test,
+  then an indirect jump; holes go to no match), searched with a binary
+  tree of `<` tests, single cases in chains of up to 3. Each case label
+  is a Region with a placeholder input (like `default`). `JumpTable`
+  (ctrl, index, table constant in `ir->tables`) has one CProj per
+  target; blocks have any number of successors; x86 emits a .rodata
+  table of 32-bit offsets (`PC32` relocations against .text, added once
+  the blocks are placed).
+- Load folding (`fold_choice`/`foldable_load` in x86.c): a load with a
+  single user in the same block, with nothing that writes memory
+  scheduled in between, becomes the user's memory operand (ALU, float
+  arithmetic, integer compares, also a compare fused into its only If).
+  Addresses fold constant offsets onto a register base even when the
+  whole address can't be one operand (`bodies + i*56 + 24`). Compares
+  with a constant on the left are mirrored (`cmp x, imm`). TLS is initial-exec (`GOTTPOFF`), global data
   goes through the GOT (`REX_GOTPCRELX`, relaxed by the linker), calls
   are `PLT32`.
 - Output must not depend on the host compiler: the parser builds at most

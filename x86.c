@@ -69,6 +69,7 @@ enum {
 	X_VASTART,   /* va_list o0 starts (imm o1: gp offset, o2: fp offset, o3: named stack bytes) */
 	X_XCHG,      /* swap o0, o1 (registers) */
 	X_X87,       /* long double operation cc (X87_*); the last operand: a 16-byte scratch slot */
+	X_JTAB,      /* jump to block o[3 + o0] (o0: index, u64 below the count); o1, o2: scratch; a table in .rodata */
 	X_COUNT,
 };
 
@@ -76,7 +77,7 @@ static const char *const op_names[] = {
 	"mov", "movzx", "movsx", "lea", "add", "sub", "and", "or", "xor", "imul", "imul3", "neg", "not",
 	"shl", "sar", "shr", "cmp", "test", "setcc", "cmov", "jcc", "jmp", "call", "ret", "div",
 	"fadd", "fsub", "fmul", "fdiv", "ucomi", "fxor", "fzero", "cvti2f", "cvtf2i", "cvtf2f", "u2f", "f2u",
-	"rep movsb", "rep stosb", "alloca", "tlsadd", "vaarg", "vaagg", "vastart", "xchg", "x87",
+	"rep movsb", "rep stosb", "alloca", "tlsadd", "vaarg", "vaagg", "vastart", "xchg", "x87", "jtab",
 };
 
 /*
@@ -277,6 +278,8 @@ struct xs {
 	u32 sret_slot;         /* struct result in registers: the callee's own copy, + 1 */
 	u32 x87_slot;          /* the scratch slot of X_X87, + 1 */
 	u32 *aligned;          /* per IR slot aligned beyond 16 bytes: the register with its address */
+	u8 *folded;            /* per IR node: a load folded into its user's memory operand */
+	u32 *pos;              /* per IR node: its position in its block's schedule */
 	struct abi_class ret;
 };
 
@@ -351,7 +354,11 @@ static struct minst *x87(struct xs *x, u8 sub, u16 n)
 
 static void mov(struct xs *x, struct mop d, struct mop s)
 {
-	struct minst *m = emit(x, X_MOV, 2);
+	/* a plain copy between virtual registers: generic, so the allocator can coalesce it */
+	bool copy = d.kind == MO_REG && s.kind == MO_REG && d.reg >= VREG0 && s.reg >= VREG0 && d.size == s.size
+		    && cg_v(x->g, d.reg)->size == d.size && cg_v(x->g, s.reg)->size == s.size
+		    && cg_v(x->g, d.reg)->cls == cg_v(x->g, s.reg)->cls;
+	struct minst *m = emit(x, copy ? MOP_COPY : X_MOV, 2);
 	m->o[0] = d;
 	m->o[1] = s;
 }
@@ -555,8 +562,7 @@ static void collect(struct xs *x, ir_ref r, struct addr *a, u32 depth)
 		a->ok = false;
 }
 
-/* Can address r be folded into one memory operand? (Then its ADD nodes need no register.) */
-static bool fold_address(struct xs *x, ir_ref r, struct addr *a)
+static bool fold_shape(struct xs *x, ir_ref r, struct addr *a)
 {
 	memset(a, 0, sizeof(*a));
 	a->ok = true;
@@ -574,6 +580,34 @@ static bool fold_address(struct xs *x, ir_ref r, struct addr *a)
 		return false;
 	if (a->n == 2 && a->t[0].scale != 1 && a->t[1].scale != 1)
 		return false;
+	return true;
+}
+
+/*
+ * Can address r be folded into one memory operand? (Then its ADD nodes
+ * need no register.) If the whole of it can't (a static symbol plus a
+ * register: no rip-relative form), the constant offsets still fold:
+ * [base + disp] with the base in a register, shared by all its fields.
+ */
+static bool fold_address(struct xs *x, ir_ref r, struct addr *a)
+{
+	if (fold_shape(x, r, a))
+		return true;
+	const struct ir *ir = x->ir;
+	i64 disp = 0;
+	ir_ref base = r;
+	while (op(ir, base) == NODE_ADD && ir_type(ir, base).bits == 64 && ir_is_const(ir, ir_in(ir, base, 1))
+			&& fits32(disp + ir_node(ir, ir_in(ir, base, 1))->u.value)) {
+		disp += ir_node(ir, ir_in(ir, base, 1))->u.value;
+		base = ir_in(ir, base, 0);
+	}
+	if (base == r)
+		return false;
+	memset(a, 0, sizeof(*a));
+	a->ok = true;
+	a->disp = disp;
+	a->n = 1;
+	a->t[0] = (struct addr_term) { base, 1 };
 	return true;
 }
 
@@ -651,6 +685,103 @@ static void need_address(struct xs *x, struct work *w, ir_ref r)
 		need(x, w, a.t[i].node);
 }
 
+/* Only used by branches: each If compares again (no 0/1 value, nothing kept live). */
+static bool only_branches(const struct ir *ir, ir_ref c)
+{
+	const struct ir_node *n = ir_node(ir, c);
+	for (u32 k = 0; k < n->nout; k++) {
+		ir_ref u = ir_out(ir, c, k);
+		if (u && op(ir, u) != NODE_IF)
+			return false;
+	}
+	return true;
+}
+
+static bool is_int_compare(u8 o)
+{
+	return o == NODE_EQ || o == NODE_NE || o == NODE_SLT || o == NODE_SLE || o == NODE_ULT || o == NODE_ULE;
+}
+
+/*
+ * Can `load` be read by its only user directly from memory (add r, [m];
+ * cmp [m], imm)? Then it runs where the user is (`at`: the user, or the
+ * If of a fused compare): same block, and nothing that writes memory
+ * between the two.
+ */
+static bool foldable_load(struct xs *x, ir_ref load, ir_ref at, struct ctype t)
+{
+	const struct ir *ir = x->ir;
+	struct cg *g = x->g;
+	const struct ir_node *l = ir_node(ir, load);
+	if (l->op != NODE_LOAD || l->nout != 1 || !ctype_eq(l->type, t) || is_f80(t))
+		return false;
+	if (t.kind == IRT_INT ? t.bits < 32 : t.kind != IRT_FLOAT)
+		return false;
+	u32 b = g->block_of[load];
+	if (b == UINT32_MAX || b != g->block_of[at] || x->pos[load] >= x->pos[at])
+		return false;
+	for (u32 k = x->pos[load] + 1; k < x->pos[at]; k++) {
+		u8 o = op(ir, g->sched[b][k]);
+		if (is_mem_like(o) && o != NODE_LOAD)
+			return false;
+	}
+	return true;
+}
+
+/* The input of user u that becomes a memory operand (or 0: none, else its index + 1). */
+static u32 fold_choice(struct xs *x, ir_ref u, ir_ref at)
+{
+	const struct ir *ir = x->ir;
+	const struct ir_node *n = ir_node(ir, u);
+	switch (n->op) {
+	case NODE_ADD: case NODE_AND: case NODE_OR: case NODE_XOR: case NODE_MUL:
+	case NODE_FADD: case NODE_FMUL:
+		if (n->op == NODE_MUL && ir_is_const(ir, ir_in(ir, u, 1)))
+			return 0; /* (imul3) */
+		if (n->op == NODE_ADD && n->type.kind == IRT_INT) {
+			struct addr a;
+			if (fold_address(x, u, &a) && !a.sym && !a.slot && n->type.bits == 64)
+				return 0; /* (a lea) */
+		}
+		if (foldable_load(x, ir_in(ir, u, 1), at, n->type))
+			return 2;
+		/* (the left operand only if the right one is not an immediate: x & 31 stays "and r, 31") */
+		if (foldable_load(x, ir_in(ir, u, 0), at, n->type) && ir_in(ir, u, 0) != ir_in(ir, u, 1)
+				&& !(ir_is_const(ir, ir_in(ir, u, 1)) && n->type.kind == IRT_INT))
+			return 1;
+		return 0;
+	case NODE_SUB: case NODE_FSUB: case NODE_FDIV:
+		return foldable_load(x, ir_in(ir, u, 1), at, n->type) && ir_in(ir, u, 0) != ir_in(ir, u, 1) ? 2 : 0;
+	default:
+		if (is_int_compare(n->op) && ir_in(ir, u, 0) != ir_in(ir, u, 1)) {
+			struct ctype t = ir_type(ir, ir_in(ir, u, 0));
+			if (foldable_load(x, ir_in(ir, u, 1), at, t) && !ir_is_const(ir, ir_in(ir, u, 0)))
+				return 2;
+			if (foldable_load(x, ir_in(ir, u, 0), at, t))
+				return 1;
+		}
+		return 0;
+	}
+}
+
+static void visit_inputs(struct xs *x, struct work *w, ir_ref u);
+
+/* The inputs of u, with a load folded into it (`at`: where u is emitted). */
+static void visit_folding(struct xs *x, struct work *w, ir_ref u, ir_ref at)
+{
+	const struct ir *ir = x->ir;
+	u32 f = fold_choice(x, u, at);
+	if (!f) {
+		visit_inputs(x, w, u);
+		return;
+	}
+	ir_ref load = ir_in(ir, u, f - 1);
+	x->folded[load] = 1;
+	need_address(x, w, ir_in(ir, load, 2));
+	ir_ref other = ir_in(ir, u, 2 - f);
+	need(x, w, other);
+}
+
 static void visit_inputs(struct xs *x, struct work *w, ir_ref u)
 {
 	const struct ir *ir = x->ir;
@@ -662,8 +793,9 @@ static void visit_inputs(struct xs *x, struct work *w, ir_ref u)
 			continue;
 		if (is_address_input(ir, u, i))
 			need_address(x, w, in);
-		else if (n->op == NODE_IF && is_compare(op(ir, in)) && ir_node(ir, in)->nout == 1)
-			visit_inputs(x, w, in); /* fused into the branch: its operands are needed */
+		else if (n->op == NODE_IF && is_compare(op(ir, in)) && only_branches(ir, in))
+			/* fused into the branch: its operands are needed (a load only for a single branch, where it is) */
+			ir_node(ir, in)->nout == 1 ? visit_folding(x, w, in, u) : visit_inputs(x, w, in);
 		else
 			need(x, w, in);
 	}
@@ -674,17 +806,24 @@ static void compute_value_uses(struct xs *x)
 	struct cg *g = x->g;
 	const struct ir *ir = x->ir;
 	struct work w = { xmalloc((ir->count + 1) * sizeof(ir_ref)), 0 };
+	x->folded = arena_alloc(&g->arena, ir->count + 1, 8);
+	memset(x->folded, 0, ir->count + 1);
+	x->pos = arena_alloc(&g->arena, (ir->count + 1) * sizeof(u32), 8);
+	memset(x->pos, 0, (ir->count + 1) * sizeof(u32));
+	for (u32 b = 0; b < g->nblocks; b++)
+		for (u32 k = 0; k < g->nsched[b]; k++)
+			x->pos[g->sched[b][k]] = k;
 	for (u32 b = 0; b < g->nblocks; b++) {
 		for (u32 k = 0; k < g->nsched[b]; k++) {
 			ir_ref u = g->sched[b][k];
 			u8 o = op(ir, u);
-			if (o == NODE_PHI || o == NODE_IF || o == NODE_RETURN || is_mem_like(o))
+			if (o == NODE_PHI || o == NODE_IF || o == NODE_JUMPTABLE || o == NODE_RETURN || is_mem_like(o))
 				visit_inputs(x, &w, u);
 		}
 	}
 	while (w.n) {
 		ir_ref r = w.v[--w.n];
-		visit_inputs(x, &w, r);
+		visit_folding(x, &w, r, r);
 		/* a value from a tuple: the tuple runs anyway */
 	}
 	free(w.v);
@@ -1140,8 +1279,16 @@ static void binary(struct xs *x, u16 opc, ir_ref r)
 		return;
 	}
 	/* the operands first: materializing them emits instructions */
-	u32 a = value(x, ir_in(ir, r, 0));
-	struct mop rhs = t.kind == IRT_FLOAT ? mreg(value(x, ir_in(ir, r, 1)), w, OF_USE) : operand(x, ir_in(ir, r, 1));
+	ir_ref l = ir_in(ir, r, 0), rr = ir_in(ir, r, 1);
+	if (x->folded[l]) {
+		/* (commutative: the load becomes the right operand) */
+		ir_ref tmp = l;
+		l = rr;
+		rr = tmp;
+	}
+	u32 a = value(x, l);
+	struct mop rhs = x->folded[rr] ? memory(x, ir_in(ir, rr, 2), w)
+			 : t.kind == IRT_FLOAT ? mreg(value(x, rr), w, OF_USE) : operand(x, rr);
 	struct minst *m = emit(x, opc, 3);
 	m->flags = MF_TIED;
 	m->o[0] = mreg(vreg_of(x, r), w, OF_DEF);
@@ -1241,22 +1388,44 @@ static u8 compare(struct xs *x, ir_ref c, bool *two, u8 *cc2)
 	if (size > 4)
 		size = 8;
 	struct minst *m;
-	struct mop rb = operand(x, b);
-	u32 va = value(x, a);
-	if (rb.kind == MO_IMM && size < 4)
-		rb.size = size;
-	m = emit(x, X_CMP, 2);
-	m->o[0] = mreg(va, size, OF_USE);
-	m->o[1] = rb;
-	if (m->o[1].kind == MO_REG)
-		m->o[1].size = size;
+	/* a constant on the left: swap the operands, mirror the condition (cmp x, imm) */
+	bool mirror = false;
+	if (ir_is_const(ir, a) && fits32(ir_node(ir, a)->u.value) && !ir_is_const(ir, b) && !x->folded[b]) {
+		ir_ref tmp = a;
+		a = b;
+		b = tmp;
+		mirror = true;
+	}
+	if (x->folded[a] || x->folded[b]) {
+		/* cmp [m], reg/imm; cmp reg, [m] */
+		bool left = x->folded[a];
+		struct mop other = operand(x, left ? b : a);
+		if (other.kind == MO_IMM && !left)
+			other = mreg(value(x, a), size, OF_USE); /* (an immediate only on the right) */
+		struct mop mem = memory(x, ir_in(ir, left ? a : b, 2), size);
+		if (other.kind == MO_REG)
+			other.size = size;
+		m = emit(x, X_CMP, 2);
+		m->o[0] = left ? mem : other;
+		m->o[1] = left ? other : mem;
+	} else {
+		struct mop rb = operand(x, b);
+		u32 va = value(x, a);
+		if (rb.kind == MO_IMM && size < 4)
+			rb.size = size;
+		m = emit(x, X_CMP, 2);
+		m->o[0] = mreg(va, size, OF_USE);
+		m->o[1] = rb;
+		if (m->o[1].kind == MO_REG)
+			m->o[1].size = size;
+	}
 	switch (o) {
 	case NODE_EQ: return CC_E;
 	case NODE_NE: return CC_NE;
-	case NODE_SLT: return CC_L;
-	case NODE_SLE: return CC_LE;
-	case NODE_ULT: return CC_B;
-	default: return CC_BE;
+	case NODE_SLT: return mirror ? CC_G : CC_L;
+	case NODE_SLE: return mirror ? CC_GE : CC_LE;
+	case NODE_ULT: return mirror ? CC_A : CC_B;
+	default: return mirror ? CC_AE : CC_BE;
 	}
 }
 
@@ -1493,7 +1662,8 @@ static void node(struct xs *x, ir_ref r)
 	const struct ir *ir = x->ir;
 	const struct ir_node *n = ir_node(ir, r);
 	struct minst *m;
-	if (n->op != NODE_PHI && n->op != NODE_PARAM && !is_mem_like(n->op) && n->op != NODE_IF && n->op != NODE_RETURN
+	if (n->op != NODE_PHI && n->op != NODE_PARAM && !is_mem_like(n->op) && n->op != NODE_IF && n->op != NODE_JUMPTABLE
+			&& n->op != NODE_RETURN
 			&& n->op != NODE_PROJ && !g->value_use[r])
 		return; /* only folded into its users */
 	switch (n->op) {
@@ -1613,6 +1783,8 @@ static void node(struct xs *x, ir_ref r)
 		return;
 	case NODE_LOAD:
 	case NODE_VLOAD: {
+		if (x->folded[r])
+			return; /* read by its user */
 		struct ctype t = n->type;
 		ir_ref vr = r;
 		if (n->op == NODE_VLOAD) {
@@ -1670,6 +1842,19 @@ static void node(struct xs *x, ir_ref r)
 	case NODE_IF:
 		branch(x, r);
 		return;
+	case NODE_JUMPTABLE: {
+		const struct ir_table *t = &ir->tables[ir_node(ir, ir_in(ir, r, 2))->u.value];
+		u32 idx = value(x, ir_in(ir, r, 1));
+		const struct mblock *mb = &g->blocks[x->b];
+		m = emit(x, X_JTAB, (u16)(3 + t->n));
+		m->flags = MF_BRANCH;
+		m->o[0] = mreg(idx, 8, OF_USE);
+		m->o[1] = mreg(newi(x, 8), 8, OF_DEF | OF_EARLY);
+		m->o[2] = mreg(newi(x, 8), 8, OF_DEF | OF_EARLY);
+		for (u32 i = 0; i < t->n; i++)
+			m->o[3 + i] = (struct mop) { .kind = MO_BLOCK, .imm = mb->succs[ir->table_entries[t->first + i]] };
+		return;
+	}
 	case NODE_PROJ:
 		return; /* their tuple defined them */
 	case NODE_ALLOCA: {
@@ -1773,6 +1958,13 @@ static void x86_isel(struct cg *g)
 		if (mb->nsuccs == 1 && (!mb->ninsts || !(mb->insts[mb->ninsts - 1].flags & MF_BRANCH)))
 			g->t->jump(g, b, mb->succs[0]);
 	}
+	/* Without alloca, rsp is fixed after the prologue: slots are rsp-relative and rbp is one more register. */
+	if (!g->has_alloca && !g->frame_pointer) {
+		g->allocatable[RC_INT] |= BIT(RBP);
+		for (u32 i = 0; i < g->nvregs; i++)
+			if (g->vregs[i].cls == RC_INT && g->vregs[i].allowed == GPRS)
+				g->vregs[i].allowed |= BIT(RBP);
+	}
 	/* The frame layout (in emit) needs these. */
 	struct xs *kept = arena_alloc(&g->arena, sizeof(*kept), 8);
 	*kept = x;
@@ -1830,6 +2022,23 @@ static void x86_swap(struct cg *g, struct minst *out, u32 a, u32 b, u8 cls)
 	out->cc = cls;
 }
 
+/* Constants, addresses of statics and frame slots, GOT entries: the same value wherever computed. */
+static bool x86_rematerializable(struct cg *g, const struct minst *m)
+{
+	if (m->op == X_FZERO)
+		return m->nops == 1 && m->o[0].kind == MO_REG;
+	if (m->nops != 2 || m->o[0].kind != MO_REG || !(m->o[0].flags & OF_DEF) || m->clobbers)
+		return false;
+	const struct mop *s = &m->o[1];
+	if (m->op == X_MOV || m->op == MOP_COPY)
+		return s->kind == MO_IMM
+		       || (s->kind == MO_MEM && s->sym && !s->reg && !s->index
+			   && ((s->flags & OF_GOT) || s->sym == obj_section_symbol(g->obj, SEC_RODATA) + 1));
+	if (m->op == X_LEA)
+		return s->kind == MO_MEM && !s->reg && !s->index && (s->sym || s->slot);
+	return false;
+}
+
 static void x86_jump(struct cg *g, u32 from, u32 to)
 {
 	struct minst *m = cg_emit(g, from, X_JMP, 1);
@@ -1854,7 +2063,8 @@ struct enc {
 	u32 reloc_at, reloc_sym, reloc_type;
 	i64 reloc_addend;
 	bool has_reloc;
-	i32 *slot_offset;     /* frame slots: offset from rbp */
+	i32 *slot_offset;     /* frame slots: offset from frame_reg */
+	u32 frame_reg;        /* rbp, or rsp (no frame pointer) */
 };
 
 static u32 hw(u32 r)
@@ -1894,7 +2104,7 @@ static void mem_parts(struct enc *e, const struct mop *m, u32 *base, u32 *index,
 	*index = m->index;
 	*disp = m->imm;
 	if (m->slot) {
-		*base = RBP;
+		*base = e->frame_reg;
 		*disp += e->slot_offset[m->slot - 1];
 		if (m->reg) {
 			*index = m->reg; /* slot + register: the register as an index */
@@ -2135,6 +2345,10 @@ struct emitter {
 	u32 nsaved;
 	u32 saved[8];
 	u32 frame;   /* bytes below the saved registers */
+	bool fp;     /* rbp is the frame pointer (else slots are rsp-relative) */
+	struct { u64 at; const struct minst *m; } *tables; /* jump tables in .rodata, relocated at the end */
+	u32 ntables, captables;
+	bool red_zone; /* a leaf whose frame is below rsp: no rsp adjustment */
 };
 
 static void out(struct emitter *em, struct enc *e)
@@ -2205,6 +2419,20 @@ static struct mop M(u32 base, i64 disp, u8 size)
 
 static void epilogue(struct emitter *em, struct enc *e)
 {
+	if (!em->fp) {
+		/* add rsp, frame; pop the saved registers */
+		if (em->frame && !em->red_zone) {
+			struct mop rsp = R(RSP, 8), f = mimm(em->frame, 8);
+			alu(e, 0, 8, &rsp, &f);
+		}
+		for (u32 i = em->nsaved; i-- > 0;) {
+			rex(e, false, 0, 0, hw(em->saved[i]), false);
+			b8(e, 0x58 + (hw(em->saved[i]) & 7));
+		}
+		b8(e, 0xc3);
+		out(em, e);
+		return;
+	}
 	if (em->nsaved || em->g->has_alloca) {
 		/* lea rsp, [rbp - 8 * nsaved] */
 		struct mop m = M(RBP, -8 * (i64)em->nsaved, 8);
@@ -2664,7 +2892,7 @@ static void encode(struct emitter *em, struct enc *e, const struct minst *m, u32
 		enc_mov(e, &gp, &gi);
 		enc_mov(e, &fp, &fi);
 		struct mop rt = R(t, 8);
-		struct mop ovf = M(RBP, 16 + o[3].imm, 8);
+		struct mop ovf = { .kind = MO_MEM, .slot = x->incoming, .imm = o[3].imm, .size = 8 };
 		u8 lea = 0x8d;
 		rm_op(e, 0, true, &lea, 1, t, false, &ovf, 0, false);
 		struct mop a8 = M(ap, 8, 8);
@@ -2795,6 +3023,34 @@ static void encode(struct emitter *em, struct enc *e, const struct minst *m, u32
 	case X_X87:
 		x87_expand(em, e, m);
 		return;
+	case X_JTAB: {
+		/*
+		 * lea t1, [rip + table]; movsxd t2, [t1 + idx * 4]; add t2, t1; jmp t2
+		 * (entries: target - table, 32 bits; relocated once the blocks are placed)
+		 */
+		u32 n = m->nops - 3;
+		u64 at = obj_append(g->obj, SEC_RODATA, NULL, 4 * (u64)n, 4);
+		if (em->ntables == em->captables) {
+			em->captables = em->captables ? em->captables * 2 : 8;
+			em->tables = xrealloc(em->tables, em->captables * sizeof(*em->tables));
+		}
+		em->tables[em->ntables].at = at;
+		em->tables[em->ntables++].m = m;
+		u32 t1 = o[1].reg, t2 = o[2].reg;
+		struct mop tab = { .kind = MO_MEM, .sym = obj_section_symbol(g->obj, SEC_RODATA) + 1, .imm = (i64)at, .size = 8 };
+		u8 lea = 0x8d;
+		rm_op(e, 0, true, &lea, 1, t1, false, &tab, 0, false);
+		out(em, e);
+		struct mop ent = { .kind = MO_MEM, .reg = t1, .index = o[0].reg, .scale = 4, .size = 4 };
+		u8 sx = 0x63;
+		rm_op(e, 0, true, &sx, 1, t2, false, &ent, 0, false);
+		struct mop r1 = R(t1, 8), r2 = R(t2, 8);
+		alu(e, 0, 8, &r2, &r1);
+		u8 ff = 0xff; /* jmp t2 */
+		rm_op(e, 0, false, &ff, 1, 4, true, &r2, 0, false);
+		out(em, e);
+		return;
+	}
 	case X_XCHG:
 		if (m->cc == RC_FLOAT) {
 			/* xorps a, b; xorps b, a; xorps a, b */
@@ -2822,54 +3078,95 @@ static void x86_emit(struct cg *g, u32 sym)
 	struct emitter em = { .g = g };
 	struct enc e = { .g = g };
 
-	/* callee-saved registers used */
-	static const u32 callee[] = { RBX, R12, R13, R14, R15 };
-	for (u32 i = 0; i < 5; i++)
-		if (g->used_callee_saved & BIT(callee[i]))
+	/* callee-saved registers used (rbp too, when it is not the frame pointer) */
+	em.fp = g->has_alloca || g->frame_pointer;
+	static const u32 callee[] = { RBX, RBP, R12, R13, R14, R15 };
+	for (u32 i = 0; i < 6; i++)
+		if (g->used_callee_saved & BIT(callee[i]) && !(callee[i] == RBP && em.fp))
 			em.saved[em.nsaved++] = callee[i];
+	bool leaf = true;
+	for (u32 b = 0; b < g->nblocks && leaf; b++)
+		for (u32 i = 0; i < g->blocks[b].ninsts && leaf; i++)
+			leaf = g->blocks[b].insts[i].op != X_CALL;
 
-	/* slots below the saved registers (rbp-relative); the incoming area at rbp + 16 */
 	em.slot_offset = arena_alloc(&g->arena, (g->nslots + 1) * sizeof(i32), 8);
-	i64 at = -8 * (i64)em.nsaved;
-	for (u32 s = 0; s < g->nslots; s++) {
-		if (s + 1 == x->incoming) {
-			em.slot_offset[s] = 16;
-			continue;
+	if (em.fp) {
+		/* slots below the saved registers (rbp-relative); the incoming area at rbp + 16 */
+		i64 at = -8 * (i64)em.nsaved;
+		for (u32 s = 0; s < g->nslots; s++) {
+			if (s + 1 == x->incoming) {
+				em.slot_offset[s] = 16;
+				continue;
+			}
+			u64 al = g->slots[s].align > 16 ? 16 : g->slots[s].align;
+			u64 depth = (u64)(-at) + g->slots[s].size;
+			depth = (depth + al - 1) / al * al;
+			at = -(i64)depth;
+			em.slot_offset[s] = (i32)at;
 		}
-		u64 al = g->slots[s].align > 16 ? 16 : g->slots[s].align;
-		u64 depth = (u64)(-at) + g->slots[s].size;
-		depth = (depth + al - 1) / al * al;
-		at = -(i64)depth;
-		em.slot_offset[s] = (i32)at;
+		u32 below = (u32)(-at) - 8 * em.nsaved + g->outgoing;
+		/* rsp 16-aligned after: push rbp (aligned), saved registers, the frame */
+		u32 total = 8 * em.nsaved + below;
+		total = (total + 15) / 16 * 16;
+		em.frame = total - 8 * em.nsaved;
+	} else {
+		/*
+		 * rsp-relative: the outgoing arguments at the bottom, then the
+		 * slots; the frame keeps rsp 16-aligned (the return address and
+		 * the pushes make 8 + 8 * nsaved bytes); the incoming arguments
+		 * above the return address.
+		 */
+		u64 at = g->outgoing;
+		for (u32 s = 0; s < g->nslots; s++) {
+			if (s + 1 == x->incoming)
+				continue;
+			u64 al = g->slots[s].align > 16 ? 16 : g->slots[s].align;
+			if (!al)
+				al = 1;
+			at = (at + al - 1) / al * al;
+			em.slot_offset[s] = (i32)at;
+			at += g->slots[s].size;
+		}
+		u32 frame = (u32)((at + 15) / 16 * 16);
+		if ((8 + 8 * em.nsaved) % 16)
+			frame += 8;
+		if (frame == 8 && leaf)
+			frame = 0; /* (nothing in the frame, no calls: no alignment needed) */
+		em.frame = frame;
+		/* a leaf with a small frame uses the red zone below rsp */
+		em.red_zone = leaf && !g->no_red_zone && frame && frame <= 128;
+		i32 shift = em.red_zone ? -(i32)frame : 0;
+		for (u32 s = 0; s < g->nslots; s++)
+			em.slot_offset[s] += shift;
+		if (x->incoming)
+			em.slot_offset[x->incoming - 1] = (i32)(em.red_zone ? 0 : frame) + 8 * (i32)em.nsaved + 8;
 	}
-	u32 below = (u32)(-at) - 8 * em.nsaved + g->outgoing;
-	/* rsp 16-aligned after: push rbp (aligned), saved registers, the frame */
-	u32 total = 8 * em.nsaved + below;
-	total = (total + 15) / 16 * 16;
-	em.frame = total - 8 * em.nsaved;
 	e.slot_offset = em.slot_offset;
+	e.frame_reg = em.fp ? RBP : RSP;
 
 	u64 start = obj_append(g->obj, SEC_TEXT, NULL, 0, 16);
 	em.start = start;
-	/* push rbp; mov rbp, rsp; push saved; sub rsp, frame */
-	b8(&e, 0x55);
-	b8(&e, 0x48);
-	b8(&e, 0x89);
-	b8(&e, 0xe5);
+	if (em.fp) {
+		/* push rbp; mov rbp, rsp */
+		b8(&e, 0x55);
+		b8(&e, 0x48);
+		b8(&e, 0x89);
+		b8(&e, 0xe5);
+	}
+	/* push saved; sub rsp, frame */
 	for (u32 i = 0; i < em.nsaved; i++) {
 		rex(&e, false, 0, 0, hw(em.saved[i]), false);
 		b8(&e, 0x50 + (hw(em.saved[i]) & 7));
 	}
-	if (em.frame) {
+	if (em.frame && !em.red_zone) {
 		struct mop rsp = R(RSP, 8), f = mimm(em.frame, 8);
 		alu(&e, 5, 8, &rsp, &f);
 	}
 	out(&em, &e);
 	if (x->save_area) {
 		/* variadic: the argument registers into the register save area */
-		i32 base = em.slot_offset[x->save_area - 1];
 		for (u32 i = 0; i < 6; i++) {
-			struct mop d = M(RBP, base + 8 * i, 8), s = R(int_args[i], 8);
+			struct mop d = { .kind = MO_MEM, .slot = x->save_area, .imm = 8 * i, .size = 8 }, s = R(int_args[i], 8);
 			enc_mov(&e, &d, &s);
 			out(&em, &e);
 		}
@@ -2879,7 +3176,7 @@ static void x86_emit(struct cg *g, u32 sym)
 		b8(&e, 0xc0);
 		u64 j = local_jump(&em, &e, CC_E);
 		for (u32 i = 0; i < 8; i++) {
-			struct mop d = M(RBP, base + 48 + 16 * i, 8), s = R(XMM0 + i, 8);
+			struct mop d = { .kind = MO_MEM, .slot = x->save_area, .imm = 48 + 16 * i, .size = 8 }, s = R(XMM0 + i, 8);
 			enc_mov(&e, &d, &s);
 			out(&em, &e);
 		}
@@ -2905,6 +3202,14 @@ static void x86_emit(struct cg *g, u32 sym)
 	for (u32 i = 0; i < em.nfix; i++)
 		patch32(&em, em.fix[i].at, g->blocks[em.fix[i].block].offset);
 	free(em.fix);
+	/* jump table entry i: target - table = .text + target offset - (entry - 4i) */
+	for (u32 t = 0; t < em.ntables; t++) {
+		const struct minst *m = em.tables[t].m;
+		for (u32 i = 0; i + 3 < m->nops; i++)
+			obj_reloc(g->obj, SEC_RODATA, em.tables[t].at + 4 * i, obj_section_symbol(g->obj, SEC_TEXT), R_X86_64_PC32,
+				  (i64)g->blocks[m->o[3 + i].imm].offset + 4 * (i64)i);
+	}
+	free(em.tables);
 	u64 end = here(&em);
 	const struct obj_symbol *s = &g->obj->syms[sym];
 	(void)s;
@@ -2925,4 +3230,5 @@ const struct target target_x86_64 = {
 	.swap = x86_swap,
 	.jump = x86_jump,
 	.op_name = x86_op_name,
+	.rematerializable = x86_rematerializable,
 };

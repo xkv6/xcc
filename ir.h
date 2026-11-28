@@ -113,6 +113,8 @@ enum ir_op {
 	NODE_ALLOCA,  /* ext: ctrl, mem, size, align (a constant) -> tuple (0: mem, 1: address) */
 	NODE_STACKSAVE,    /* ext: ctrl, mem -> tuple (0: mem, 1: stack position) */
 	NODE_STACKRESTORE, /* ext: ctrl, mem, position -> mem: free what was allocated since the save */
+	/* a multi-way branch: entry `index` (unsigned, below the table's length: checked before) */
+	NODE_JUMPTABLE,    /* ext: ctrl, index, table (a constant index in ir->tables) -> CProj per target */
 	NODE_COUNT,
 };
 
@@ -221,6 +223,11 @@ struct ir {
 	u32 nargs, capargs;
 	struct ir_field *fields;
 	u32 nfields, capfields;
+	/* Jump tables: entries [first, first + n) of ir->table_entries, each a CProj index of the JumpTable. */
+	struct ir_table { u32 first, n, ntargets; } *tables;
+	u32 ntables, captables;
+	u32 *table_entries;
+	u32 ntable_entries, captable_entries;
 	/* Global symbols (functions, variables, string literals) by index. */
 	const struct ir_symbol *symbols;
 	u32 *marks;       /* per-node scratch marks: marks[r] == epoch (ir_escape, the passes) */
@@ -340,7 +347,9 @@ i32 ir_slot_of(const struct ir *ir, ir_ref addr);
 void ir_optimize_memory(struct ir *ir);
 
 ir_ref ir_if(struct ir *ir, ir_ref ctrl, ir_ref cond);
-ir_ref ir_cproj(struct ir *ir, ir_ref if_node, u32 index);  /* 0 = true, 1 = false */
+ir_ref ir_cproj(struct ir *ir, ir_ref if_node, u32 index);  /* 0 = true, 1 = false; a JumpTable's target */
+/* A jump through a table of n entries (each a target number below ntargets) on `index`; the targets are its CProjs. */
+ir_ref ir_jumptable(struct ir *ir, ir_ref ctrl, ir_ref index, u32 n, const u32 *entries, u32 ntargets);
 /* Inputs may be IR_NONE placeholders, filled later with ir_set_input(). */
 ir_ref ir_region(struct ir *ir, u32 n, const ir_ref *ctrls);
 ir_ref ir_loop(struct ir *ir, ir_ref entry);
