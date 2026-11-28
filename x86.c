@@ -69,6 +69,7 @@ enum {
 	X_VASTART,   /* va_list o0 starts (imm o1: gp offset, o2: fp offset, o3: named stack bytes) */
 	X_XCHG,      /* swap o0, o1 (registers) */
 	X_X87,       /* long double operation cc (X87_*); the last operand: a 16-byte scratch slot */
+	X_FSQRT,     /* o0 = square root of o1 (float, size 4/8) */
 	X_JTAB,      /* jump to block o[3 + o0] (o0: index, u64 below the count); o1, o2: scratch; a table in .rodata */
 	X_COUNT,
 };
@@ -77,7 +78,7 @@ static const char *const op_names[] = {
 	"mov", "movzx", "movsx", "lea", "add", "sub", "and", "or", "xor", "imul", "imul3", "neg", "not",
 	"shl", "sar", "shr", "cmp", "test", "setcc", "cmov", "jcc", "jmp", "call", "ret", "div",
 	"fadd", "fsub", "fmul", "fdiv", "ucomi", "fxor", "fzero", "cvti2f", "cvtf2i", "cvtf2f", "u2f", "f2u",
-	"rep movsb", "rep stosb", "alloca", "tlsadd", "vaarg", "vaagg", "vastart", "xchg", "x87", "jtab",
+	"rep movsb", "rep stosb", "alloca", "tlsadd", "vaarg", "vaagg", "vastart", "xchg", "x87", "fsqrt", "jtab",
 };
 
 /*
@@ -462,6 +463,8 @@ static u32 value(struct xs *x, ir_ref r)
 	const struct ir_node *n = ir_node(ir, r);
 	switch (n->op) {
 	case NODE_CONST:
+		if (n->type.kind == IRT_FLOAT && x->g->value_use[r] && x->g->block_of[r] != UINT32_MAX)
+			return vreg_of(x, r); /* (scheduled: computed in its block) */
 		return constant(x, n->type, n->u.value);
 	case NODE_SLOT: {
 		if (over_aligned(x, r))
@@ -473,6 +476,8 @@ static u32 value(struct xs *x, ir_ref r)
 		return v;
 	}
 	case NODE_GLOBAL:
+		if (x->g->value_use[r] && x->g->block_of[r] != UINT32_MAX)
+			return vreg_of(x, r);
 		return global_address(x, (u32)n->u.value);
 	default:
 		return vreg_of(x, r);
@@ -501,6 +506,7 @@ struct addr {
 	i64 disp;
 	u32 slot;     /* frame slot + 1 */
 	u32 sym;      /* IR symbol + 1 (static, not TLS: rip-relative) */
+	ir_ref sym_node; /* its Global node */
 	bool ok;
 };
 
@@ -547,6 +553,7 @@ static void collect(struct xs *x, ir_ref r, struct addr *a, u32 depth)
 		const struct ir_symbol *s = &ir->symbols[n->u.value];
 		if (s->is_static && !s->is_thread_local) {
 			a->sym = (u32)n->u.value + 1;
+			a->sym_node = r;
 			return;
 		}
 	}
@@ -573,7 +580,7 @@ static bool fold_shape(struct xs *x, ir_ref r, struct addr *a)
 	if (!a->ok || scaled_terms > 1)
 		return false;
 	if (a->sym && a->n)
-		return false; /* rip-relative: no registers */
+		return false; /* rip-relative: no registers (fold_address then keeps the rest in a base register) */
 	if (a->slot && a->n > 1)
 		return false; /* rbp is the base */
 	if (a->n > 2)
@@ -601,11 +608,28 @@ static bool fold_address(struct xs *x, ir_ref r, struct addr *a)
 		disp += ir_node(ir, ir_in(ir, base, 1))->u.value;
 		base = ir_in(ir, base, 0);
 	}
-	if (base == r)
-		return false;
 	memset(a, 0, sizeof(*a));
 	a->ok = true;
 	a->disp = disp;
+	/* base + scaled index: the base (any address arithmetic) in a register of its own */
+	if (op(ir, base) == NODE_ADD && ir_type(ir, base).bits == 64 && ir_node(ir, base)->nout == 1) {
+		/* (only if nothing else uses the sum: a shared base is better computed once) */
+		ir_ref p = ir_in(ir, base, 0), q = ir_in(ir, base, 1), ib;
+		u32 sc;
+		if (scaled(ir, q, &ib, &sc) || scaled(ir, p, &ib, &sc)) {
+			ir_ref other = scaled(ir, q, &ib, &sc) ? p : q;
+			a->n = 2;
+			a->t[0] = (struct addr_term) { other, 1 };
+			a->t[1] = (struct addr_term) { ib, sc };
+			return true;
+		}
+		a->n = 2;
+		a->t[0] = (struct addr_term) { p, 1 };
+		a->t[1] = (struct addr_term) { q, 1 };
+		return true;
+	}
+	if (base == r)
+		return false;
 	a->n = 1;
 	a->t[0] = (struct addr_term) { base, 1 };
 	return true;
@@ -1721,6 +1745,13 @@ static void node(struct xs *x, ir_ref r)
 	}
 	case NODE_PARAM:
 		return; /* done at the entry */
+	case NODE_GLOBAL:
+	case NODE_CONST: {
+		/* a scheduled address or float constant: into its register, here */
+		u32 v = n->op == NODE_GLOBAL ? global_address(x, (u32)n->u.value) : constant(x, n->type, n->u.value);
+		mov(x, mreg(vreg_of(x, r), width(n->type), OF_DEF), mreg(v, width(n->type), OF_USE));
+		return;
+	}
 	case NODE_ADD:
 		if (n->type.kind == IRT_INT) {
 			/* lea: three operands, no flags */
@@ -1773,6 +1804,14 @@ static void node(struct xs *x, ir_ref r)
 	case NODE_FMUL: binary(x, X_FMUL, r); return;
 	case NODE_FDIV: binary(x, X_FDIV, r); return;
 	case NODE_FNEG: negate_float(x, r); return;
+	case NODE_FSQRT: {
+		u8 w = width(n->type);
+		u32 a = value(x, ir_in(ir, r, 0));
+		m = emit(x, X_FSQRT, 2);
+		m->o[0] = mreg(vreg_of(x, r), w, OF_DEF);
+		m->o[1] = mreg(a, w, OF_USE);
+		return;
+	}
 	case NODE_EQ: case NODE_NE: case NODE_SLT: case NODE_SLE: case NODE_ULT: case NODE_ULE:
 	case NODE_FEQ: case NODE_FNE: case NODE_FLT: case NODE_FLE:
 		compare_value(x, r);
@@ -2022,6 +2061,81 @@ static void x86_swap(struct cg *g, struct minst *out, u32 a, u32 b, u8 cls)
 	out->cc = cls;
 }
 
+/*
+ * Processor models. Only what changes the code is described: the cores
+ * derived from Skylake (up to Comet Lake) lose the decoded-uop cache for
+ * a branch that crosses or ends on a 32-byte boundary (the JCC erratum
+ * microcode update), so branches in loops are padded for them. The
+ * default (generic x86-64) does not pad. `native` reads /proc/cpuinfo.
+ */
+static const char *const jcc_erratum_cpus[] = {
+	"skylake", "skylake-avx512", "cascadelake", "cooperlake", "kabylake", "coffeelake", "whiskeylake", "amberlake",
+	"cometlake",
+};
+
+/* Intel family 6 models with the erratum: Skylake client/server, Kaby/Coffee/Whiskey/Amber/Comet Lake. */
+static bool jcc_erratum_model(u32 family, u32 model)
+{
+	static const u32 models[] = { 0x4e, 0x5e, 0x55, 0x8e, 0x9e, 0xa5, 0xa6 };
+	if (family != 6)
+		return false;
+	for (u32 i = 0; i < sizeof(models) / sizeof(models[0]); i++)
+		if (models[i] == model)
+			return true;
+	return false;
+}
+
+static bool native_cpu(u32 *family, u32 *model, bool *intel)
+{
+	FILE *f = fopen("/proc/cpuinfo", "r");
+	if (!f)
+		return false;
+	char line[256];
+	bool got_family = false, got_model = false;
+	*intel = false;
+	while (fgets(line, sizeof(line), f) && !(got_family && got_model)) {
+		unsigned v;
+		if (strncmp(line, "vendor_id", 9) == 0)
+			*intel = strstr(line, "GenuineIntel") != NULL;
+		else if (strncmp(line, "cpu family", 10) == 0 && sscanf(strchr(line, ':') + 1, "%u", &v) == 1) {
+			*family = v;
+			got_family = true;
+		} else if (strncmp(line, "model\t", 6) == 0 && strchr(line, ':') && sscanf(strchr(line, ':') + 1, "%u", &v) == 1) {
+			*model = v;
+			got_model = true;
+		}
+	}
+	fclose(f);
+	return got_family && got_model;
+}
+
+static bool x86_tune(struct cg *g, const char *cpu)
+{
+	g->branch_align = false;
+	if (strcmp(cpu, "native") == 0) {
+		u32 family = 0, model = 0;
+		bool intel;
+		if (native_cpu(&family, &model, &intel))
+			g->branch_align = intel && jcc_erratum_model(family, model);
+		return true;
+	}
+	for (u32 i = 0; i < sizeof(jcc_erratum_cpus) / sizeof(jcc_erratum_cpus[0]); i++)
+		if (strcmp(cpu, jcc_erratum_cpus[i]) == 0) {
+			g->branch_align = true;
+			return true;
+		}
+	/* models without anything to tune (yet): accepted */
+	static const char *const others[] = {
+		"x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4", "generic", "haswell", "broadwell", "icelake-client",
+		"icelake-server", "tigerlake", "alderlake", "raptorlake", "sapphirerapids", "znver1", "znver2", "znver3",
+		"znver4", "znver5",
+	};
+	for (u32 i = 0; i < sizeof(others) / sizeof(others[0]); i++)
+		if (strcmp(cpu, others[i]) == 0)
+			return true;
+	return false;
+}
+
 /* Constants, addresses of statics and frame slots, GOT entries: the same value wherever computed. */
 static bool x86_rematerializable(struct cg *g, const struct minst *m)
 {
@@ -2064,6 +2178,8 @@ struct enc {
 	i64 reloc_addend;
 	bool has_reloc;
 	i32 *slot_offset;     /* frame slots: offset from frame_reg */
+	bool branch;          /* the pending instruction is a branch (or ends with one) */
+	u32 fused;            /* it is fused with a jcc of that many bytes after it */
 	u32 frame_reg;        /* rbp, or rsp (no frame pointer) */
 };
 
@@ -2332,8 +2448,10 @@ static void enc_mov(struct enc *e, const struct mop *d, const struct mop *s)
 }
 
 struct fixup {
-	u64 at;      /* the rel32 field */
+	u64 at;      /* the rel32 (or rel8) field */
 	u32 block;
+	bool is_short;
+	const struct minst *m; /* the jump (forced long if its rel8 did not fit) */
 };
 
 struct emitter {
@@ -2346,19 +2464,63 @@ struct emitter {
 	u32 saved[8];
 	u32 frame;   /* bytes below the saved registers */
 	bool fp;     /* rbp is the frame pointer (else slots are rsp-relative) */
+	bool branch_align; /* keep branches within 32-byte blocks */
 	struct { u64 at; const struct minst *m; } *tables; /* jump tables in .rodata, relocated at the end */
 	u32 ntables, captables;
+	/* branch relaxation: block offsets of the previous pass, jumps that must stay long */
+	u64 *prev_off, *cur_off;
+	u32 cur_block;
+	const struct minst *cur;
+	const struct minst **forced;
+	u32 nforced, capforced;
 	bool red_zone; /* a leaf whose frame is below rsp: no rsp adjustment */
 };
 
-static void out(struct emitter *em, struct enc *e)
+/*
+ * Branches don't cross or end on a 32-byte boundary (Intel's JCC
+ * erratum: such branches leave the decoded-uop cache, slowing loops on
+ * Skylake-derived cores): multi-byte nops before them when needed. A
+ * compare fused with the jcc after it is kept together with it.
+ */
+static void pad_branch(struct emitter *em, u32 len)
+{
+	if (!em->branch_align)
+		return;
+	u64 at = em->g->obj->sec[SEC_TEXT].size;
+	if ((at >> 5) == ((at + len) >> 5) || len > 32)
+		return;
+	static const u8 nops[9][9] = {
+		{ 0x90 }, { 0x66, 0x90 }, { 0x0f, 0x1f, 0x00 }, { 0x0f, 0x1f, 0x40, 0x00 },
+		{ 0x0f, 0x1f, 0x44, 0x00, 0x00 }, { 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00 },
+		{ 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00 }, { 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 },
+		{ 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 },
+	};
+	for (u32 pad = 32 - (u32)(at & 31); pad;) {
+		u32 k = pad > 9 ? 9 : pad;
+		obj_append(em->g->obj, SEC_TEXT, nops[k - 1], k, 1);
+		pad -= k;
+	}
+}
+
+/* The pending instruction into .text (a branch, or what is fused with one: padded first). Returns its offset. */
+static u64 out_at(struct emitter *em, struct enc *e, bool branch, u32 fused)
 {
 	struct obj *o = em->g->obj;
+	if (branch || fused)
+		pad_branch(em, e->n + fused);
 	u64 at = obj_append(o, SEC_TEXT, e->buf, e->n, 1);
 	if (e->has_reloc)
 		obj_reloc(o, SEC_TEXT, at + e->reloc_at, e->reloc_sym, e->reloc_type, e->reloc_addend);
 	e->n = 0;
 	e->has_reloc = false;
+	return at;
+}
+
+static void out(struct emitter *em, struct enc *e)
+{
+	out_at(em, e, e->branch, e->fused);
+	e->branch = false;
+	e->fused = 0;
 }
 
 static u64 here(struct emitter *em)
@@ -2366,23 +2528,40 @@ static u64 here(struct emitter *em)
 	return em->g->obj->sec[SEC_TEXT].size;
 }
 
-/* A jump with a 32-bit displacement to a block (patched at the end), or to an offset in text. */
+/*
+ * A jump to a block (patched at the end): 2 bytes (rel8) when the
+ * previous pass says the target is near, else 5 or 6 (rel32).
+ */
 static void jump_to(struct emitter *em, struct enc *e, int cc, u32 block)
 {
-	if (cc < 0)
+	bool is_short = false;
+	if (em->prev_off) {
+		bool forced = false;
+		for (u32 i = 0; i < em->nforced && !forced; i++)
+			forced = em->forced[i] == em->cur;
+		/* where we are, in the previous pass's terms; a margin for padding that may move */
+		i64 here_then = (i64)em->prev_off[em->cur_block] + (i64)(here(em) + e->n - em->cur_off[em->cur_block]);
+		i64 d = (i64)em->prev_off[block] - (here_then + 2);
+		is_short = !forced && d >= -128 + 24 && d <= 127 - 24;
+	}
+	if (is_short) {
+		b8(e, cc < 0 ? 0xeb : 0x70 + cc);
+		b8(e, 0);
+	} else if (cc < 0) {
 		b8(e, 0xe9);
-	else {
+		b32(e, 0);
+	} else {
 		b8(e, 0x0f);
 		b8(e, 0x80 + cc);
+		b32(e, 0);
 	}
-	u64 at = here(em) + e->n;
-	b32(e, 0);
-	out(em, e);
+	u32 rel = e->n - (is_short ? 1 : 4);
+	u64 at = out_at(em, e, true, 0) + rel;
 	if (em->nfix == em->capfix) {
 		em->capfix = em->capfix ? em->capfix * 2 : 64;
 		em->fix = xrealloc(em->fix, em->capfix * sizeof(*em->fix));
 	}
-	em->fix[em->nfix++] = (struct fixup) { at, block };
+	em->fix[em->nfix++] = (struct fixup) { at, block, is_short, em->cur };
 }
 
 static void patch32(struct emitter *em, u64 at, u64 target)
@@ -2401,10 +2580,9 @@ static u64 local_jump(struct emitter *em, struct enc *e, int cc)
 		b8(e, 0x0f);
 		b8(e, 0x80 + cc);
 	}
-	u64 at = here(em) + e->n;
 	b32(e, 0);
-	out(em, e);
-	return at;
+	u32 rel = e->n - 4;
+	return out_at(em, e, true, 0) + rel;
 }
 
 static struct mop R(u32 r, u8 size)
@@ -2430,6 +2608,7 @@ static void epilogue(struct emitter *em, struct enc *e)
 			b8(e, 0x58 + (hw(em->saved[i]) & 7));
 		}
 		b8(e, 0xc3);
+		e->branch = true;
 		out(em, e);
 		return;
 	}
@@ -2449,6 +2628,7 @@ static void epilogue(struct emitter *em, struct enc *e)
 	}
 	b8(e, 0x5d); /* pop rbp */
 	b8(e, 0xc3);
+	e->branch = true;
 	out(em, e);
 }
 
@@ -2779,6 +2959,9 @@ static void encode(struct emitter *em, struct enc *e, const struct minst *m, u32
 	case X_UCOMI:
 		sse(e, o[0].size == 4 ? 0 : 0x66, 0x2e, o[0].reg, &o[1], false);
 		break;
+	case X_FSQRT:
+		sse(e, o[0].size == 4 ? 0xf3 : 0xf2, 0x51, o[0].reg, &o[1], false); /* sqrtsd/sqrtss */
+		break;
 	case X_FXOR:
 		sse(e, 0, 0x57, o[0].reg, &o[2], false); /* xorps */
 		break;
@@ -3029,13 +3212,19 @@ static void encode(struct emitter *em, struct enc *e, const struct minst *m, u32
 		 * (entries: target - table, 32 bits; relocated once the blocks are placed)
 		 */
 		u32 n = m->nops - 3;
-		u64 at = obj_append(g->obj, SEC_RODATA, NULL, 4 * (u64)n, 4);
-		if (em->ntables == em->captables) {
-			em->captables = em->captables ? em->captables * 2 : 8;
-			em->tables = xrealloc(em->tables, em->captables * sizeof(*em->tables));
+		u64 at = UINT64_MAX;
+		for (u32 t = 0; t < em->ntables; t++)
+			if (em->tables[t].m == m)
+				at = em->tables[t].at; /* (an earlier pass made it) */
+		if (at == UINT64_MAX) {
+			at = obj_append(g->obj, SEC_RODATA, NULL, 4 * (u64)n, 4);
+			if (em->ntables == em->captables) {
+				em->captables = em->captables ? em->captables * 2 : 8;
+				em->tables = xrealloc(em->tables, em->captables * sizeof(*em->tables));
+			}
+			em->tables[em->ntables].at = at;
+			em->tables[em->ntables++].m = m;
 		}
-		em->tables[em->ntables].at = at;
-		em->tables[em->ntables++].m = m;
 		u32 t1 = o[1].reg, t2 = o[2].reg;
 		struct mop tab = { .kind = MO_MEM, .sym = obj_section_symbol(g->obj, SEC_RODATA) + 1, .imm = (i64)at, .size = 8 };
 		u8 lea = 0x8d;
@@ -3046,8 +3235,10 @@ static void encode(struct emitter *em, struct enc *e, const struct minst *m, u32
 		rm_op(e, 0, true, &sx, 1, t2, false, &ent, 0, false);
 		struct mop r1 = R(t1, 8), r2 = R(t2, 8);
 		alu(e, 0, 8, &r2, &r1);
+		out(em, e);
 		u8 ff = 0xff; /* jmp t2 */
 		rm_op(e, 0, false, &ff, 1, 4, true, &r2, 0, false);
+		e->branch = true;
 		out(em, e);
 		return;
 	}
@@ -3144,8 +3335,23 @@ static void x86_emit(struct cg *g, u32 sym)
 	e.slot_offset = em.slot_offset;
 	e.frame_reg = em.fp ? RBP : RSP;
 
+	em.branch_align = g->branch_align;
+	if (em.branch_align && g->obj->sec[SEC_TEXT].align < 32)
+		g->obj->sec[SEC_TEXT].align = 32; /* (offsets in the section are then addresses modulo 32) */
 	u64 start = obj_append(g->obj, SEC_TEXT, NULL, 0, 16);
 	em.start = start;
+	u32 relocs0 = g->obj->sec[SEC_TEXT].nrelocs;
+	em.cur_off = xcalloc(g->nblocks + 1, sizeof(u64));
+	/*
+	 * Branch relaxation: the first pass has long jumps, the next ones make
+	 * them short where the previous pass's offsets allow (with a margin);
+	 * a short jump that turns out not to fit is made long and the pass redone.
+	 */
+	for (u32 pass = 0;; pass++) {
+	g->obj->sec[SEC_TEXT].size = start;
+	g->obj->sec[SEC_TEXT].nrelocs = relocs0;
+	em.nfix = 0;
+	em.cur = NULL;
 	if (em.fp) {
 		/* push rbp; mov rbp, rsp */
 		b8(&e, 0x55);
@@ -3184,23 +3390,68 @@ static void x86_emit(struct cg *g, u32 sym)
 		patch32(&em, j, here(&em));
 	}
 
-	for (u32 b = 0; b < g->nblocks; b++) {
+	for (u32 j = 0; j < g->norder; j++) {
+		u32 b = g->order[j], next = j + 1 < g->norder ? g->order[j + 1] : UINT32_MAX;
 		struct mblock *mb = &g->blocks[b];
 		mb->offset = here(&em);
+		em.cur_off[b] = mb->offset;
+		em.cur_block = b;
+		/* (only where it pays: in loops) */
+		em.branch_align = g->branch_align && mb->loop_depth > 0;
 		for (u32 i = 0; i < mb->ninsts; i++) {
 			const struct minst *m = &mb->insts[i];
 			/* "jcc t; jmp f" with t next: "j!cc f" */
-			if (m->op == X_JCC && i + 1 < mb->ninsts && mb->insts[i + 1].op == X_JMP && (u32)m->o[0].imm == b + 1
+			em.cur = m;
+			if (m->op == X_JCC && i + 1 < mb->ninsts && mb->insts[i + 1].op == X_JMP && (u32)m->o[0].imm == next
 					&& i + 2 == mb->ninsts) {
 				jump_to(&em, &e, m->cc ^ 1, (u32)mb->insts[i + 1].o[0].imm);
 				i++;
 				continue;
 			}
-			encode(&em, &e, m, b, b + 1 < g->nblocks ? b + 1 : UINT32_MAX);
+			e.branch = m->op == X_CALL;
+			e.fused = (m->op == X_CMP || m->op == X_TEST) && i + 1 < mb->ninsts && mb->insts[i + 1].op == X_JCC ? 6 : 0;
+			encode(&em, &e, m, b, next);
+			e.branch = false;
+			e.fused = 0;
 		}
 	}
-	for (u32 i = 0; i < em.nfix; i++)
-		patch32(&em, em.fix[i].at, g->blocks[em.fix[i].block].offset);
+	/* the short jumps that did not fit: long, and again */
+	bool again = false;
+	for (u32 i = 0; i < em.nfix; i++) {
+		if (!em.fix[i].is_short)
+			continue;
+		i64 rel = (i64)g->blocks[em.fix[i].block].offset - (i64)(em.fix[i].at + 1);
+		if (rel < -128 || rel > 127) {
+			if (em.nforced == em.capforced) {
+				em.capforced = em.capforced ? em.capforced * 2 : 16;
+				em.forced = xrealloc(em.forced, em.capforced * sizeof(*em.forced));
+			}
+			em.forced[em.nforced++] = em.fix[i].m;
+			again = true;
+		}
+	}
+	if (!again && pass >= 1)
+		break;
+	if (!again || !em.prev_off) {
+		if (!em.prev_off)
+			em.prev_off = xmalloc((g->nblocks + 1) * sizeof(u64));
+		for (u32 b = 0; b < g->nblocks; b++)
+			em.prev_off[b] = g->blocks[b].offset;
+	}
+	if (pass > 8) {
+		fprintf(stderr, "xcc: internal error: branch relaxation does not converge\n");
+		abort();
+	}
+	}
+	free(em.prev_off);
+	free(em.cur_off);
+	free(em.forced);
+	for (u32 i = 0; i < em.nfix; i++) {
+		if (em.fix[i].is_short)
+			g->obj->sec[SEC_TEXT].data[em.fix[i].at] = (u8)(i8)((i64)g->blocks[em.fix[i].block].offset - (i64)(em.fix[i].at + 1));
+		else
+			patch32(&em, em.fix[i].at, g->blocks[em.fix[i].block].offset);
+	}
 	free(em.fix);
 	/* jump table entry i: target - table = .text + target offset - (entry - 4i) */
 	for (u32 t = 0; t < em.ntables; t++) {
@@ -3231,4 +3482,5 @@ const struct target target_x86_64 = {
 	.jump = x86_jump,
 	.op_name = x86_op_name,
 	.rematerializable = x86_rematerializable,
+	.tune = x86_tune,
 };

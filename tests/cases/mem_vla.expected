@@ -20,6 +20,7 @@ f0_6 -> f0_1 [color=red]
 f0_6 -> f0_3 [color=blue]
 f0_7 [shape=rect style=rounded label="Proj 0:mem"]
 f0_7 -> f0_6 [color=red]
+f0_8 [shape=rect style=rounded label="#1:i64"]
 f0_9 [shape=rect style=rounded label="#4:i64"]
 f0_10 [shape=rect style=rounded label="*:i64"]
 f0_10 -> f0_5
@@ -41,6 +42,13 @@ f0_16 [shape=rect style=rounded label="Phi:mem"]
 f0_16 -> f0_15 [color=red]
 f0_16 -> f0_13 [color=blue]
 f0_16 -> f0_30 [color=blue]
+f0_17 [shape=rect style=rounded label="+:i64"]
+f0_17 -> f0_18
+f0_17 -> f0_8
+f0_18 [shape=rect style=rounded label="Phi:i64"]
+f0_18 -> f0_15 [color=red]
+f0_18 -> f0_35
+f0_18 -> f0_17
 f0_19 [shape=rect style=filled fillcolor=lemonchiffon1 label="Loop"]
 f0_19 -> f0_25 [color=red]
 f0_19 -> f0_40 [color=red]
@@ -49,20 +57,18 @@ f0_21 [shape=rect style=rounded label="Phi:i32"]
 f0_21 -> f0_15 [color=red]
 f0_21 -> f0_20
 f0_21 -> f0_32
-f0_22 [shape=rect style=rounded label="<s:i32"]
-f0_22 -> f0_21
-f0_22 -> f0_4
 f0_23 [shape=rect style=filled fillcolor=lemonchiffon1 label="If"]
 f0_23 -> f0_15 [color=red]
-f0_23 -> f0_22
+f0_23 -> f0_26
 f0_24 [shape=rect style=filled fillcolor=lemonchiffon1 label="True"]
 f0_24 -> f0_23 [color=red]
 f0_25 [shape=rect style=filled fillcolor=lemonchiffon1 label="False"]
 f0_25 -> f0_23 [color=red]
-f0_26 [shape=rect style=rounded label="sext:i64"]
-f0_26 -> f0_21
+f0_26 [shape=rect style=rounded label="<s:i32"]
+f0_26 -> f0_18
+f0_26 -> f0_5
 f0_27 [shape=rect style=rounded label="*:i64"]
-f0_27 -> f0_26
+f0_27 -> f0_18
 f0_27 -> f0_9
 f0_28 [shape=rect style=rounded label="+:i64"]
 f0_28 -> f0_14
@@ -91,24 +97,18 @@ f0_36 [shape=rect style=rounded label="Phi:i64"]
 f0_36 -> f0_19 [color=red]
 f0_36 -> f0_35
 f0_36 -> f0_47
-f0_37 [shape=rect style=rounded label="Phi:i32"]
-f0_37 -> f0_19 [color=red]
-f0_37 -> f0_20
-f0_37 -> f0_48
-f0_38 [shape=rect style=rounded label="<s:i32"]
-f0_38 -> f0_37
-f0_38 -> f0_4
 f0_39 [shape=rect style=filled fillcolor=lemonchiffon1 label="If"]
 f0_39 -> f0_19 [color=red]
-f0_39 -> f0_38
+f0_39 -> f0_42
 f0_40 [shape=rect style=filled fillcolor=lemonchiffon1 label="True"]
 f0_40 -> f0_39 [color=red]
 f0_41 [shape=rect style=filled fillcolor=lemonchiffon1 label="False"]
 f0_41 -> f0_39 [color=red]
-f0_42 [shape=rect style=rounded label="sext:i64"]
-f0_42 -> f0_37
+f0_42 [shape=rect style=rounded label="<s:i32"]
+f0_42 -> f0_49
+f0_42 -> f0_5
 f0_43 [shape=rect style=rounded label="*:i64"]
-f0_43 -> f0_42
+f0_43 -> f0_49
 f0_43 -> f0_9
 f0_44 [shape=rect style=rounded label="+:i64"]
 f0_44 -> f0_14
@@ -122,9 +122,13 @@ f0_46 -> f0_45
 f0_47 [shape=rect style=rounded label="+:i64"]
 f0_47 -> f0_36
 f0_47 -> f0_46
-f0_48 [shape=rect style=rounded label="+:i32"]
-f0_48 -> f0_37
-f0_48 -> f0_31
+f0_49 [shape=rect style=rounded label="Phi:i64"]
+f0_49 -> f0_19 [color=red]
+f0_49 -> f0_35
+f0_49 -> f0_50
+f0_50 [shape=rect style=rounded label="+:i64"]
+f0_50 -> f0_49
+f0_50 -> f0_8
 }
 subgraph cluster_1 {
 label="matrix";
@@ -146,6 +150,7 @@ f1_8 -> f1_1 [color=red]
 f1_8 -> f1_3 [color=blue]
 f1_9 [shape=rect style=rounded label="Proj 0:mem"]
 f1_9 -> f1_8 [color=red]
+f1_10 [shape=rect style=rounded label="#0:i64"]
 f1_11 [shape=rect style=rounded label="#4:i64"]
 f1_12 [shape=rect style=rounded label="*:i64"]
 f1_12 -> f1_7
@@ -174,6 +179,7 @@ f1_20 [shape=rect style=rounded label="+:i32"]
 f1_20 -> f1_4
 f1_20 -> f1_21
 f1_21 [shape=rect style=rounded label="#-1:i32"]
+f1_22 [shape=rect style=rounded label="#1:i64"]
 f1_23 [shape=rect style=rounded label="+:i64"]
 f1_23 -> f1_12
 f1_23 -> f1_17
@@ -182,12 +188,9 @@ f1_25 [shape=rect style=rounded label="Phi:i32"]
 f1_25 -> f1_18 [color=red]
 f1_25 -> f1_24
 f1_25 -> f1_35
-f1_26 [shape=rect style=rounded label="<s:i32"]
-f1_26 -> f1_25
-f1_26 -> f1_4
 f1_27 [shape=rect style=filled fillcolor=lemonchiffon1 label="If"]
 f1_27 -> f1_18 [color=red]
-f1_27 -> f1_26
+f1_27 -> f1_41
 f1_28 [shape=rect style=filled fillcolor=lemonchiffon1 label="True"]
 f1_28 -> f1_27 [color=red]
 f1_29 [shape=rect style=filled fillcolor=lemonchiffon1 label="False"]
@@ -214,28 +217,27 @@ f1_36 [shape=rect style=rounded label="Phi:i32"]
 f1_36 -> f1_30 [color=red]
 f1_36 -> f1_24
 f1_36 -> f1_52
-f1_37 [shape=rect style=rounded label="<s:i32"]
-f1_37 -> f1_36
-f1_37 -> f1_5
 f1_38 [shape=rect style=filled fillcolor=lemonchiffon1 label="If"]
 f1_38 -> f1_30 [color=red]
-f1_38 -> f1_37
+f1_38 -> f1_44
 f1_39 [shape=rect style=filled fillcolor=lemonchiffon1 label="True"]
 f1_39 -> f1_38 [color=red]
 f1_40 [shape=rect style=filled fillcolor=lemonchiffon1 label="False"]
 f1_40 -> f1_38 [color=red]
-f1_41 [shape=rect style=rounded label="sext:i64"]
-f1_41 -> f1_25
+f1_41 [shape=rect style=rounded label="<s:i32"]
+f1_41 -> f1_71
+f1_41 -> f1_6
 f1_42 [shape=rect style=rounded label="*:i64"]
 f1_42 -> f1_12
-f1_42 -> f1_41
+f1_42 -> f1_71
 f1_43 [shape=rect style=rounded label="+:i64"]
 f1_43 -> f1_17
 f1_43 -> f1_42
-f1_44 [shape=rect style=rounded label="sext:i64"]
-f1_44 -> f1_36
+f1_44 [shape=rect style=rounded label="<s:i32"]
+f1_44 -> f1_73
+f1_44 -> f1_7
 f1_45 [shape=rect style=rounded label="*:i64"]
-f1_45 -> f1_44
+f1_45 -> f1_73
 f1_45 -> f1_11
 f1_46 [shape=rect style=rounded label="+:i64"]
 f1_46 -> f1_43
@@ -307,6 +309,20 @@ f1_70 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
 f1_70 -> f1_29 [color=red]
 f1_70 -> f1_19 [color=blue]
 f1_70 -> f1_69
+f1_71 [shape=rect style=rounded label="Phi:i64"]
+f1_71 -> f1_18 [color=red]
+f1_71 -> f1_10
+f1_71 -> f1_72
+f1_72 [shape=rect style=rounded label="+:i64"]
+f1_72 -> f1_71
+f1_72 -> f1_22
+f1_73 [shape=rect style=rounded label="Phi:i64"]
+f1_73 -> f1_30 [color=red]
+f1_73 -> f1_10
+f1_73 -> f1_74
+f1_74 [shape=rect style=rounded label="+:i64"]
+f1_74 -> f1_73
+f1_74 -> f1_22
 }
 subgraph cluster_2 {
 label="trace";
@@ -324,6 +340,13 @@ f2_6 -> f2_4
 f2_7 [shape=rect style=filled fillcolor=lemonchiffon1 label="Loop"]
 f2_7 -> f2_1 [color=red]
 f2_7 -> f2_17 [color=red]
+f2_8 [shape=rect style=rounded label="+:i64"]
+f2_8 -> f2_9
+f2_8 -> f2_21
+f2_9 [shape=rect style=rounded label="Phi:i64"]
+f2_9 -> f2_7 [color=red]
+f2_9 -> f2_11
+f2_9 -> f2_8
 f2_10 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
 f2_10 -> f2_18 [color=red]
 f2_10 -> f2_3 [color=blue]
@@ -333,35 +356,26 @@ f2_12 [shape=rect style=rounded label="Phi:i64"]
 f2_12 -> f2_7 [color=red]
 f2_12 -> f2_11
 f2_12 -> f2_28
-f2_13 [shape=rect style=rounded label="#0:i32"]
-f2_14 [shape=rect style=rounded label="Phi:i32"]
-f2_14 -> f2_7 [color=red]
-f2_14 -> f2_13
-f2_14 -> f2_30
-f2_15 [shape=rect style=rounded label="<s:i32"]
-f2_15 -> f2_14
-f2_15 -> f2_4
 f2_16 [shape=rect style=filled fillcolor=lemonchiffon1 label="If"]
 f2_16 -> f2_7 [color=red]
-f2_16 -> f2_15
+f2_16 -> f2_19
 f2_17 [shape=rect style=filled fillcolor=lemonchiffon1 label="True"]
 f2_17 -> f2_16 [color=red]
 f2_18 [shape=rect style=filled fillcolor=lemonchiffon1 label="False"]
 f2_18 -> f2_16 [color=red]
-f2_19 [shape=rect style=rounded label="sext:i64"]
-f2_19 -> f2_14
+f2_19 [shape=rect style=rounded label="<s:i32"]
+f2_19 -> f2_31
+f2_19 -> f2_6
 f2_20 [shape=rect style=rounded label="#4:i64"]
 f2_21 [shape=rect style=rounded label="*:i64"]
 f2_21 -> f2_6
 f2_21 -> f2_20
-f2_22 [shape=rect style=rounded label="*:i64"]
-f2_22 -> f2_19
-f2_22 -> f2_21
+f2_22 [shape=rect style=rounded label="#1:i64"]
 f2_23 [shape=rect style=rounded label="+:i64"]
 f2_23 -> f2_5
-f2_23 -> f2_22
+f2_23 -> f2_9
 f2_24 [shape=rect style=rounded label="*:i64"]
-f2_24 -> f2_19
+f2_24 -> f2_31
 f2_24 -> f2_20
 f2_25 [shape=rect style=rounded label="+:i64"]
 f2_25 -> f2_23
@@ -375,10 +389,13 @@ f2_27 -> f2_26
 f2_28 [shape=rect style=rounded label="+:i64"]
 f2_28 -> f2_12
 f2_28 -> f2_27
-f2_29 [shape=rect style=rounded label="#1:i32"]
-f2_30 [shape=rect style=rounded label="+:i32"]
-f2_30 -> f2_14
-f2_30 -> f2_29
+f2_31 [shape=rect style=rounded label="Phi:i64"]
+f2_31 -> f2_7 [color=red]
+f2_31 -> f2_11
+f2_31 -> f2_32
+f2_32 [shape=rect style=rounded label="+:i64"]
+f2_32 -> f2_31
+f2_32 -> f2_22
 }
 subgraph cluster_3 {
 label="call_trace";
@@ -396,6 +413,7 @@ f3_6 -> f3_1 [color=red]
 f3_6 -> f3_3 [color=blue]
 f3_7 [shape=rect style=rounded label="Proj 0:mem"]
 f3_7 -> f3_6 [color=red]
+f3_8 [shape=rect style=rounded label="#0:i64"]
 f3_9 [shape=rect style=rounded label="#4:i64"]
 f3_10 [shape=rect style=rounded label="*:i64"]
 f3_10 -> f3_5
@@ -427,18 +445,16 @@ f3_18 -> f3_20
 f3_18 -> f3_47
 f3_18 -> f3_4
 f3_18 -> f3_15
+f3_19 [shape=rect style=rounded label="#1:i64"]
 f3_20 [shape=rect style=rounded label="&trace:i64"]
 f3_21 [shape=rect style=rounded label="#0:i32"]
 f3_22 [shape=rect style=rounded label="Phi:i32"]
 f3_22 -> f3_16 [color=red]
 f3_22 -> f3_21
 f3_22 -> f3_48
-f3_23 [shape=rect style=rounded label="<s:i32"]
-f3_23 -> f3_22
-f3_23 -> f3_4
 f3_24 [shape=rect style=filled fillcolor=lemonchiffon1 label="If"]
 f3_24 -> f3_16 [color=red]
-f3_24 -> f3_23
+f3_24 -> f3_37
 f3_25 [shape=rect style=filled fillcolor=lemonchiffon1 label="True"]
 f3_25 -> f3_24 [color=red]
 f3_26 [shape=rect style=filled fillcolor=lemonchiffon1 label="False"]
@@ -460,28 +476,27 @@ f3_32 [shape=rect style=rounded label="Phi:i32"]
 f3_32 -> f3_27 [color=red]
 f3_32 -> f3_21
 f3_32 -> f3_53
-f3_33 [shape=rect style=rounded label="<s:i32"]
-f3_33 -> f3_32
-f3_33 -> f3_4
 f3_34 [shape=rect style=filled fillcolor=lemonchiffon1 label="If"]
 f3_34 -> f3_27 [color=red]
-f3_34 -> f3_33
+f3_34 -> f3_40
 f3_35 [shape=rect style=filled fillcolor=lemonchiffon1 label="True"]
 f3_35 -> f3_34 [color=red]
 f3_36 [shape=rect style=filled fillcolor=lemonchiffon1 label="False"]
 f3_36 -> f3_34 [color=red]
-f3_37 [shape=rect style=rounded label="sext:i64"]
-f3_37 -> f3_22
+f3_37 [shape=rect style=rounded label="<s:i32"]
+f3_37 -> f3_55
+f3_37 -> f3_5
 f3_38 [shape=rect style=rounded label="*:i64"]
 f3_38 -> f3_10
-f3_38 -> f3_37
+f3_38 -> f3_55
 f3_39 [shape=rect style=rounded label="+:i64"]
 f3_39 -> f3_15
 f3_39 -> f3_38
-f3_40 [shape=rect style=rounded label="sext:i64"]
-f3_40 -> f3_32
+f3_40 [shape=rect style=rounded label="<s:i32"]
+f3_40 -> f3_57
+f3_40 -> f3_5
 f3_41 [shape=rect style=rounded label="*:i64"]
-f3_41 -> f3_40
+f3_41 -> f3_57
 f3_41 -> f3_9
 f3_42 [shape=rect style=rounded label="+:i64"]
 f3_42 -> f3_39
@@ -520,6 +535,20 @@ f3_54 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
 f3_54 -> f3_31 [color=red]
 f3_54 -> f3_30 [color=blue]
 f3_54 -> f3_29
+f3_55 [shape=rect style=rounded label="Phi:i64"]
+f3_55 -> f3_16 [color=red]
+f3_55 -> f3_8
+f3_55 -> f3_56
+f3_56 [shape=rect style=rounded label="+:i64"]
+f3_56 -> f3_55
+f3_56 -> f3_19
+f3_57 [shape=rect style=rounded label="Phi:i64"]
+f3_57 -> f3_27 [color=red]
+f3_57 -> f3_8
+f3_57 -> f3_58
+f3_58 [shape=rect style=rounded label="+:i64"]
+f3_58 -> f3_57
+f3_58 -> f3_19
 }
 subgraph cluster_4 {
 label="in_loop";
@@ -604,21 +633,19 @@ f4_32 [shape=rect style=rounded label="Phi:i32"]
 f4_32 -> f4_24 [color=red]
 f4_32 -> f4_31
 f4_32 -> f4_41
-f4_33 [shape=rect style=rounded label="<s:i32"]
-f4_33 -> f4_32
-f4_33 -> f4_11
 f4_34 [shape=rect style=filled fillcolor=lemonchiffon1 label="If"]
 f4_34 -> f4_24 [color=red]
-f4_34 -> f4_33
+f4_34 -> f4_37
 f4_35 [shape=rect style=filled fillcolor=lemonchiffon1 label="True"]
 f4_35 -> f4_34 [color=red]
 f4_36 [shape=rect style=filled fillcolor=lemonchiffon1 label="False"]
 f4_36 -> f4_34 [color=red]
-f4_37 [shape=rect style=rounded label="sext:i64"]
-f4_37 -> f4_32
+f4_37 [shape=rect style=rounded label="<s:i32"]
+f4_37 -> f4_57
+f4_37 -> f4_16
 f4_38 [shape=rect style=rounded label="+:i64"]
 f4_38 -> f4_23
-f4_38 -> f4_37
+f4_38 -> f4_57
 f4_39 [shape=rect style=rounded label="trunc:i8"]
 f4_39 -> f4_32
 f4_40 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
@@ -671,6 +698,14 @@ f4_55 [shape=rect style=rounded label="Phi:i64"]
 f4_55 -> f4_53 [color=red]
 f4_55 -> f4_9
 f4_55 -> f4_51
+f4_56 [shape=rect style=rounded label="#1:i64"]
+f4_57 [shape=rect style=rounded label="Phi:i64"]
+f4_57 -> f4_24 [color=red]
+f4_57 -> f4_8
+f4_57 -> f4_58
+f4_58 [shape=rect style=rounded label="+:i64"]
+f4_58 -> f4_57
+f4_58 -> f4_56
 }
 subgraph cluster_5 {
 label="typedef_vla";

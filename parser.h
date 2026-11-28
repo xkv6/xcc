@@ -10,6 +10,9 @@ struct options {
 	bool wextra;      /* -Wextra: sign comparisons */
 	bool werror;      /* -Werror: warnings are errors */
 	bool no_warnings; /* -w */
+	bool no_builtin;  /* -fno-builtin: library functions are plain calls (no inline sqrt) */
+	bool no_inline;   /* -fno-inline: no function is inlined */
+	u32 inline_limit; /* -finline-limit=N: the largest function inlined (graph nodes; 0: the default) */
 };
 
 /*

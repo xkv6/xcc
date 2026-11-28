@@ -114,6 +114,12 @@ static u32 hash_type(const struct types *ts, const struct type *t, const type_id
 #define MIX(v) do { h ^= (u32)(v); h *= 16777619u; } while (0)
 	MIX(t->kind);
 	MIX(t->quals);
+	/* A qualified type is what it qualifies and its qualifiers: nothing else (its flags change when the
+	   struct or enum it qualifies is completed, after it was interned). */
+	if (t->quals) {
+		MIX(t->unqual);
+		return h;
+	}
 	MIX(t->flags);
 	/* Unqualified types are identified by their structure; qualified ones by what they qualify. */
 	MIX(t->quals ? t->unqual : 0);
@@ -130,6 +136,8 @@ static u32 hash_type(const struct types *ts, const struct type *t, const type_id
 static bool same_type(const struct types *ts, type_id id, const struct type *t, const type_id *params)
 {
 	const struct type *u = &ts->t[id];
+	if (t->quals)
+		return u->kind == t->kind && u->quals == t->quals && u->unqual == t->unqual;
 	if (u->kind != t->kind || u->quals != t->quals || u->flags != t->flags
 			|| (t->quals && u->unqual != t->unqual) || u->base != t->base || u->nparams != t->nparams
 			|| u->count != t->count)

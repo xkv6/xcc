@@ -97,6 +97,8 @@ struct mblock {
 	u32 idom;
 	u32 loop_depth;
 	u32 order;             /* in the layout (and dominance-compatible) order */
+	bool has_call;         /* a call in it */
+	bool loop_calls;       /* in a loop with a call */
 	ir_ref head;           /* the IR node starting it (IR_NONE: added by code generation) */
 	u64 *live_in, *live_out;
 	u64 offset;            /* emission: where it starts in .text */
@@ -149,6 +151,8 @@ struct target {
 	void (*jump)(struct cg *g, u32 from, u32 to);
 	/* Can instruction m (one definition, no register inputs) be repeated anywhere instead of spilling its value? */
 	bool (*rematerializable)(struct cg *g, const struct minst *m);
+	/* -march=/-mtune=: set g's tuning for processor `cpu` ("native": this machine); false if unknown. */
+	bool (*tune)(struct cg *g, const char *cpu);
 	/* The opcode's name (for --mir dumps). */
 	const char *(*op_name)(u16 op);
 };
@@ -167,6 +171,8 @@ struct cg {
 	bool dump;                     /* print the machine code (--mir) */
 	bool no_red_zone;              /* -mno-red-zone: nothing below the stack pointer (kernels) */
 	bool frame_pointer;            /* -fno-omit-frame-pointer: always a frame pointer */
+	/* tuning for a processor model (-march=/-mtune=; the target sets it): */
+	bool branch_align;             /* keep branches in loops within 32-byte blocks (Intel's JCC erratum) */
 	u64 allocatable[RC_COUNT];     /* this function's (the target may add a register it doesn't need, e.g. rbp) */
 	u32 rodata_sym;                /* the .rodata section symbol (constants), + 1 */
 
@@ -194,6 +200,7 @@ struct cg {
 	u8 *value_use;
 	void *target_state;
 
+	u32 *order, norder;            /* the blocks in layout order (emission), jump-only blocks threaded away */
 	u64 *live_buf;                 /* liveness sets of all blocks (reused) */
 	usize live_cap;
 

@@ -113,6 +113,7 @@ enum ir_op {
 	NODE_ALLOCA,  /* ext: ctrl, mem, size, align (a constant) -> tuple (0: mem, 1: address) */
 	NODE_STACKSAVE,    /* ext: ctrl, mem -> tuple (0: mem, 1: stack position) */
 	NODE_STACKRESTORE, /* ext: ctrl, mem, position -> mem: free what was allocated since the save */
+	NODE_FSQRT,        /* square root of a float (f32/f64), as the instruction does it (no errno) */
 	/* a multi-way branch: entry `index` (unsigned, below the table's length: checked before) */
 	NODE_JUMPTABLE,    /* ext: ctrl, index, table (a constant index in ir->tables) -> CProj per target */
 	NODE_COUNT,
@@ -234,6 +235,10 @@ struct ir {
 	u32 markcap, epoch;
 	ir_ref *work;     /* scratch work stack of the passes */
 	u32 workcap;
+	/* Inlining: the saved graph of the function with symbol `sym` (or NULL), and how deep we are. */
+	const struct ir_saved *(*inline_lookup)(void *ctx, u32 sym);
+	void *inline_ctx;
+	u32 inline_depth;
 	/* Called by ir_subsume() before `old` is deleted, so that holders of
 	 * plain refs (the parser's variable bindings) can follow the move. */
 	void (*on_subsume)(void *ctx, ir_ref old, ir_ref replacement);
@@ -362,11 +367,27 @@ void ir_region_remove_input(struct ir *ir, ir_ref region, u32 i);
 /* If `phi` merges a single value (ignoring itself), replace it by that value. */
 ir_ref ir_phi_simplify(struct ir *ir, ir_ref phi);
 
+/*
+ * Inlining: a finished function's graph saved compactly (NULL if it
+ * cannot be inlined: variadic, alloca, too big), and instantiated at a
+ * call: its Start is `ctrl`/`mem`, its Params the arguments; returns
+ * whether it was, with the control, memory and result after it
+ * (*value IR_NONE for void; *ctrl IR_NONE if it never returns).
+ */
+struct ir_saved;
+struct ir_saved *ir_save(const struct ir *ir, u32 max_nodes);
+void ir_saved_free(struct ir_saved *s);
+u32 ir_saved_size(const struct ir_saved *s);
+bool ir_inline(struct ir *ir, const struct ir_saved *s, ir_ref ctrl, ir_ref mem, u32 nargs, const ir_ref *args,
+	       ir_ref *out_ctrl, ir_ref *out_mem, ir_ref *out_value);
+
 /* Delete control not reachable from Start (and the Phis and values only it used). */
 void ir_prune_unreachable(struct ir *ir);
 
 /* Delete values nothing observable depends on (incl. dead cycles through Phis). */
 void ir_remove_dead(struct ir *ir);
+/* Induction variables: widened counters, multiplications made additions (end of each function). */
+void ir_strength_reduce(struct ir *ir);
 
 /* Remove merges of a single path and empty if/else diamonds. */
 void ir_simplify_control(struct ir *ir);

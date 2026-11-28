@@ -367,8 +367,11 @@ static u32 dom_depth(struct cg *g, u32 b)
 static void loops(struct cg *g)
 {
 	u32 n = g->nblocks;
-	u32 *stack = xmalloc(n * sizeof(*stack));
+	u32 *stack = xmalloc(2 * n * sizeof(*stack) + 1);
 	u32 *mark = xcalloc(n, sizeof(*mark));
+	for (ir_ref r = 1; r < g->ir->count; r++)
+		if (op_of(g->ir, r) == NODE_CALL && g->block_of[r] != UINT32_MAX)
+			g->blocks[g->block_of[r]].has_call = true;
 	u32 epoch = 0;
 	for (u32 u = 0; u < n; u++) {
 		for (u32 k = 0; k < g->blocks[u].nsuccs; k++) {
@@ -376,9 +379,11 @@ static void loops(struct cg *g)
 			if (h > u)
 				continue; /* forward edge */
 			epoch++;
-			u32 sp = 0;
+			u32 sp = 0, first = 0;
+			u32 *body = stack + n; /* (the blocks of this loop, for the calls flag) */
 			mark[h] = epoch;
 			g->blocks[h].loop_depth++;
+			body[first++] = h;
 			if (mark[u] != epoch) {
 				mark[u] = epoch;
 				stack[sp++] = u;
@@ -386,6 +391,7 @@ static void loops(struct cg *g)
 			while (sp) {
 				u32 b = stack[--sp];
 				g->blocks[b].loop_depth++;
+				body[first++] = b;
 				for (u32 j = 0; j < g->blocks[b].npreds; j++) {
 					u32 p = g->blocks[b].preds[j];
 					if (mark[p] != epoch && p >= h) {
@@ -394,6 +400,11 @@ static void loops(struct cg *g)
 					}
 				}
 			}
+			bool calls = false;
+			for (u32 i = 0; i < first && !calls; i++)
+				calls = g->blocks[body[i]].has_call;
+			for (u32 i = 0; calls && i < first; i++)
+				g->blocks[body[i]].loop_calls = true;
 		}
 	}
 	free(stack);
@@ -429,7 +440,12 @@ static u8 node_kind(const struct ir *ir, ir_ref r)
 	switch (n->op) {
 	case NODE_DEAD: case NODE_START: case NODE_STOP: case NODE_REGION: case NODE_LOOP: case NODE_CPROJ:
 		return K_NONE;
-	case NODE_CONST: case NODE_SLOT: case NODE_GLOBAL:
+	case NODE_GLOBAL:
+		/* (computed once and hoisted out of loops; under pressure the allocator rematerializes it) */
+		return K_FLOAT;
+	case NODE_CONST:
+		return n->type.kind == IRT_FLOAT ? K_FLOAT : K_REMAT;
+	case NODE_SLOT:
 		return K_REMAT;
 	case NODE_IF: case NODE_JUMPTABLE: case NODE_RETURN: case NODE_PARAM:
 		return K_PINNED;
@@ -549,7 +565,7 @@ static void schedule(struct cg *g)
 	for (u32 k = ntopo; k-- > 0;) {
 		ir_ref r = topo[k];
 		const struct ir_node *n = ir_node(ir, r);
-		u32 lca = UINT32_MAX;
+		u32 lca = UINT32_MAX, use_depth = UINT32_MAX;
 		for (u32 j = 0; j < n->nout; j++) {
 			ir_ref u = ir_out(ir, r, j);
 			if (!u)
@@ -571,6 +587,8 @@ static void schedule(struct cg *g)
 			}
 			if (ub == UINT32_MAX)
 				continue;
+			if (g->blocks[ub].loop_depth < use_depth)
+				use_depth = g->blocks[ub].loop_depth;
 			lca = lca == UINT32_MAX ? ub : intersect(g, lca, ub);
 		}
 		if (lca == UINT32_MAX)
@@ -586,6 +604,16 @@ static void schedule(struct cg *g)
 		if (!dominates(g, early[r], best))
 			best = early[r];
 		g->block_of[r] = best;
+		/*
+		 * An address or constant not taken out of a loop, or out of one
+		 * with calls (it would live across them: a callee-saved register or
+		 * a spill, for what a lea or a load does again): computed at each use.
+		 */
+		if ((n->op == NODE_GLOBAL || n->op == NODE_CONST)
+				&& (g->blocks[best].loop_depth >= use_depth || g->blocks[lca].loop_calls)) {
+			g->block_of[r] = UINT32_MAX;
+			kind[r] = K_REMAT;
+		}
 	}
 
 	/* Per block: the nodes, then an order that respects data, memory and anti-dependences. */
@@ -1703,6 +1731,8 @@ static void lower_moves(struct cg *g)
 			u32 n = 0;
 			for (u32 x = 0; x < nphi; x++) {
 				struct minst *m = &mb->insts[x];
+				if (m->o[0].flags & OF_DEAD)
+					continue; /* (never read: its register may already be another Phi's) */
 				struct vreg *v = cg_v(g, m->o[0].reg);
 				mv[n++] = (struct move) { location(g, m->o[0]), location(g, m->o[1 + j]), v->cls };
 				mv[n - 1].dst.size = mv[n - 1].src.size = v->size;
@@ -1766,9 +1796,374 @@ static void lower_moves(struct cg *g)
 	g->stats.functions++;
 }
 
+/* ---------------------------------------------------------------- */
+/* Splitting around calls                                           */
+/* ---------------------------------------------------------------- */
+
+/*
+ * A value of a class without callee-saved registers (floats) that is
+ * live across a call would have to be in memory for all its life: it is
+ * split there instead. Stored before the call, reloaded after it into a
+ * new register; the uses then read whichever definition reaches them,
+ * with Phis where both do (SSA repair, Braun et al. 2013, on the fly;
+ * trivial Phis removed). Only the paths through calls pay for memory.
+ */
+struct rphi {
+	u32 block, reg;
+	u32 *in;          /* per predecessor */
+	bool dead;
+};
+
+struct repair {
+	struct cg *g;
+	u32 var;
+	u32 *last;        /* per block: the last definition of the variable in it (0: none) */
+	u32 *entry;       /* per block: its value at the entry (0: not known yet) */
+	struct rphi *phis;
+	u32 nphis, capphis;
+	u32 *alias;       /* per vreg: what a removed Phi stands for (0: itself) */
+	u32 capalias;
+	u32 *entered;     /* blocks whose entry was set (to reset them) */
+	u32 nentered, capentered;
+};
+
+static u32 repair_find(struct repair *r, u32 v)
+{
+	while (r->alias && v >= VREG0 && v - VREG0 < r->capalias && r->alias[v - VREG0])
+		v = r->alias[v - VREG0];
+	return v;
+}
+
+static u32 repair_entry(struct repair *r, u32 b);
+
+static u32 repair_end(struct repair *r, u32 b)
+{
+	return r->last[b] ? r->last[b] : repair_entry(r, b);
+}
+
+static u32 repair_entry(struct repair *r, u32 b)
+{
+	struct cg *g = r->g;
+	if (r->entry[b])
+		return repair_find(r, r->entry[b]);
+	const struct mblock *mb = &g->blocks[b];
+	if (mb->npreds != 1 || mb->preds[0] == b) {
+		if (mb->npreds == 0)
+			return r->var; /* (not reached: the definition dominates its uses) */
+		/* a Phi, known before its inputs (loops come back to it) */
+		struct vreg vv = *cg_v(g, r->var);
+		u32 phi = cg_vreg(g, vv.cls, vv.size);
+		r->entry[b] = phi;
+		u32 np = g->blocks[b].npreds;
+		u32 *in = xmalloc(np * sizeof(u32));
+		u32 k = r->nphis;
+		GROW(r->phis, r->nphis, r->capphis, 16);
+		r->phis[r->nphis++] = (struct rphi) { b, phi, in, false };
+		for (u32 i = 0; i < np; i++)
+			r->phis[k].in[i] = repair_end(r, g->blocks[b].preds[i]);
+		return phi;
+	}
+	u32 v = repair_end(r, mb->preds[0]);
+	r->entry[b] = v;
+	if (r->nentered == r->capentered) {
+		r->capentered = r->capentered ? r->capentered * 2 : 64;
+		r->entered = xrealloc(r->entered, r->capentered * sizeof(u32));
+	}
+	r->entered[r->nentered++] = b;
+	return v;
+}
+
+static void split_calls(struct cg *g)
+{
+	/* (nothing to do without a call and a value of a class calls destroy entirely) */
+	bool any_call = false, any_value = false;
+	for (u32 b = 0; b < g->nblocks && !any_call; b++)
+		for (u32 x = 0; x < g->blocks[b].ninsts && !any_call; x++)
+			any_call = g->blocks[b].insts[x].clobbers && g->blocks[b].insts[x].op != MOP_PHI;
+	for (u32 i = 0; i < g->nvregs && any_call && !any_value; i++)
+		any_value = !(g->allocatable[g->vregs[i].cls] & ~g->t->caller_saved);
+	if (!any_call || !any_value)
+		return;
+	liveness(g);
+	u32 w = words(g), nb = g->nblocks;
+	/* the calls, and the floats live across each (backwards within blocks) */
+	struct cross { u32 b, x, v; } *cross = NULL;
+	u32 ncross = 0, capcross = 0;
+	u64 *live = xmalloc(w * sizeof(u64));
+	for (u32 b = 0; b < nb; b++) {
+		struct mblock *mb = &g->blocks[b];
+		memcpy(live, mb->live_out, w * sizeof(u64));
+		for (u32 x = mb->ninsts; x-- > 0;) {
+			struct minst *m = &mb->insts[x];
+			for (u32 k = 0; k < m->nops; k++)
+				if (op_is_def(&m->o[k]))
+					clear_bit(live, m->o[k].reg - VREG0);
+			if (m->clobbers && m->op != MOP_PHI) {
+				for (u32 i = 0; i < w; i++)
+					for (u64 y = live[i]; y; y &= y - 1) {
+						u32 r = i * 64 + lowest_bit(y);
+						const struct vreg *v = &g->vregs[r];
+						/* only a class whose registers the call all destroys */
+						if (v->no_spill || popcount64(v->allowed) == 1 || (g->allocatable[v->cls] & ~m->clobbers))
+							continue;
+						GROW(cross, ncross, capcross, 16);
+						cross[ncross++] = (struct cross) { b, x, VREG0 + r };
+					}
+			}
+			struct use us[MAX_USES];
+			for (u32 q = uses_of(m, us); q-- > 0;)
+				set_bit(live, us[q].reg - VREG0);
+		}
+	}
+	free(live);
+	if (!ncross) {
+		free(cross);
+		return;
+	}
+
+	/* 1. stores before and reloads after each call (crossings are backwards in each block: indices hold) */
+	u32 nv0 = g->nvregs;
+	u32 *slot_of = xcalloc(nv0, sizeof(u32));
+	struct reload { u32 var, reg; } *rl = xmalloc(ncross * sizeof(*rl));
+	u32 nrl = 0;
+	for (u32 i = 0; i < ncross; i++) {
+		const struct cross *c = &cross[i];
+		u32 var = c->v;
+		struct vreg vv = *cg_v(g, var);
+		u8 size = vv.size > 8 ? 16 : 8;
+		if (!slot_of[var - VREG0])
+			slot_of[var - VREG0] = cg_slot(g, size, size) + 1;
+		u32 slot = slot_of[var - VREG0];
+		u32 t = cg_vreg(g, vv.cls, vv.size);
+		rl[nrl++] = (struct reload) { var, t };
+		struct minst *ld = cg_insert(g, c->b, c->x + 1, MOP_COPY, 2);
+		ld->o[0] = mreg(t, vv.size, OF_DEF);
+		ld->o[1] = (struct mop) { .kind = MO_MEM, .slot = slot, .size = size };
+		struct minst *st = cg_insert(g, c->b, c->x, MOP_COPY, 2);
+		st->o[0] = (struct mop) { .kind = MO_MEM, .slot = slot, .size = size };
+		st->o[1] = mreg(var, vv.size, OF_USE);
+		/* (the other crossings of this call are later in the list: their call moved one place) */
+		for (u32 q = i + 1; q < ncross && cross[q].b == c->b && cross[q].x == c->x; q++)
+			cross[q].x++;
+	}
+	/* the variable each reload belongs to */
+	u32 nfam = g->nvregs; /* (Phis made later are beyond: no family) */
+	u32 *family = xcalloc(nfam, sizeof(u32));
+	for (u32 i = 0; i < nrl; i++)
+		family[rl[i].reg - VREG0] = rl[i].var;
+
+	/*
+	 * 2. Where the variables are: one scan records, per variable, its
+	 * definitions (the original, the reloads) and its uses (operand
+	 * places, Phi inputs), in block and instruction order. Nothing moves
+	 * until the Phis are inserted at the very end.
+	 */
+	struct place { u32 var, b, x, k; u8 def, phi; };
+	struct place *pl = NULL;
+	u32 npl = 0, cappl = 0;
+	u32 *head = xmalloc(nfam * sizeof(u32)), *next_pl = NULL; /* per variable: a list of places */
+	memset(head, 0xff, nfam * sizeof(u32));
+	for (u32 b = 0; b < nb; b++)
+		for (u32 x = 0; x < g->blocks[b].ninsts; x++) {
+			const struct minst *m = &g->blocks[b].insts[x];
+			/* (uses first: an instruction's uses read what was before it) */
+			for (u32 pass = 0; pass < 2; pass++)
+			for (u32 k = 0; k < m->nops; k++) {
+				const struct mop *o = &m->o[k];
+				if (o->kind != MO_REG || !is_vreg(o->reg) || o->reg - VREG0 >= nfam || op_is_def(o) != (pass == 1))
+					continue;
+				u32 v = o->reg;
+				u32 var = family[v - VREG0] ? family[v - VREG0] : (v - VREG0 < nv0 && slot_of[v - VREG0] ? v : 0);
+				if (!var)
+					continue;
+				bool def = op_is_def(o);
+				bool is_store = m->op == MOP_COPY && m->o[0].kind == MO_MEM && m->o[0].slot == slot_of[var - VREG0];
+				if (!def && family[v - VREG0])
+					continue; /* (a reload's uses are already right) */
+				(void)is_store; /* (the stores read var: they get the reaching definition too) */
+				GROW(pl, npl, cappl, 64);
+				pl[npl] = (struct place) { var, b, x, k, def, m->op == MOP_PHI && k > 0 };
+				npl++;
+			}
+		}
+	next_pl = xmalloc((npl + 1) * sizeof(u32));
+	for (u32 i = npl; i-- > 0;) {
+		next_pl[i] = head[pl[i].var - VREG0];
+		head[pl[i].var - VREG0] = i;
+	}
+
+	/* 3. per variable: every use reads the definition that reaches it */
+	struct repair r = { .g = g };
+	r.last = xcalloc(nb, sizeof(u32));
+	r.entry = xcalloc(nb, sizeof(u32));
+	u32 *touched = xmalloc((nb + 1) * sizeof(u32)), ntouched = 0;
+	struct rphi *allphis = NULL;
+	u32 nallphis = 0, capallphis = 0;
+	u32 *alias = xcalloc(1, sizeof(u32));
+	u32 capalias = 1;
+	u8 *done = xcalloc(nv0, 1);
+	for (u32 i = 0; i < nrl; i++) {
+		u32 var = rl[i].var;
+		if (done[var - VREG0])
+			continue;
+		done[var - VREG0] = 1;
+		r.var = var;
+		r.nphis = 0;
+		ntouched = 0;
+		/* the last definition of each block */
+		for (u32 q = head[var - VREG0]; q != UINT32_MAX; q = next_pl[q])
+			if (pl[q].def) {
+				if (!r.last[pl[q].b] && !r.entry[pl[q].b])
+					touched[ntouched++] = pl[q].b;
+				r.last[pl[q].b] = g->blocks[pl[q].b].insts[pl[q].x].o[pl[q].k].reg;
+			}
+		/* the uses, in order (the definition so far in the block, else what enters it) */
+		u32 cur_b = UINT32_MAX, cur = 0;
+		for (u32 q = head[var - VREG0]; q != UINT32_MAX; q = next_pl[q]) {
+			const struct place *p = &pl[q];
+			if (p->b != cur_b) {
+				cur_b = p->b;
+				cur = 0;
+			}
+			struct mop *o = &g->blocks[p->b].insts[p->x].o[p->k];
+			if (p->def) {
+				cur = o->reg;
+				continue;
+			}
+			u32 v;
+			if (p->phi) {
+				u32 before = r.nphis;
+				v = repair_end(&r, g->blocks[p->b].preds[p->k - 1]);
+				(void)before;
+			} else {
+				if (!cur) {
+					cur = repair_entry(&r, p->b);
+				}
+				v = cur;
+			}
+			o->reg = v;
+		}
+		/* trivial Phis go */
+		if (g->nvregs > capalias) {
+			alias = xrealloc(alias, g->nvregs * sizeof(u32));
+			memset(alias + capalias, 0, (g->nvregs - capalias) * sizeof(u32));
+			capalias = g->nvregs;
+		}
+		r.alias = alias;
+		r.capalias = capalias;
+		for (bool changed = true; changed;) {
+			changed = false;
+			for (u32 k = 0; k < r.nphis; k++) {
+				struct rphi *ph = &r.phis[k];
+				if (ph->dead)
+					continue;
+				u32 same = 0;
+				bool trivial = true;
+				for (u32 j = 0; j < g->blocks[ph->block].npreds; j++) {
+					u32 in = repair_find(&r, ph->in[j]);
+					if (in == ph->reg || in == same)
+						continue;
+					if (same) {
+						trivial = false;
+						break;
+					}
+					same = in;
+				}
+				if (trivial && same) {
+					alias[ph->reg - VREG0] = same;
+					ph->dead = true;
+					changed = true;
+				}
+			}
+		}
+		/* the uses of this variable that read a removed Phi read what it stood for */
+		for (u32 q = head[var - VREG0]; q != UINT32_MAX; q = next_pl[q]) {
+			if (pl[q].def)
+				continue;
+			struct mop *o = &g->blocks[pl[q].b].insts[pl[q].x].o[pl[q].k];
+			o->reg = repair_find(&r, o->reg);
+		}
+		/* the live Phis, inserted at the end */
+		for (u32 k = 0; k < r.nphis; k++) {
+			struct rphi *ph = &r.phis[k];
+			if (ph->dead) {
+				free(ph->in);
+				continue;
+			}
+			for (u32 j = 0; j < g->blocks[ph->block].npreds; j++)
+				ph->in[j] = repair_find(&r, ph->in[j]);
+			GROW(allphis, nallphis, capallphis, 16);
+			allphis[nallphis] = *ph;
+			allphis[nallphis].dead = false;
+			allphis[nallphis].reg = ph->reg | 0; /* (its variable's size below) */
+			nallphis++;
+			(void)var;
+		}
+		/* (a sparse reset: only the blocks this variable touched) */
+		for (u32 t = 0; t < ntouched; t++) {
+			r.last[touched[t]] = 0;
+			r.entry[touched[t]] = 0;
+		}
+		for (u32 k = 0; k < r.nphis; k++)
+			r.entry[r.phis[k].block] = 0;
+		for (u32 t = 0; t < r.nentered; t++)
+			r.entry[r.entered[t]] = 0;
+		r.nentered = 0;
+		for (u32 q = head[var - VREG0]; q != UINT32_MAX; q = next_pl[q]) {
+			r.last[pl[q].b] = 0;
+			r.entry[pl[q].b] = 0;
+		}
+		r.alias = NULL;
+		r.capalias = 0;
+	}
+	/* the Phis made by the repairs (their inputs may name Phis removed later: resolved) */
+	r.alias = alias;
+	r.capalias = capalias;
+	for (u32 k = 0; k < nallphis; k++) {
+		struct rphi *ph = &allphis[k];
+		u32 np = g->blocks[ph->block].npreds;
+		u8 size = cg_v(g, ph->reg)->size;
+		struct minst *m = cg_insert(g, ph->block, 0, MOP_PHI, (u16)(np + 1));
+		m->o[0] = mreg(ph->reg, size, OF_DEF);
+		for (u32 j = 0; j < np; j++)
+			m->o[1 + j] = mreg(repair_find(&r, ph->in[j]), size, OF_USE);
+		free(ph->in);
+	}
+	free(allphis);
+	free(alias);
+	free(touched);
+	free(r.entered);
+	free(pl);
+	free(head);
+	free(next_pl);
+	/* 4. a store of a value just reloaded from the same slot is not needed */
+	for (u32 b = 0; b < nb; b++) {
+		struct mblock *mb = &g->blocks[b];
+		u32 k = 0;
+		for (u32 x = 0; x < mb->ninsts; x++) {
+			const struct minst *m = &mb->insts[x];
+			if (m->op == MOP_COPY && m->o[0].kind == MO_MEM && m->o[0].slot && m->o[1].kind == MO_REG
+					&& m->o[1].reg - VREG0 < nfam && m->o[1].reg >= VREG0 + nv0
+					&& family[m->o[1].reg - VREG0] && slot_of[family[m->o[1].reg - VREG0] - VREG0] == m->o[0].slot)
+				continue;
+			mb->insts[k++] = *m;
+		}
+		mb->ninsts = k;
+	}
+	free(done);
+	free(r.last);
+	free(r.entry);
+	free(r.phis);
+	free(family);
+	free(slot_of);
+	free(rl);
+	free(cross);
+}
+
 static void regalloc(struct cg *g)
 {
 	split_critical_edges(g);
+	split_calls(g);
 	u8 *spill = NULL;
 	for (u32 round = 0;; round++) {
 		g->stats.rounds++;
@@ -1815,6 +2210,179 @@ void cg_init(struct cg *g, const struct target *t, struct obj *obj)
 	g->t = t;
 	g->obj = obj;
 	g->arena = arena_init(1 << 16);
+}
+
+/* ---------------------------------------------------------------- */
+/* Block layout                                                     */
+/* ---------------------------------------------------------------- */
+
+/* A block that only jumps (after out of SSA: no moves in it): its target. */
+static u32 jump_only(const struct cg *g, u32 b)
+{
+	const struct mblock *mb = &g->blocks[b];
+	if (b == 0 || mb->ninsts != 1 || mb->nsuccs != 1)
+		return UINT32_MAX;
+	const struct minst *m = &mb->insts[0];
+	if (!(m->flags & MF_BRANCH) || m->nops != 1 || m->o[0].kind != MO_BLOCK || (u32)m->o[0].imm == b)
+		return UINT32_MAX;
+	return (u32)m->o[0].imm;
+}
+
+static bool ends_in_conditional(const struct mblock *mb)
+{
+	return mb->nsuccs == 2;
+}
+
+/*
+ * The order blocks are emitted in: chains that fall through to a
+ * successor in the same loop; a loop whose header is only a test is
+ * rotated (the body first, the test after the latch: one taken branch
+ * per iteration); blocks that only jump are bypassed (their predecessors
+ * branch to the target directly).
+ */
+/* The block an unconditional jump at the end of b goes to (or UINT32_MAX). */
+static u32 ends_in_jump(const struct cg *g, u32 b)
+{
+	const struct mblock *mb = &g->blocks[b];
+	if (!mb->ninsts || mb->nsuccs != 1)
+		return UINT32_MAX;
+	const struct minst *m = &mb->insts[mb->ninsts - 1];
+	if (!(m->flags & MF_BRANCH) || m->nops != 1 || m->o[0].kind != MO_BLOCK)
+		return UINT32_MAX;
+	return (u32)m->o[0].imm;
+}
+
+/*
+ * Tail duplication: a predecessor that jumps to a small block gets a copy
+ * of it instead (after register allocation anything can be copied): the
+ * merge after a switch case, or a loop test copied into the latch, cost
+ * no jump there.
+ */
+static void tail_duplicate(struct cg *g)
+{
+	enum { SMALL = 4 };
+	for (u32 p = 0; p < g->nblocks; p++) {
+		u32 b = ends_in_jump(g, p);
+		if (b == UINT32_MAX || b == p || g->blocks[b].ninsts > SMALL || !g->blocks[b].ninsts)
+			continue;
+		const struct mblock *src = &g->blocks[b];
+		bool simple = true;
+		for (u32 x = 0; x < src->ninsts; x++)
+			for (u32 q = 0; q < src->insts[x].nops; q++)
+				if (src->insts[x].o[q].kind == MO_BLOCK && (u32)src->insts[x].o[q].imm == b)
+					simple = false; /* (a block jumping to itself: leave it) */
+		if (!simple || src->nsuccs > 2)
+			continue;
+		struct mblock *mp = &g->blocks[p];
+		mp->ninsts--; /* the jump */
+		for (u32 x = 0; x < g->blocks[b].ninsts; x++) {
+			const struct minst *m = &g->blocks[b].insts[x];
+			struct minst *c = cg_emit(g, p, m->op, m->nops);
+			struct mop *o = c->o;
+			m = &g->blocks[b].insts[x];
+			*c = *m;
+			c->o = o;
+			memcpy(c->o, m->o, m->nops * sizeof(*o));
+		}
+		mp = &g->blocks[p];
+		mp->nsuccs = 0;
+		for (u32 k = 0; k < g->blocks[b].nsuccs; k++)
+			cg_edge(g, p, g->blocks[b].succs[k]);
+	}
+}
+
+static void layout(struct cg *g)
+{
+	tail_duplicate(g);
+	u32 n = g->nblocks;
+	/* jump threading: follow chains of jump-only blocks */
+	u32 *to = xmalloc(n * sizeof(*to));
+	for (u32 b = 0; b < n; b++) {
+		u32 t = b, steps = 0;
+		while (steps++ < n && jump_only(g, t) != UINT32_MAX)
+			t = jump_only(g, t);
+		to[b] = jump_only(g, t) == UINT32_MAX ? t : b; /* (a cycle of jumps stays) */
+	}
+	for (u32 b = 0; b < n; b++) {
+		struct mblock *mb = &g->blocks[b];
+		for (u32 k = 0; k < mb->nsuccs; k++)
+			mb->succs[k] = to[mb->succs[k]];
+		for (u32 x = 0; x < mb->ninsts; x++)
+			for (u32 q = 0; q < mb->insts[x].nops; q++)
+				if (mb->insts[x].o[q].kind == MO_BLOCK)
+					mb->insts[x].o[q].imm = to[(u32)mb->insts[x].o[q].imm];
+	}
+	/* what is still reachable */
+	u8 *reach = xcalloc(n, 1), *placed = xcalloc(n, 1);
+	u32 *stack = xmalloc(n * sizeof(*stack)), sp = 0;
+	reach[0] = 1;
+	stack[sp++] = 0;
+	while (sp) {
+		u32 b = stack[--sp];
+		for (u32 k = 0; k < g->blocks[b].nsuccs; k++) {
+			u32 s = g->blocks[b].succs[k];
+			if (!reach[s]) {
+				reach[s] = 1;
+				stack[sp++] = s;
+			}
+		}
+	}
+	/* loop headers (targets of back edges: blocks are in reverse postorder) */
+	u8 *header = xcalloc(n, 1);
+	for (u32 b = 0; b < n; b++)
+		for (u32 k = 0; reach[b] && k < g->blocks[b].nsuccs; k++)
+			if (g->blocks[b].succs[k] <= b)
+				header[g->blocks[b].succs[k]] = 1;
+
+	g->order = alloc(g, (n + 1) * sizeof(*g->order));
+	g->norder = 0;
+	u32 b = 0, scan = 0;
+	while (b != UINT32_MAX) {
+		placed[b] = 1;
+		g->order[g->norder++] = b;
+		const struct mblock *mb = &g->blocks[b];
+		u32 next = UINT32_MAX;
+		for (u32 k = 0; k < mb->nsuccs && next == UINT32_MAX; k++) {
+			u32 s = mb->succs[k];
+			if (placed[s] || !reach[s])
+				continue;
+			/* prefer staying in the loop: not an exit when another successor is deeper or as deep */
+			if (mb->nsuccs == 2) {
+				u32 o = mb->succs[1 - k];
+				if (!placed[o] && g->blocks[s].loop_depth < g->blocks[o].loop_depth)
+					continue;
+			}
+			next = s;
+		}
+		if (next == UINT32_MAX && mb->nsuccs == 2)
+			for (u32 k = 0; k < 2 && next == UINT32_MAX; k++)
+				if (!placed[mb->succs[k]] && reach[mb->succs[k]])
+					next = mb->succs[k];
+		/* rotation: entering a loop at a header that only tests, place its body first */
+		if (next != UINT32_MAX && header[next] && g->blocks[next].loop_depth > mb->loop_depth
+				&& ends_in_conditional(&g->blocks[next]) && g->blocks[next].ninsts <= 6) {
+			const struct mblock *h = &g->blocks[next];
+			for (u32 k = 0; k < 2; k++) {
+				u32 body = h->succs[k], exit = h->succs[1 - k];
+				if (!placed[body] && body != next && g->blocks[body].loop_depth >= h->loop_depth
+						&& g->blocks[exit].loop_depth < h->loop_depth) {
+					next = body;
+					break;
+				}
+			}
+		}
+		if (next == UINT32_MAX) {
+			while (scan < n && (placed[scan] || !reach[scan]))
+				scan++;
+			next = scan < n ? scan : UINT32_MAX;
+		}
+		b = next;
+	}
+	free(to);
+	free(reach);
+	free(placed);
+	free(stack);
+	free(header);
 }
 
 static void free_blocks(struct cg *g)
@@ -1913,6 +2481,7 @@ void cg_function(struct cg *g, const struct ir *ir, u32 sym)
 	if (g->dump)
 		dump(g, "isel");
 	regalloc(g);
+	layout(g);
 	if (g->dump)
 		dump(g, "regalloc");
 	g->t->emit(g, sym);

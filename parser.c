@@ -131,6 +131,16 @@ struct snapshot {
 /* Control that will reach a Region input only later (switch default). */
 #define CTRL_PLACEHOLDER ((ir_ref)0xffffffffu)
 
+/*
+ * The largest function (live nodes of its optimized graph) inlined at
+ * its calls by default: tiny ones (accessors, wrappers). Larger limits
+ * grow the code faster than they speed it up (measured on xcc itself).
+ */
+#define INLINE_LIMIT 15
+
+struct parser;
+static const struct ir_saved *inline_lookup(void *ctx, u32 sym);
+
 struct snaplist {
 	struct snapshot *v;
 	u32 n, cap;
@@ -239,6 +249,8 @@ struct parser {
 	struct global *globals;
 	u32 nglobals, capglobals;
 	struct ir_symbol *symbols; /* names for the IR, parallel to globals */
+	struct ir_saved **inlinable; /* per global: the graph of a small function defined so far, to inline */
+	u32 capinlinable;
 	char *names;               /* current block of synthesized names */
 	char *name_blocks;         /* chain of name blocks, for freeing */
 	u32 nnames, capnames;
@@ -736,6 +748,15 @@ static void follow_in_snapshot(struct snapshot *sn, ir_ref old, ir_ref replaceme
  * pins moved with the uses, so only the references need updating: the
  * variable bindings and the snapshots pending in break/continue lists.
  */
+/* For calls made direct inside an inlined body: the IR symbol's global (they are parallel). */
+static const struct ir_saved *inline_lookup(void *ctx, u32 sym)
+{
+	struct parser *p = ctx;
+	if (sym >= p->capinlinable || !p->globals[sym].is_function)
+		return NULL;
+	return p->inlinable[sym];
+}
+
 static void on_subsume(void *ctx, ir_ref old, ir_ref replacement)
 {
 	struct parser *p = ctx;
@@ -750,8 +771,18 @@ static void on_subsume(void *ctx, ir_ref old, ir_ref replacement)
 		if (j->kind == JUMP_SWITCH)
 			follow_in_snapshot(&j->entry, old, replacement);
 	}
-	for (u32 i = 0; i < p->nlabels; i++)
-		follow_in_list(&p->labels[i].pending, old, replacement);
+	for (u32 i = 0; i < p->nlabels; i++) {
+		struct label *l = &p->labels[i];
+		follow_in_list(&l->pending, old, replacement);
+		/* (a label's Phis are pinned by it: the pins moved, the references follow) */
+		if (l->region) {
+			if (l->mem_phi == old)
+				l->mem_phi = replacement;
+			for (u32 k = 0; k < l->nphis; k++)
+				if (l->phis[k] == old)
+					l->phis[k] = replacement;
+		}
+	}
 	for (u32 i = 0; i < p->nvlas; i++)
 		if (p->vlas[i].count.node == old)
 			p->vlas[i].count.node = replacement;
@@ -3765,6 +3796,52 @@ static u32 make_sig(struct parser *p, type_id ret, u32 n, const type_id *types, 
 	return ir_add_sig(&p->ir, sig);
 }
 
+/*
+ * A call to sqrt/sqrtf (the library's, with its prototype): the
+ * instruction, and the call only when the result is NaN (a negative
+ * argument: the library sets errno), as GCC does.
+ */
+static bool builtin_sqrt(struct parser *p, i32 callee_ent, type_id ret, u32 nargs, const struct value *args)
+{
+	struct types *ts = &p->types;
+	if (p->opt->no_builtin || callee_ent < 0 || nargs != 1 || p->ents[callee_ent].kind != ENT_FUNCTION
+			|| p->ents[callee_ent].global < 0)
+		return false;
+	u32 gi = (u32)p->ents[callee_ent].global;
+	if (p->globals[gi].is_static)
+		return false;
+	const struct ir_symbol *sym = &p->symbols[p->globals[gi].symbol];
+	bool d = sym->length == 4 && !memcmp(sym->name, "sqrt", 4), f = sym->length == 5 && !memcmp(sym->name, "sqrtf", 5);
+	type_id want = d ? TY_DOUBLE : TY_FLOAT;
+	return (d || f) && type_unqualified(ts, ret) == want && type_unqualified(ts, args[0].type) == want;
+}
+
+static ir_ref emit_sqrt(struct parser *p, ir_ref callee, u32 sig, ir_ref x, struct ctype t)
+{
+	pin(p, callee);
+	pin(p, x);
+	ir_ref r = ir_unary(&p->ir, NODE_FSQRT, t, x);
+	pin(p, r);
+	ir_ref ok = ir_binary(&p->ir, NODE_FEQ, r, r); /* (false only for NaN) */
+	ir_ref iff = ir_if(&p->ir, p->ctrl, ok);
+	ir_ref fast = ir_cproj(&p->ir, iff, 0), slow = ir_cproj(&p->ir, iff, 1);
+	pin(p, fast);
+	ir_ref call = ir_call(&p->ir, slow, p->mem, callee, sig, 1, &x);
+	ir_ref cs[2] = { fast, ir_proj(&p->ir, call, 0, IR_CTRL) };
+	ir_ref region = ir_region(&p->ir, 2, cs);
+	unpin(p, fast);
+	ir_ref mems[2] = { p->mem, ir_proj(&p->ir, call, 1, IR_MEM) };
+	ir_ref mem = ir_phi(&p->ir, region, IR_MEM, 2, mems);
+	ir_ref vals[2] = { r, ir_proj(&p->ir, call, 2, t) };
+	ir_ref v = ir_phi(&p->ir, region, t, 2, vals);
+	unpin(p, r);
+	unpin(p, x);
+	unpin(p, callee);
+	p->ctrl = region;
+	set_mem(p, mem);
+	return v;
+}
+
 static bool parse_call(struct parser *p, struct value *out)
 {
 	struct types *ts = &p->types;
@@ -3874,7 +3951,29 @@ static bool parse_call(struct parser *p, struct value *out)
 		u32 sig = make_sig(p, ret, n, types, prototyped ? nparams : 0, variadic || !prototyped);
 		if (types != stack_types)
 			free(types);
-		ir_ref call = ir_call(&p->ir, p->ctrl, p->mem, out->node ? out->node : materialize(p, *out), sig, n + extra, nodes);
+		ir_ref callee = out->node ? out->node : materialize(p, *out);
+		const struct ir_saved *inl = NULL;
+		if (callee_ent >= 0 && prototyped && !variadic && n == nparams && p->ents[callee_ent].kind == ENT_FUNCTION
+				&& p->ents[callee_ent].global >= 0 && (u32)p->ents[callee_ent].global < p->capinlinable
+				&& ir_node(&p->ir, callee)->op == NODE_GLOBAL)
+			inl = p->inlinable[p->ents[callee_ent].global];
+		ir_ref ic, im, iv;
+		if (inl && ir_inline(&p->ir, inl, p->ctrl, p->mem, n + extra, nodes, &ic, &im, &iv)) {
+			/* the function's body, here */
+			if (nodes != stack_nodes)
+				free(nodes);
+			p->ctrl = ic;
+			set_mem(p, im);
+			if (extra)
+				result.node = sret;
+			else if (!type_is_void(ts, ret))
+				result.node = iv;
+		} else if (!extra && builtin_sqrt(p, callee_ent, ret, n, args)) {
+			result.node = emit_sqrt(p, callee, sig, nodes[0], irt(p, ret));
+			if (nodes != stack_nodes)
+				free(nodes);
+		} else {
+		ir_ref call = ir_call(&p->ir, p->ctrl, p->mem, callee, sig, n + extra, nodes);
 		if (nodes != stack_nodes)
 			free(nodes);
 		p->ctrl = ir_proj(&p->ir, call, 0, IR_CTRL);
@@ -3883,15 +3982,18 @@ static bool parse_call(struct parser *p, struct value *out)
 			result.node = sret;
 		else if (!type_is_void(ts, ret))
 			result.node = ir_proj(&p->ir, call, 2, irt(p, ret));
+		}
 	} else if (ok && type_is_record(ts, ret)) {
 		const struct type *rt = type_get(ts, ret);
 		result.node = ir_slot(&p->ir, rt->size ? rt->size : 1, rt->align);
 	}
 	unpin(p, out->node);
+	pin(p, result.node); /* (an inlined function may return an argument itself) */
 	for (u32 i = 0; i < n; i++) {
 		unpin(p, args[i].node);
 		discard(p, args[i]);
 	}
+	unpin(p, result.node);
 	if (args != stack_args)
 		free(args);
 	discard(p, *out);
@@ -5399,11 +5501,9 @@ static u32 switch_dispatch(struct parser *p, struct jump_ctx *sw, ir_ref *nomatc
 		/* a constant selector: straight to its case */
 		ir_ref ctrl = sw->dispatch;
 		for (u32 i = 0; i < sw->ncases; i++) {
-			if (sw->cases[i].value == sw->sel_imm) {
+			if (sw->cases[i].value == sw->sel_imm && sw->cases[i].region) {
 				ir_set_input(&p->ir, sw->cases[i].region, sw->cases[i].slot, ctrl);
 				ctrl = IR_NONE;
-			} else {
-				ir_region_remove_input(&p->ir, sw->cases[i].region, sw->cases[i].slot);
 			}
 		}
 		if (ctrl)
@@ -5576,8 +5676,13 @@ static void parse_case(struct parser *p, struct token kw)
 	*c = (struct case_label) { v.imm, orig.begin, orig.end - orig.begin, IR_NONE, 0 };
 	vla_jump_ok(p, sw->vla_seq, kw.offset, kw.length, "cannot jump from switch statement to this case label");
 
-	/* The jump from the dispatch: built when all the cases are known (end of the switch). */
-	if (live(sw->dispatch)) {
+	/*
+	 * The jump from the dispatch: built when all the cases are known (end
+	 * of the switch). With a constant selector only its case is reached
+	 * (no placeholder to remove later: removing inputs re-simplifies Phis
+	 * that labels and loops may still hold).
+	 */
+	if (live(sw->dispatch) && (sw->sel || sw->sel_imm == v.imm)) {
 		ir_ref region = IR_NONE;
 		u32 slot = 0;
 		enter_label(p, sw, CTRL_PLACEHOLDER, &region, &slot);
@@ -6975,9 +7080,23 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 	ir_simplify_control(ir);
 	ir_optimize_memory(ir);
 	ir_remove_dead(ir);
+	ir_strength_reduce(ir);
+	ir_remove_dead(ir);
 
 	if (p->d->errors == errors_before && p->d->errors == 0) {
 		i32 e = file_scope_entity(p, d->name);
+		/* small enough to inline at the calls that follow */
+		if (e >= 0 && p->ents[e].global >= 0 && !p->opt->no_inline) {
+			u32 gi = (u32)p->ents[e].global;
+			if (gi >= p->capinlinable) {
+				u32 cap = gi + 64;
+				p->inlinable = xrealloc(p->inlinable, cap * sizeof(*p->inlinable));
+				memset(p->inlinable + p->capinlinable, 0, (cap - p->capinlinable) * sizeof(*p->inlinable));
+				p->capinlinable = cap;
+			}
+			ir_saved_free(p->inlinable[gi]);
+			p->inlinable[gi] = ir_save(ir, p->opt->inline_limit ? p->opt->inline_limit : INLINE_LIMIT);
+		}
 		bool is_static = e >= 0 && p->ents[e].global >= 0 && p->globals[p->ents[e].global].is_static;
 		p->emit(p->emit_ctx, ir, p->lex.source + d->name.offset, d->name.length, is_static);
 	}
@@ -7974,6 +8093,8 @@ bool parse_translation_unit(const char *source, u32 size, struct diag *d, const 
 	ir_init(&p.ir);
 	p.ir.on_subsume = on_subsume;
 	p.ir.on_subsume_ctx = &p;
+	p.ir.inline_lookup = inline_lookup;
+	p.ir.inline_ctx = &p;
 	p.arena = arena_init(64 * 1024);
 	advance(&p);
 
@@ -8003,6 +8124,9 @@ bool parse_translation_unit(const char *source, u32 size, struct diag *d, const 
 	free(p.tags);
 	free(p.globals);
 	free(p.symbols);
+	for (u32 i = 0; i < p.capinlinable; i++)
+		ir_saved_free(p.inlinable[i]);
+	free(p.inlinable);
 	free(p.addr_taken);
 	free(p.labels);
 	free(p.label_of);

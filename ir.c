@@ -87,6 +87,7 @@ static const struct {
 	[NODE_STACKSAVE] = { "StackSave", 0 },
 	[NODE_STACKRESTORE] = { "StackRestore", 0 },
 	[NODE_JUMPTABLE] = { "JumpTable", 0 },
+	[NODE_FSQRT] = { "sqrt", OP_GVN | OP_UNARY },
 };
 
 const char *ir_op_name(enum ir_op op)
@@ -109,6 +110,12 @@ void ir_init(struct ir *ir)
 	ir->garbagecap = 0;
 	ir->on_subsume = NULL;
 	ir->on_subsume_ctx = NULL;
+	ir->inline_lookup = NULL;
+	ir->inline_ctx = NULL;
+	ir->inline_depth = 0;
+	ir->tables = NULL;
+	ir->table_entries = NULL;
+	ir->ntables = ir->captables = ir->ntable_entries = ir->captable_entries = 0;
 	ir->slotcap = 16;
 	ir->slots = xmalloc(ir->slotcap * sizeof(*ir->slots));
 	ir->symbols = NULL;
@@ -1988,6 +1995,769 @@ void ir_remove_dead(struct ir *ir)
 		if (keep[r] != epoch && ir->nodes[r].op != NODE_DEAD)
 			destroy(ir, r);
 	ir->ngarbage = mark; /* everything dropped was either destroyed or is kept */
+}
+
+/* ---------------------------------------------------------------- */
+/* Inlining                                                         */
+/* ---------------------------------------------------------------- */
+
+struct ir_saved_node {
+	u8 op, flags;
+	struct ctype type;
+	u32 nin, in;        /* inputs: ins[in .. in + nin) (saved indices, or UINT32_MAX for none) */
+	i64 payload;        /* Const value, Param/Proj/CProj index, Slot/Global/sig/table index */
+};
+
+struct ir_saved {
+	struct ir_saved_node *n;
+	u32 nn;
+	u32 *ins;
+	u32 start;          /* index of Start */
+	u32 nparams;
+	struct ir_slot *slots;
+	u32 nslots;
+	struct ir_sig *sigs;
+	u32 nsigs;
+	struct ir_arg *args;
+	u32 nargs;
+	struct ir_field *fields;
+	u32 nfields;
+	struct ir_table *tables;
+	u32 ntables;
+	u32 *entries;
+	u32 nentries;
+};
+
+static bool saved_payload_input(u8 op)
+{
+	return op == NODE_PARAM || op == NODE_PROJ || op == NODE_CPROJ;
+}
+
+struct ir_saved *ir_save(const struct ir *ir, u32 max_nodes)
+{
+	if (ir->is_variadic || ir->live > max_nodes)
+		return NULL;
+	u32 *map = xmalloc((ir->count + 1) * sizeof(u32));
+	u32 nn = 0, nins = 0;
+	for (ir_ref r = 1; r < ir->count; r++) {
+		const struct ir_node *n = &ir->nodes[r];
+		map[r] = UINT32_MAX;
+		if (n->op == NODE_DEAD || r == ir->stop)
+			continue;
+		if (n->op == NODE_VASTART || n->op == NODE_VAARG || n->op == NODE_ALLOCA || n->op == NODE_STACKSAVE
+				|| n->op == NODE_STACKRESTORE) {
+			free(map);
+			return NULL;
+		}
+		map[r] = nn++;
+		nins += saved_payload_input(n->op) ? 1 : n->nin;
+	}
+	struct ir_saved *s = xcalloc(1, sizeof(*s));
+	s->n = xmalloc((nn + 1) * sizeof(*s->n));
+	s->ins = xmalloc((nins + 1) * sizeof(u32));
+	s->nn = nn;
+	u32 at = 0;
+	for (ir_ref r = 1; r < ir->count; r++) {
+		if (map[r] == UINT32_MAX)
+			continue;
+		const struct ir_node *n = &ir->nodes[r];
+		struct ir_saved_node *d = &s->n[map[r]];
+		d->op = n->op;
+		d->flags = n->flags & IRF_VOLATILE;
+		d->type = n->type;
+		d->nin = saved_payload_input(n->op) ? 1 : n->nin;
+		d->in = at;
+		d->payload = saved_payload_input(n->op) ? n->u.in[1] : (n->op == NODE_CONST || n->op == NODE_SLOT || n->op == NODE_GLOBAL) ? n->u.value : 0;
+		for (u32 i = 0; i < d->nin; i++) {
+			ir_ref in = ir_in(ir, r, i);
+			s->ins[at++] = in ? map[in] : UINT32_MAX;
+		}
+		if (n->op == NODE_START)
+			s->start = map[r];
+		if (n->op == NODE_PARAM && n->u.in[1] + 1 > s->nparams)
+			s->nparams = n->u.in[1] + 1;
+	}
+	free(map);
+#define COPY_TABLE(dst, ndst, src, nsrc) do { (ndst) = (nsrc); (dst) = xmalloc(((nsrc) + 1) * sizeof(*(dst))); \
+		if (nsrc) memcpy((dst), (src), (nsrc) * sizeof(*(dst))); } while (0)
+	COPY_TABLE(s->slots, s->nslots, ir->slots, ir->nslots);
+	COPY_TABLE(s->sigs, s->nsigs, ir->sigs, ir->nsigs);
+	COPY_TABLE(s->args, s->nargs, ir->args, ir->nargs);
+	COPY_TABLE(s->fields, s->nfields, ir->fields, ir->nfields);
+	COPY_TABLE(s->tables, s->ntables, ir->tables, ir->ntables);
+	COPY_TABLE(s->entries, s->nentries, ir->table_entries, ir->ntable_entries);
+#undef COPY_TABLE
+	return s;
+}
+
+u32 ir_saved_size(const struct ir_saved *s)
+{
+	return s->nn;
+}
+
+void ir_saved_free(struct ir_saved *s)
+{
+	if (!s)
+		return;
+	free(s->n);
+	free(s->ins);
+	free(s->slots);
+	free(s->sigs);
+	free(s->args);
+	free(s->fields);
+	free(s->tables);
+	free(s->entries);
+	free(s);
+}
+
+/* A copy of the saved argument description `a` in ir's tables. */
+static struct ir_arg copy_arg(struct ir *ir, const struct ir_saved *s, struct ir_arg a)
+{
+	u32 first = ir->nfields;
+	for (u32 i = 0; i < a.nfields; i++)
+		ir_add_field(ir, s->fields[a.fields + i].offset, s->fields[a.fields + i].type);
+	a.fields = first;
+	return a;
+}
+
+static u32 copy_sig(struct ir *ir, const struct ir_saved *s, u32 index)
+{
+	struct ir_sig sig = s->sigs[index];
+	sig.ret = copy_arg(ir, s, sig.ret);
+	struct ir_arg *tmp = xmalloc((sig.nparams + 1) * sizeof(*tmp));
+	for (u32 i = 0; i < sig.nparams; i++)
+		tmp[i] = copy_arg(ir, s, s->args[sig.params + i]);
+	u32 first = ir->nargs;
+	for (u32 i = 0; i < sig.nparams; i++)
+		ir_add_arg(ir, tmp[i]);
+	free(tmp);
+	sig.params = first;
+	return ir_add_sig(ir, sig);
+}
+
+struct inliner {
+	struct ir *ir;
+	const struct ir_saved *s;
+	ir_ref *map;        /* saved index -> new node (0: not made; DEAD_CTRL: unreachable) */
+	u8 *made;
+	ir_ref ctrl, mem;
+	const ir_ref *args;
+	u32 *slot_map;      /* saved slot -> new slot node (lazily) */
+	ir_ref *sub_ctrl, *sub_mem, *sub_val; /* per saved Call inlined in turn: what its projections are */
+	ir_ref *rets;       /* (ctrl, mem, value) per live Return */
+	u32 nrets;
+};
+
+static ir_ref inl_node(struct inliner *in, u32 i);
+
+static ir_ref inl_input(struct inliner *in, u32 i, u32 k)
+{
+	u32 x = in->s->ins[in->s->n[i].in + k];
+	return x == UINT32_MAX ? IR_NONE : inl_node(in, x);
+}
+
+static ir_ref inl_keep(struct inliner *in, u32 i, ir_ref r)
+{
+	in->map[i] = r;
+	in->made[i] = 1;
+	if (r)
+		ir_keep(in->ir, r);
+	return r;
+}
+
+static ir_ref inl_node(struct inliner *in, u32 i)
+{
+	if (in->made[i])
+		return in->map[i];
+	struct ir *ir = in->ir;
+	const struct ir_saved *s = in->s;
+	const struct ir_saved_node *n = &s->n[i];
+	switch (n->op) {
+	case NODE_START:
+		return inl_keep(in, i, in->ctrl);
+	case NODE_PARAM:
+		return inl_keep(in, i, in->args[n->payload]);
+	case NODE_CONST:
+		return inl_keep(in, i, ir_const(ir, n->type, n->payload));
+	case NODE_GLOBAL:
+		return inl_keep(in, i, ir_global(ir, (u32)n->payload));
+	case NODE_SLOT: {
+		const struct ir_slot *sl = &s->slots[n->payload];
+		ir_ref r = ir_slot(ir, sl->size, sl->align);
+		ir->slots[ir->nodes[r].u.value].escaped = sl->escaped;
+		return inl_keep(in, i, r);
+	}
+	case NODE_PROJ: {
+		ir_ref t = inl_input(in, i, 0);
+		u32 ti = s->ins[n->in];
+		if (s->n[ti].op == NODE_START)
+			return inl_keep(in, i, in->mem); /* the initial memory */
+		if (in->made[ti] == 2) {
+			/* a projection of an inlined call */
+			ir_ref v = n->payload == 0 ? in->sub_ctrl[ti] : n->payload == 1 ? in->sub_mem[ti] : in->sub_val[ti];
+			return inl_keep(in, i, v);
+		}
+		if (!t)
+			return inl_keep(in, i, IR_NONE);
+		return inl_keep(in, i, ir_proj(ir, t, (u32)n->payload, n->type));
+	}
+	case NODE_CPROJ: {
+		u32 xi = s->ins[n->in];
+		ir_ref t = inl_input(in, i, 0);
+		if (!t)
+			return inl_keep(in, i, IR_NONE);
+		/* an If made on a constant: only one way (the If itself was not made, `t` is its control) */
+		if (s->n[xi].op == NODE_IF && ir->nodes[t].op != NODE_IF) {
+			ir_ref cond = in->map[s->ins[s->n[xi].in + 1]];
+			bool taken = ir->nodes[cond].u.value != 0;
+			return inl_keep(in, i, (n->payload == 0) == taken ? t : IR_NONE);
+		}
+		return inl_keep(in, i, ir_cproj(ir, t, (u32)n->payload));
+	}
+	case NODE_IF: {
+		ir_ref c = inl_input(in, i, 0), cond = inl_input(in, i, 1);
+		if (!c)
+			return inl_keep(in, i, IR_NONE);
+		if (ir_is_const(ir, cond))
+			return inl_keep(in, i, c); /* (its CProjs pick the way) */
+		return inl_keep(in, i, ir_if(ir, c, cond));
+	}
+	case NODE_JUMPTABLE: {
+		ir_ref c = inl_input(in, i, 0), idx = inl_input(in, i, 1);
+		if (!c)
+			return inl_keep(in, i, IR_NONE);
+		const struct ir_table *t = &s->tables[s->n[s->ins[n->in + 2]].payload];
+		return inl_keep(in, i, ir_jumptable(ir, c, idx, t->n, s->entries + t->first, t->ntargets));
+	}
+	case NODE_RETURN: {
+		ir_ref c = inl_input(in, i, 0);
+		if (c) {
+			ir_ref m = inl_input(in, i, 1), v = n->nin > 2 ? inl_input(in, i, 2) : IR_NONE;
+			in->rets[3 * in->nrets] = c;
+			in->rets[3 * in->nrets + 1] = m;
+			in->rets[3 * in->nrets + 2] = v;
+			in->nrets++;
+		}
+		return inl_keep(in, i, IR_NONE);
+	}
+	case NODE_LOAD: {
+		ir_ref c = inl_input(in, i, 0), m = inl_input(in, i, 1), a = inl_input(in, i, 2);
+		if (!c)
+			return inl_keep(in, i, IR_NONE);
+		return inl_keep(in, i, ir_load(ir, c, m, a, n->type));
+	}
+	case NODE_VLOAD: {
+		ir_ref c = inl_input(in, i, 0), m = inl_input(in, i, 1), a = inl_input(in, i, 2);
+		if (!c)
+			return inl_keep(in, i, IR_NONE);
+		ir_ref vt = IR_NONE;
+		for (u32 k = 0; k < s->nn; k++)
+			if (s->n[k].op == NODE_PROJ && s->ins[s->n[k].in] == i && s->n[k].payload == 1)
+				vt = 1;
+		(void)vt;
+		struct ctype t = n->type;
+		for (u32 k = 0; k < s->nn; k++)
+			if (s->n[k].op == NODE_PROJ && s->ins[s->n[k].in] == i && s->n[k].payload == 1)
+				t = s->n[k].type;
+		return inl_keep(in, i, ir_load_volatile(ir, c, m, a, t));
+	}
+	case NODE_STORE: {
+		ir_ref c = inl_input(in, i, 0), m = inl_input(in, i, 1), a = inl_input(in, i, 2), v = inl_input(in, i, 3);
+		if (!c)
+			return inl_keep(in, i, IR_NONE);
+		return inl_keep(in, i, ir_store(ir, c, m, a, v, n->flags & IRF_VOLATILE));
+	}
+	case NODE_COPY: {
+		ir_ref c = inl_input(in, i, 0), m = inl_input(in, i, 1), d = inl_input(in, i, 2), src = inl_input(in, i, 3);
+		if (!c)
+			return inl_keep(in, i, IR_NONE);
+		u32 size = (u32)s->n[s->ins[n->in + 4]].payload;
+		return inl_keep(in, i, ir_copy(ir, c, m, d, src, size));
+	}
+	case NODE_CLEAR: {
+		ir_ref c = inl_input(in, i, 0), m = inl_input(in, i, 1), d = inl_input(in, i, 2);
+		if (!c)
+			return inl_keep(in, i, IR_NONE);
+		u32 size = (u32)s->n[s->ins[n->in + 3]].payload;
+		return inl_keep(in, i, ir_clear(ir, c, m, d, size));
+	}
+	case NODE_CALL: {
+		ir_ref c = inl_input(in, i, 0);
+		if (!c)
+			return inl_keep(in, i, IR_NONE);
+		ir_ref m = inl_input(in, i, 1), callee = inl_input(in, i, 2);
+		u32 sig = copy_sig(ir, s, (u32)s->n[s->ins[n->in + 3]].payload);
+		u32 na = n->nin - 4;
+		ir_ref *a = xmalloc((na + 1) * sizeof(ir_ref));
+		for (u32 k = 0; k < na; k++)
+			a[k] = inl_input(in, i, 4 + k);
+		/* a call made direct by the arguments (a function pointer that is a constant): inlined too */
+		const struct ir_saved *sub = NULL;
+		if (ir->nodes[callee].op == NODE_GLOBAL && ir->inline_lookup && ir->inline_depth < 4
+				&& !s->sigs[s->n[s->ins[n->in + 3]].payload].variadic)
+			sub = ir->inline_lookup(ir->inline_ctx, (u32)ir->nodes[callee].u.value);
+		ir_ref oc, om, ov;
+		if (sub && sub != s) {
+			ir->inline_depth++;
+			bool done = ir_inline(ir, sub, c, m, na, a, &oc, &om, &ov);
+			ir->inline_depth--;
+			if (done) {
+				free(a);
+				/* the Call's projections: control, memory, result */
+				in->sub_ctrl[i] = oc;
+				in->sub_mem[i] = om;
+				in->sub_val[i] = ov;
+				if (oc)
+					ir_keep(ir, oc);
+				if (om)
+					ir_keep(ir, om);
+				if (ov)
+					ir_keep(ir, ov);
+				in->made[i] = 2; /* (inlined: its Projs read sub_*) */
+				in->map[i] = IR_NONE;
+				return IR_NONE;
+			}
+		}
+		ir_ref r = ir_call(ir, c, m, callee, sig, na, a);
+		free(a);
+		return inl_keep(in, i, r);
+	}
+	case NODE_REGION: case NODE_LOOP: case NODE_PHI:
+		return in->map[i]; /* (made first, filled last) */
+	default:
+		if (n->nin == 1 || (ops[n->op].flags & OP_UNARY)) {
+			ir_ref a = inl_input(in, i, 0);
+			if (!a)
+				return inl_keep(in, i, IR_NONE);
+			return inl_keep(in, i, ir_unary(ir, n->op, n->type, a));
+		}
+		ir_ref a = inl_input(in, i, 0), b = inl_input(in, i, 1);
+		if (!a || !b)
+			return inl_keep(in, i, IR_NONE);
+		return inl_keep(in, i, ir_binary(ir, n->op, a, b));
+	}
+}
+
+bool ir_inline(struct ir *ir, const struct ir_saved *s, ir_ref ctrl, ir_ref mem, u32 nargs, const ir_ref *args,
+	       ir_ref *out_ctrl, ir_ref *out_mem, ir_ref *out_value)
+{
+	if (nargs != s->nparams)
+		return false;
+	struct inliner in = { ir, s, xcalloc(s->nn + 1, sizeof(ir_ref)), xcalloc(s->nn + 1, 1), ctrl, mem, args, NULL,
+			      xcalloc(s->nn + 1, sizeof(ir_ref)), xcalloc(s->nn + 1, sizeof(ir_ref)), xcalloc(s->nn + 1, sizeof(ir_ref)),
+			      NULL, 0 };
+	u32 nret = 0;
+	for (u32 i = 0; i < s->nn; i++)
+		nret += s->n[i].op == NODE_RETURN;
+	in.rets = xmalloc((3 * nret + 3) * sizeof(ir_ref));
+	ir_keep(ir, ctrl);
+	ir_keep(ir, mem);
+	/* merges and Phis first, with placeholder inputs (loops come back to them) */
+	for (u32 i = 0; i < s->nn; i++) {
+		const struct ir_saved_node *n = &s->n[i];
+		if (n->op == NODE_REGION || n->op == NODE_LOOP) {
+			ir_ref *none = xcalloc(n->nin + 1, sizeof(ir_ref));
+			ir_ref r;
+			if (n->op == NODE_LOOP) {
+				r = ir_loop(ir, IR_NONE);
+				for (u32 k = 2; k < n->nin; k++)
+					ir_add_input(ir, r, IR_NONE);
+			} else {
+				r = ir_region(ir, n->nin, none);
+			}
+			free(none);
+			inl_keep(&in, i, r);
+		}
+	}
+	for (u32 i = 0; i < s->nn; i++) {
+		const struct ir_saved_node *n = &s->n[i];
+		if (n->op == NODE_PHI) {
+			ir_ref *none = xcalloc(n->nin, sizeof(ir_ref));
+			inl_keep(&in, i, ir_phi(ir, in.map[s->ins[n->in]], n->type, n->nin - 1, none));
+			free(none);
+		}
+	}
+	/* everything else, from its inputs */
+	for (u32 i = 0; i < s->nn; i++)
+		inl_node(&in, i);
+	/* the merges' inputs, then the Phis' */
+	for (u32 i = 0; i < s->nn; i++) {
+		const struct ir_saved_node *n = &s->n[i];
+		if (n->op == NODE_REGION || n->op == NODE_LOOP)
+			for (u32 k = 0; k < n->nin; k++)
+				ir_set_input(ir, in.map[i], k, inl_input(&in, i, k));
+	}
+	for (u32 i = 0; i < s->nn; i++) {
+		const struct ir_saved_node *n = &s->n[i];
+		if (n->op == NODE_PHI)
+			for (u32 k = 1; k < n->nin; k++) {
+				ir_ref v = inl_input(&in, i, k);
+				if (v)
+					ir_set_input(ir, in.map[i], k, v);
+			}
+	}
+	/* the returns: one, or merged */
+	ir_ref rc = IR_NONE, rm = mem, rv = IR_NONE;
+	if (in.nrets == 1) {
+		rc = in.rets[0];
+		rm = in.rets[1];
+		rv = in.rets[2];
+	} else if (in.nrets > 1) {
+		ir_ref *cs = xmalloc(in.nrets * sizeof(ir_ref)), *ms = xmalloc(in.nrets * sizeof(ir_ref)),
+		       *vs = xmalloc(in.nrets * sizeof(ir_ref));
+		bool value = in.rets[2] != IR_NONE;
+		for (u32 k = 0; k < in.nrets; k++) {
+			cs[k] = in.rets[3 * k];
+			ms[k] = in.rets[3 * k + 1];
+			vs[k] = in.rets[3 * k + 2];
+		}
+		rc = ir_region(ir, in.nrets, cs);
+		ir_keep(ir, rc);
+		rm = ir_phi(ir, rc, IR_MEM, in.nrets, ms);
+		ir_keep(ir, rm);
+		if (value) {
+			rv = ir_phi(ir, rc, ir->nodes[vs[0]].type, in.nrets, vs);
+			ir_keep(ir, rv);
+		}
+		ir_unkeep(ir, rc);
+		ir_unkeep(ir, rm);
+		if (rv)
+			ir_unkeep(ir, rv);
+		free(cs);
+		free(ms);
+		free(vs);
+	}
+	/* the results survive the cleanup (pinned until the caller holds them) */
+	if (rc)
+		ir_keep(ir, rc);
+	if (rm)
+		ir_keep(ir, rm);
+	if (rv)
+		ir_keep(ir, rv);
+	for (u32 i = 0; i < s->nn; i++) {
+		if (in.made[i] == 2) {
+			if (in.sub_ctrl[i])
+				ir_unkeep(ir, in.sub_ctrl[i]);
+			if (in.sub_mem[i])
+				ir_unkeep(ir, in.sub_mem[i]);
+			if (in.sub_val[i])
+				ir_unkeep(ir, in.sub_val[i]);
+		}
+	}
+	for (u32 i = 0; i < s->nn; i++)
+		if (in.made[i] && in.map[i])
+			ir_unkeep(ir, in.map[i]);
+	for (u32 i = 0; i < s->nn; i++)
+		if (in.made[i] && in.map[i] && ir->nodes[in.map[i]].op != NODE_DEAD)
+			ir_kill_if_unused(ir, in.map[i]);
+	ir_unkeep(ir, ctrl);
+	ir_unkeep(ir, mem);
+	if (rc)
+		ir_unkeep(ir, rc);
+	if (rm)
+		ir_unkeep(ir, rm);
+	if (rv)
+		ir_unkeep(ir, rv);
+	*out_ctrl = rc;
+	*out_mem = rc ? rm : mem;
+	*out_value = rv;
+	free(in.map);
+	free(in.made);
+	free(in.rets);
+	free(in.sub_ctrl);
+	free(in.sub_mem);
+	free(in.sub_val);
+	return true;
+}
+
+/* ---------------------------------------------------------------- */
+/* Loop strength reduction                                          */
+/* ---------------------------------------------------------------- */
+
+/* A basic induction variable: Phi(loop, init, phi + c, ...), every back edge the same step. */
+static bool basic_iv(const struct ir *ir, ir_ref loop, ir_ref phi, ir_ref *init, i64 *step)
+{
+	const struct ir_node *n = &ir->nodes[phi];
+	if (n->op != NODE_PHI || ir_in(ir, phi, 0) != loop || n->type.kind != IRT_INT || n->nin < 3)
+		return false;
+	ir_ref next = ir_in(ir, phi, 2);
+	for (u32 i = 3; i < n->nin; i++)
+		if (ir_in(ir, phi, i) != next)
+			return false;
+	if (!next || ir->nodes[next].op != NODE_ADD || ir_in(ir, next, 0) != phi || !ir_is_const(ir, ir_in(ir, next, 1)))
+		return false;
+	*init = ir_in(ir, phi, 1);
+	*step = ir->nodes[ir_in(ir, next, 1)].u.value;
+	return *init != IR_NONE;
+}
+
+static bool is_addr_scale(const struct ir *ir, ir_ref k)
+{
+	if (!ir_is_const(ir, k))
+		return false;
+	i64 v = ir->nodes[k].u.value;
+	return v == 1 || v == 2 || v == 4 || v == 8;
+}
+
+enum { SR_WIDEN, SR_REDUCE, SR_ADD };
+
+struct sr_change {
+	u8 kind;
+	u8 ext;          /* SR_WIDEN, or a reduction of a widened value: NODE_SEXT / NODE_ZEXT, else 0 */
+	ir_ref loop, node, init, k; /* k: the factor (SR_REDUCE), the addend (SR_ADD) */
+	i64 step;
+	ir_ref test, bound;         /* SR_WIDEN: the loop test (i < bound), made a test of the wide counter */
+	u8 cmp;
+};
+
+/*
+ * Does value r not depend on loop: not one of its Phis, not pinned in
+ * its body, and its inputs likewise (memoized: marks[r] == variant means
+ * "depends", variant + 1 means "does not"; the body's control has `body`).
+ */
+static bool sr_invariant(struct ir *ir, ir_ref r, ir_ref loop, u32 body, u32 variant, u32 depth)
+{
+	if (!r)
+		return true;
+	if (ir->marks[r] == variant + 1)
+		return true;
+	if (ir->marks[r] == variant || ir->marks[r] == body || depth > 48)
+		return false;
+	const struct ir_node *n = &ir->nodes[r];
+	bool inv = true;
+	ir_ref c0 = n->nin ? ir_in(ir, r, 0) : IR_NONE;
+	u8 k0 = c0 ? ir->nodes[c0].type.kind : 0;
+	if (n->type.kind == IRT_CTRL || n->type.kind == IRT_TUPLE)
+		inv = false;
+	else if (n->op == NODE_CONST || n->op == NODE_PARAM || n->op == NODE_SLOT || n->op == NODE_GLOBAL)
+		inv = true;
+	else if (n->op == NODE_PHI || ((k0 == IRT_CTRL || k0 == IRT_TUPLE) && n->op != NODE_PROJ) || n->op == NODE_PROJ) {
+		/* pinned (a Phi at its merge, a Load at its control, a Proj with its tuple): computed in the loop or before it */
+		inv = c0 != loop && ir->marks[c0] != body;
+	} else {
+		for (u32 i = 0; i < n->nin && inv; i++)
+			inv = sr_invariant(ir, ir_in(ir, r, i), loop, body, variant, depth + 1);
+	}
+	ir->marks[r] = inv ? variant + 1 : variant;
+	return inv;
+}
+
+static bool sr_listed(const struct sr_change *ch, u32 n, ir_ref node)
+{
+	for (u32 i = 0; i < n; i++)
+		if (ch[i].node == node)
+			return true;
+	return false;
+}
+
+
+/*
+ * Per loop (Sea of Nodes Loop nodes), induction variables. `sext(i)` of
+ * a 32-bit counter whose loop test (`i < n`, signed; `zext` and
+ * unsigned) guards its increment by 1 becomes a 64-bit counter of its
+ * own (the counter cannot wrap in the loop); `iv * k` (k invariant, not a
+ * scale an address does for free) becomes a variable stepping by c * k,
+ * exact modulo 2^64. The analysis of all loops comes first (the marks),
+ * then the changes (they make nodes).
+ */
+void ir_strength_reduce(struct ir *ir)
+{
+	struct sr_change *ch = NULL;
+	u32 nch = 0, capch = 0;
+	u32 nloops = ir->count;
+	for (ir_ref loop = 1; loop < nloops; loop++) {
+		if (ir->nodes[loop].op != NODE_LOOP || ir->nodes[loop].nin < 2)
+			continue;
+	/* rounds: what a change makes can be reduced further (an iv plus an invariant) */
+	for (u32 round = 0; round < 4; round++) {
+		u32 count = ir->count;
+		/* the body: control reached backwards from the back edges */
+		u32 body = new_epoch(ir);
+		u32 variant = new_epoch(ir);
+		new_epoch(ir); /* (variant + 1: known invariant) */
+		ir_ref *stack = work_stack(ir, 2 * count);
+		ir_ref *blist = stack + count; /* the body's control nodes */
+		u32 sp = 0, nbody = 0;
+		ir->marks[loop] = body;
+		blist[nbody++] = loop;
+		for (u32 i = 1; i < ir->nodes[loop].nin; i++) {
+			ir_ref b = ir_in(ir, loop, i);
+			if (b && ir->marks[b] != body) {
+				ir->marks[b] = body;
+				stack[sp++] = b;
+			}
+		}
+		while (sp) {
+			ir_ref c = stack[--sp];
+			const struct ir_node *n = &ir->nodes[c];
+			u32 nin = n->op == NODE_REGION || n->op == NODE_LOOP ? n->nin : 1;
+			for (u32 i = 0; i < nin; i++) {
+				ir_ref in = ir_in(ir, c, i);
+				u8 k = in ? ir->nodes[in].type.kind : 0;
+				if (in && ir->marks[in] != body && (k == IRT_CTRL || k == IRT_TUPLE)) {
+					ir->marks[in] = body;
+					stack[sp++] = in;
+				}
+			}
+			blist[nbody++] = c;
+		}
+		/* (invariance is asked of a few operands only: answered backwards, see sr_invariant) */
+#define invariant_(r) sr_invariant(ir, (r), loop, body, variant, 0)
+		/* the loop test, if it is the first thing in the loop */
+		ir_ref test = IR_NONE;
+		for (u32 k = 0; k < ir->nodes[loop].nout; k++) {
+			ir_ref u = ir->uses[ir->nodes[loop].outoff + k];
+			if (u && ir->nodes[u].op == NODE_IF && ir_in(ir, u, 0) == loop)
+				test = u;
+		}
+		bool test_ok = false;
+		if (test) {
+			/* its true branch stays in the loop, its false branch leaves it */
+			ir_ref t = IR_NONE, f = IR_NONE;
+			for (u32 k = 0; k < ir->nodes[test].nout; k++) {
+				ir_ref u = ir->uses[ir->nodes[test].outoff + k];
+				if (u && ir->nodes[u].op == NODE_CPROJ && ir->nodes[u].u.in[1] == 0)
+					t = u;
+				else if (u && ir->nodes[u].op == NODE_CPROJ)
+					f = u;
+			}
+			test_ok = t && f && ir->marks[t] == body && ir->marks[f] != body;
+		}
+		for (u32 k = 0; k < ir->nodes[loop].nout; k++) {
+			ir_ref phi = ir->uses[ir->nodes[loop].outoff + k];
+			ir_ref init;
+			i64 step;
+			if (!phi || !basic_iv(ir, loop, phi, &init, &step))
+				continue;
+			struct ctype pt = ir->nodes[phi].type;
+			/* which extension the test makes linear */
+			u8 ext = 0;
+			if (test_ok && pt.bits == 32 && step == 1) {
+				ir_ref cond = ir_in(ir, test, 1);
+				const struct ir_node *cn = &ir->nodes[cond];
+				if ((cn->op == NODE_SLT || cn->op == NODE_ULT) && ir_in(ir, cond, 0) == phi && invariant_(ir_in(ir, cond, 1)))
+					ext = cn->op == NODE_SLT ? NODE_SEXT : NODE_ZEXT;
+			}
+			const struct ir_node *pn = &ir->nodes[phi];
+			for (u32 j = 0; j < pn->nout; j++) {
+				ir_ref u = ir->uses[pn->outoff + j];
+				if (!u || u >= count)
+					continue;
+				const struct ir_node *un = &ir->nodes[u];
+				if (ext && un->op == ext && un->type.bits == 64 && !sr_listed(ch, nch, u)) {
+					GROW(ch, nch, capch);
+					ir_ref cond = ir_in(ir, test, 1);
+					ch[nch++] = (struct sr_change) { SR_WIDEN, ext, loop, u, init, IR_NONE, 1, test, ir_in(ir, cond, 1),
+									 ir->nodes[cond].op };
+					/* and its multiplications */
+					for (u32 q = 0; q < un->nout; q++) {
+						ir_ref m = ir->uses[un->outoff + q];
+						if (m && m < count && ir->nodes[m].op == NODE_MUL && ir_in(ir, m, 0) == u
+								&& invariant_(ir_in(ir, m, 1)) && !is_addr_scale(ir, ir_in(ir, m, 1))
+								&& !sr_listed(ch, nch, m)) {
+							GROW(ch, nch, capch);
+							ch[nch++] = (struct sr_change) { SR_REDUCE, ext, loop, m, init, ir_in(ir, m, 1), 1, IR_NONE, IR_NONE, 0 };
+						}
+					}
+				}
+				if (pt.bits == 64 && un->op == NODE_MUL && ir_in(ir, u, 0) == phi && invariant_(ir_in(ir, u, 1))
+						&& !is_addr_scale(ir, ir_in(ir, u, 1)) && !sr_listed(ch, nch, u)) {
+					GROW(ch, nch, capch);
+					ch[nch++] = (struct sr_change) { SR_REDUCE, 0, loop, u, init, ir_in(ir, u, 1), step, IR_NONE, IR_NONE, 0 };
+				}
+				/* iv + invariant, the iv's only other use being its step: one variable instead of two */
+				if (pt.bits == 64 && un->op == NODE_ADD && u != ir_in(ir, phi, 2) && pn->nout == 2
+						&& (ir_in(ir, u, 0) == phi || ir_in(ir, u, 1) == phi) && !sr_listed(ch, nch, u)) {
+					ir_ref x = ir_in(ir, u, 0) == phi ? ir_in(ir, u, 1) : ir_in(ir, u, 0);
+					if (x != phi && invariant_(x)) {
+						GROW(ch, nch, capch);
+						ch[nch++] = (struct sr_change) { SR_ADD, 0, loop, u, init, x, step, IR_NONE, IR_NONE, 0 };
+					}
+				}
+			}
+		}
+#undef invariant_
+		/* (pinned: making the changes frees and reuses nodes) */
+		for (u32 i = 0; i < nch; i++) {
+			ir_keep(ir, ch[i].node);
+			ir_keep(ir, ch[i].init);
+			if (ch[i].k)
+				ir_keep(ir, ch[i].k);
+			if (ch[i].bound)
+				ir_keep(ir, ch[i].bound);
+		}
+		/* the changes: multiplications and additions first (they read the extension, which widening replaces) */
+		for (u32 pass = 0; pass < 2; pass++) {
+			for (u32 i = 0; i < nch; i++) {
+				const struct sr_change *c = &ch[i];
+				if ((pass == 0) != (c->kind != SR_WIDEN))
+					continue;
+				u32 nin = ir->nodes[c->loop].nin;
+				ir_ref start = c->init;
+				ir_keep(ir, c->node);
+				if (c->ext)
+					start = ir_unary(ir, c->ext, IR_I64, start);
+				ir_ref stepv;
+				if (c->kind == SR_REDUCE) {
+					/* start * k, stepping by step * k */
+					ir_keep(ir, start);
+					ir_ref k = c->k;
+					ir_keep(ir, k);
+					ir_ref s0 = ir_binary(ir, NODE_MUL, start, k);
+					ir_unkeep(ir, start);
+					ir_keep(ir, s0);
+					stepv = ir_binary(ir, NODE_MUL, k, ir_const(ir, IR_I64, c->step));
+					ir_unkeep(ir, s0);
+					ir_unkeep(ir, k);
+					start = s0;
+				} else if (c->kind == SR_ADD) {
+					/* start + x, the same step */
+					ir_keep(ir, c->k);
+					start = ir_binary(ir, NODE_ADD, start, c->k);
+					ir_unkeep(ir, c->k);
+					stepv = ir_const(ir, IR_I64, c->step);
+				} else {
+					stepv = ir_const(ir, IR_I64, c->step);
+				}
+				ir_keep(ir, stepv);
+				ir_ref *v = xcalloc(nin, sizeof(ir_ref));
+				v[0] = start;
+				ir_ref q = ir_phi(ir, c->loop, IR_I64, nin, v); /* (the back edges filled below) */
+				free(v);
+				ir_keep(ir, q);
+				ir_unkeep(ir, stepv);
+				ir_ref next = ir_binary(ir, NODE_ADD, q, stepv);
+				for (u32 e = 1; e < nin; e++)
+					ir_set_input(ir, q, e + 1, next); /* (Phi input e + 1: loop input e, a back edge) */
+				ir_unkeep(ir, c->node);
+				ir_unkeep(ir, c->node); /* (the pin of the analysis) */
+				ir_subsume(ir, c->node, q);
+				if (c->kind == SR_WIDEN && c->test && ir->nodes[c->test].op == NODE_IF) {
+					/* the loop test on the wide counter: the narrow one may die */
+					ir_ref nb = ir_unary(ir, c->ext, IR_I64, c->bound);
+					ir_keep(ir, nb);
+					ir_ref cond = ir_binary(ir, c->cmp, q, nb);
+					ir_unkeep(ir, nb);
+					ir_set_input(ir, c->test, 1, cond);
+				}
+				ir_unkeep(ir, q);
+			}
+		}
+		for (u32 i = 0; i < nch; i++) {
+			ir_unkeep(ir, ch[i].init);
+			if (ch[i].k)
+				ir_unkeep(ir, ch[i].k);
+			if (ch[i].bound)
+				ir_unkeep(ir, ch[i].bound);
+		}
+		bool changed = nch > 0;
+		nch = 0;
+		if (!changed)
+			break;
+	}
+	}
+
+	free(ch);
 }
 
 static bool has_phis(const struct ir *ir, ir_ref region)

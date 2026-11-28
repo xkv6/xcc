@@ -125,8 +125,12 @@ static void usage(FILE *out)
 	      "  --dot         print the optimized Sea of Nodes graphs (Graphviz) instead\n"
 	      "  --mir         print the machine code before and after register allocation\n"
 	      "  --stats       print register allocation statistics (to stderr)\n"
+	      "  -fno-builtin  no inline expansion of library functions (sqrt)\n"
+	      "  -fno-inline   no inlining of small functions defined earlier\n"
+	      "  -finline-limit=N  inline functions of up to N graph nodes (default 15)\n"
 	      "  -mno-red-zone do not use the 128 bytes below the stack pointer (kernel code)\n"
 	      "  -fno-omit-frame-pointer  keep rbp as the frame pointer in every function\n"
+	      "  -march=cpu, -mtune=cpu  tune the code for a processor (e.g. skylake, cometlake, znver3; native)\n"
 	      "  -I dir        search dir for #include files (before the system directories)\n"
 	      "  -D name[=v]   define a macro (value 1 by default)\n"
 	      "  -U name       undefine a macro\n"
@@ -200,7 +204,7 @@ int main(int argc, char **argv)
 	struct options opt = { 0 };
 	struct strs files = { 0 }, incs = { 0 }, defs = { 0 }, undefs = { 0 }, sys = { 0 }, link = { 0 };
 	bool only_pp = false, deps = false, nostdinc = false, dot_mode = false, mir = false, stats = false, no_red_zone = false, frame_pointer = false, compile_only = false;
-	const char *output = NULL;
+	const char *output = NULL, *cpu = NULL;
 
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i];
@@ -222,10 +226,18 @@ int main(int argc, char **argv)
 			mir = true;
 		} else if (strcmp(a, "--stats") == 0) {
 			stats = true;
+		} else if (strcmp(a, "-fno-builtin") == 0) {
+			opt.no_builtin = true;
+		} else if (strcmp(a, "-fno-inline") == 0) {
+			opt.no_inline = true;
+		} else if (strncmp(a, "-finline-limit=", 15) == 0) {
+			opt.inline_limit = (u32)atoi(a + 15);
 		} else if (strcmp(a, "-mno-red-zone") == 0) {
 			no_red_zone = true;
 		} else if (strcmp(a, "-mred-zone") == 0) {
 			no_red_zone = false;
+		} else if (strncmp(a, "-march=", 7) == 0 || strncmp(a, "-mtune=", 7) == 0) {
+			cpu = a + 7; /* (-mtune and -march: the same for now, no instruction set extension is used) */
 		} else if (strcmp(a, "-fno-omit-frame-pointer") == 0) {
 			frame_pointer = true;
 		} else if (strcmp(a, "-fomit-frame-pointer") == 0) {
@@ -316,6 +328,10 @@ int main(int argc, char **argv)
 			c.cg.dump = mir;
 			c.cg.no_red_zone = no_red_zone;
 			c.cg.frame_pointer = frame_pointer;
+			if (cpu && !c.cg.t->tune(&c.cg, cpu)) {
+				fprintf(stderr, "xcc: error: unknown processor '%s' in -march=/-mtune=\n", cpu);
+				return 1;
+			}
 			bool parsed = parse_translation_unit(r.text, r.size, &d, &opt, code_function, code_global, &c);
 			ok &= parsed;
 			if (parsed && pp_ok) {

@@ -118,6 +118,8 @@ make                  # builds ./xcc with -std=c11 -Wall -Wextra -pedantic -O2
 ./xcc --mir -c file.c # machine code before/after register allocation (stderr)
 ./xcc --stats -c file.c # instructions, moves, spill stores, reloads, allocation rounds
 tests/bench/bench.py --save base.json      # benchmarks; later: --compare base.json
+./xcc -finline-limit=300 ...               # options: -fno-inline, -fno-builtin, -mno-red-zone,
+                                           # -fno-omit-frame-pointer, -march=/-mtune=cpu (native)
 make graph            # renders test.c and opens in zathura (interactive; avoid in automation)
 make clean
 ```
@@ -490,6 +492,22 @@ make clean
   target; blocks have any number of successors; x86 emits a .rodata
   table of 32-bit offsets (`PC32` relocations against .text, added once
   the blocks are placed).
+- Splitting around calls (`split_calls`, before allocation): a float
+  (no callee-saved xmm) live across a call is stored before it and
+  reloaded after it into a new register; uses then read the definition
+  that reaches them, with Phis where both do (SSA repair, Braun et al.;
+  trivial Phis removed). Work is proportional to the variables' places.
+- Layout (`layout`, after out-of-SSA): small blocks a predecessor jumps
+  to are duplicated into it (`tail_duplicate`), jump-only blocks are
+  threaded away, blocks are chained to fall through within loops, loops
+  whose header only tests are rotated. Emission: branches in loops never
+  cross or end on a 32-byte boundary for the processors with Intel's
+  JCC erratum (`-march=`/`-mtune=` skylake..cometlake, or `native` on
+  one: `x86_tune`; multi-byte nops; off for generic x86-64); branch relaxation in
+  two passes (rel8 where the previous pass says it fits, verified).
+- Rematerializable values (addresses, float constants) are scheduled like
+  other values when that takes them out of a loop without calls, else
+  computed at each use (`kind` K_REMAT).
 - Load folding (`fold_choice`/`foldable_load` in x86.c): a load with a
   single user in the same block, with nothing that writes memory
   scheduled in between, becomes the user's memory operand (ALU, float
@@ -505,6 +523,27 @@ make clean
   ir_const(...))` numbers nodes differently under GCC and xcc).
   Bootstrap check: xcc built by GCC and xcc built by xcc must produce
   byte-identical objects for xcc's own sources.
+
+## IR optimizations at the end of each function
+
+- `ir_strength_reduce` (after dead code removal): per Loop node, basic
+  induction variables (`phi = Phi(loop, init, phi + c)`); `sext(i)` of a
+  32-bit counter whose top test (`i < n`, signed; `zext` with unsigned)
+  guards its increment by 1 becomes a 64-bit counter and the test is
+  made on it (the narrow one dies); `iv * k` (k invariant, not 1/2/4/8)
+  and `iv + invariant` (the iv used only there) become induction
+  variables of their own. Invariance is asked on demand
+  (`sr_invariant`, memoized in the marks).
+- Inlining (`ir_save`/`ir_inline`): after a function is finished, its
+  graph is saved if small (`INLINE_LIMIT` live nodes, `-finline-limit=`;
+  not variadic, no alloca) and instantiated at later direct prototyped
+  calls through the normal constructors (so it folds with the
+  arguments: constant Ifs take one way, calls made direct are inlined in
+  turn up to depth 4, via `ir->inline_lookup`). Larger limits grew xcc
+  itself faster than they sped it up. A result may be an argument node:
+  the caller pins it before releasing the arguments.
+- `sqrt`/`sqrtf` (the library's): `FSqrt` and the call only when the
+  result is NaN, so `errno` is still set (`-fno-builtin`).
 
 ## Code style
 

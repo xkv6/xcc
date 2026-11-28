@@ -9,6 +9,7 @@ gcc -O2 build of the same compiler), and the compiler's own compile time
 and peak memory on parser.c.
 
 usage: tests/bench/bench.py [--runs N] [--save FILE] [--compare FILE] [names...]
+       (XCC_FLAGS: options for xcc, e.g. -march=native)
 Saved results (JSON) let a later run print the change per benchmark.
 """
 import json, os, resource, subprocess, sys, tempfile, time
@@ -17,6 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 XCC = os.environ.get('XCC', os.path.join(ROOT, 'xcc'))
 CC = os.environ.get('CC', 'gcc')
+XFLAGS = os.environ.get('XCC_FLAGS', '').split()   # e.g. XCC_FLAGS=-march=native
 SRCS = ['xcc', 'mem', 'lexer', 'parser', 'symbol', 'types', 'diag', 'pp', 'ir', 'cg', 'x86', 'elf']
 DEFS = ['-DXCC_INCLUDE_DIR="%s/include"' % ROOT]
 
@@ -89,7 +91,7 @@ def main():
             src = os.path.join(HERE, b + '.c')
             r = {}
             exes = {}
-            for name, cmd in (('xcc', [XCC]), ('O0', [CC, '-O0']), ('O2', [CC, '-O2'])):
+            for name, cmd in (('xcc', [XCC] + XFLAGS), ('O0', [CC, '-O0']), ('O2', [CC, '-O2'])):
                 obj, exe = os.path.join(tmp, b + name + '.o'), os.path.join(tmp, b + name)
                 t = time.perf_counter()
                 run(cmd + ['-w', '-c', src, '-o', obj])
