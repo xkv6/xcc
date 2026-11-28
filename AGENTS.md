@@ -38,11 +38,16 @@ Supported language (no code generation yet):
 - **Control flow**: `if`/`else`, `while`, `do`/`while`, `for` (with
   declarations), `break`, `continue`, `switch` (fallthrough, `default`
   anywhere); `case` labels must be directly in the switch body.
-- **Functions**: definitions and prototypes with arithmetic parameter and
-  return types; conflicting-declaration checks.
-- Not yet (diagnosed as "not supported yet"): pointers, arrays, structs,
-  unions, strings, function calls, globals, static locals, `goto`/labels,
-  variadic definitions. These need a memory model in the IR (next step).
+- **Memory**: pointers (incl. function pointers), arrays (multi-dimensional),
+  structs and unions (layout per the ABI, anonymous members, flexible array
+  members), full declarator syntax, `& * [] . ->`, pointer arithmetic and
+  comparisons, `void *`/null pointer conversions, string literals, globals,
+  `static`/`extern` locals, tentative definitions, C11 initializers (braces,
+  brace elision, designators), calls (direct and through pointers, prototype
+  checks, default promotions, structs passed/returned by value).
+- **Functions**: definitions and prototypes; conflicting-declaration checks.
+- Not yet: bit-fields, variadic definitions (`va_list`), VLAs, `goto`/labels,
+  wide/UTF strings, `_Atomic`, complex types, code generation.
 
 ## Layout
 
@@ -61,6 +66,7 @@ Supported language (no code generation yet):
 | `test.c` | Default input program (not a test suite). |
 | `tests/ir_test.c` | IR unit tests + differential fuzzer (random expression trees: optimized graph vs. direct evaluation, plus leak check). |
 | `tests/run.sh`, `tests/cases/` | End-to-end golden tests: each `*.c` is compiled and stdout+stderr+exit status compared with `*.expected`. |
+| `tests/fuzz.py` (memory) | The generator also emits local arrays (indices kept in bounds), pointers to locals, struct locals and copies, globals (reset by the harness before each call) and calls to earlier functions; the interpreter models memory as persistent states, stack frames per call and static data read back from the dot output. |
 | `tests/fuzz.py` | Differential fuzzer vs. the system C compiler (`make fuzz`): random functions with all integer types and double, casts, every operator, if/loops/switch/break/continue; GCC runs them, the xcc graph is executed by an interpreter in the script (control flow, Phis), results must match. A reference evaluator skips argument sets with C undefined behaviour. |
 | `Makefile`, `config.mk` | Build. Compiler and flags live in `config.mk`. |
 
@@ -169,6 +175,46 @@ make clean
 - Adding a node kind: add to `enum ir_op`, decide if it is `gvn_eligible`,
   write a `build_*`/constructor (with folding/rules where applicable), add a
   case to `ir_dump_dot()`, unit tests, and extend the fuzzer.
+
+## Memory model (read before touching loads, stores or aliasing)
+
+- Memory is a value of type `IRT_MEM`, threaded through the graph: Start's
+  `Proj 0` is the initial state; `Store`, `Copy`, `Clear` and `Call` (via
+  `Proj 1`) produce new states; `Load` reads one; `Return` takes the final
+  one; merges get memory Phis. In the parser it is one more binding
+  (`p->mem`, pinned, part of every snapshot; `set_mem()`).
+- Loads, stores and calls keep a control input so a later scheduler can't
+  hoist them above their guards. Volatile loads are `VLoad` tuples in the
+  memory chain (never removed); volatile stores carry `IRF_VOLATILE`.
+- Addresses are i64 values. `decompose()` gives base + offset: objects are
+  `Slot` (stack) and `Global`; `object + variable` keeps the object with an
+  unknown offset. `may_alias()`: distinct objects never alias; the same
+  object aliases if exact offsets overlap (or any offset is unknown); a
+  *foreign* pointer (Param, Load result, call result, constant) can't reach a
+  *private* slot (one whose address never escaped). Anything else (Phis,
+  arbitrary arithmetic) may alias everything.
+- **Escapes** (`ir_escape()`) must be recorded whenever an address leaves the
+  direct accesses: stored to memory, passed to a call, returned, converted to
+  an integer, copied into a struct. Missing one is a miscompile.
+- Peepholes in `ir_load`/`ir_store`: store-to-load forwarding, bypassing
+  non-aliasing stores/copies/clears, calls (for private slots) and volatile
+  loads; zeroed memory reads as 0; storing back a just-loaded value is a no-op.
+  `ir_optimize_memory()` (end of function): dead overwritten stores and
+  write-only private slots.
+- Parser: only variables whose address is taken (prescan of `&name` in the
+  body, `scan_address_taken`), aggregates and volatile locals live in memory
+  (`entity.in_memory`, `entity.addr` = slot or `entity.global`). Lvalues are
+  lazy (`V_LVAL` + `value.addr`): `rvalue()` loads/decays at exactly the
+  points C converts lvalues; `sizeof`, `&`, `++`/`--` and assignment targets
+  use the unconverted value. Struct values are represented by their address;
+  struct arguments are passed as the address of a copy, struct results through
+  a hidden first parameter (`p->sret`).
+- Static storage (`p->globals`, `p->symbols` for the IR's names): functions,
+  objects, string literals (`.str.N`). Initializers are collected as items
+  (`init_list`) and emitted as stores after a `Clear` (locals) or as bytes and
+  relocations (static data, `emit_static_init`, constants only).
+- Constant results from constructors are always turned back into immediates
+  (`from_node`): a shared constant node may be deleted by its other users.
 
 ## Lexer / parser notes
 

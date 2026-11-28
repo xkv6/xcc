@@ -8,17 +8,23 @@ subgraph cluster_0 {
 label="f";
 f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f0_2 -> f0_3 [color=red]
-f0_3 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_2 -> f0_4 [color=red]
+f0_3 [shape=rect style=rounded label="Proj 0:mem"]
 f0_3 -> f0_1 [color=red]
+f0_4 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_4 -> f0_1 [color=red]
+f0_4 -> f0_3 [color=blue]
 }
 subgraph cluster_1 {
 label="g";
 f1_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f1_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f1_2 -> f1_3 [color=red]
-f1_3 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f1_2 -> f1_4 [color=red]
+f1_3 [shape=rect style=rounded label="Proj 0:mem"]
 f1_3 -> f1_1 [color=red]
+f1_4 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f1_4 -> f1_1 [color=red]
+f1_4 -> f1_3 [color=blue]
 }
 }
 exit: 0

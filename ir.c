@@ -70,6 +70,15 @@ static const struct {
 	[NODE_FPTOUI] = { "fptoui", OP_GVN | OP_UNARY },
 	[NODE_FPEXT] = { "fpext", OP_GVN | OP_UNARY },
 	[NODE_FPTRUNC] = { "fptrunc", OP_GVN | OP_UNARY },
+	[NODE_PROJ] = { "Proj", OP_GVN },
+	[NODE_SLOT] = { "Slot", OP_GVN },
+	[NODE_GLOBAL] = { "Global", OP_GVN },
+	[NODE_LOAD] = { "Load", 0 },
+	[NODE_VLOAD] = { "Load volatile", 0 },
+	[NODE_STORE] = { "Store", 0 },
+	[NODE_COPY] = { "Copy", 0 },
+	[NODE_CLEAR] = { "Clear", 0 },
+	[NODE_CALL] = { "Call", 0 },
 };
 
 const char *ir_op_name(enum ir_op op)
@@ -92,6 +101,12 @@ void ir_init(struct ir *ir)
 	ir->garbagecap = 0;
 	ir->on_subsume = NULL;
 	ir->on_subsume_ctx = NULL;
+	ir->slotcap = 16;
+	ir->slots = xmalloc(ir->slotcap * sizeof(*ir->slots));
+	ir->symbols = NULL;
+	ir->marks = NULL;
+	ir->markcap = 0;
+	ir->epoch = 0;
 	ir_reset(ir);
 }
 
@@ -108,6 +123,7 @@ void ir_reset(struct ir *ir)
 	ir->gvn_used = 0;
 	ir->ngarbage = 0;
 	ir->idealizing = IR_NONE;
+	ir->nslots = 0;
 }
 
 void ir_free(struct ir *ir)
@@ -117,6 +133,8 @@ void ir_free(struct ir *ir)
 	free(ir->ins);
 	free(ir->gvn);
 	free(ir->garbage);
+	free(ir->slots);
+	free(ir->marks);
 	ir->nodes = NULL;
 	ir->uses = NULL;
 	ir->ins = NULL;
@@ -569,8 +587,8 @@ static void kill(struct ir *ir, ir_ref r, ir_ref protect)
 	u32 off = n->u.ext.off;
 	ir_ref inline_in[IR_MAX_INPUTS];
 	memcpy(inline_in, n->u.in, sizeof(inline_in));
-	/* Param/CProj keep a non-edge payload in in[1]: only in[0] is an edge. */
-	if (n->op == NODE_PARAM || n->op == NODE_CPROJ)
+	/* Param/CProj/Proj keep a non-edge payload in in[1]: only in[0] is an edge. */
+	if (n->op == NODE_PARAM || n->op == NODE_CPROJ || n->op == NODE_PROJ)
 		nin = 1;
 
 	n->op = NODE_DEAD;
@@ -1002,14 +1020,388 @@ ir_ref ir_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b)
 /* Control flow                                                     */
 /* ---------------------------------------------------------------- */
 
-ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref value)
+/* A node with `n` out-of-line inputs. */
+static ir_ref ext_node(struct ir *ir, enum ir_op op, struct ctype t, u32 n, const ir_ref *ins)
 {
-	ir_ref r = node_new(ir, NODE_RETURN, value ? 2 : 1, type_ctrl);
-	set_input(ir, r, 0, ctrl);
-	if (value)
-		set_input(ir, r, 1, value);
+	ir_ref r = node_new(ir, op, 0, t);
+	ext_alloc(ir, r, n);
+	for (u32 i = 0; i < n; i++)
+		add_input(ir, r, ins[i]);
+	return r;
+}
+
+ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref value)
+{
+	ir_ref ins[3] = { ctrl, mem, value };
+	ir_ref r = ext_node(ir, NODE_RETURN, type_ctrl, value ? 3 : 2, ins);
 	add_input(ir, ir->stop, r);
 	return r;
+}
+
+/* ---------------------------------------------------------------- */
+/* Memory                                                           */
+/* ---------------------------------------------------------------- */
+
+ir_ref ir_proj(struct ir *ir, ir_ref tuple, u32 index, struct ctype t)
+{
+	u64 payload = (u64)tuple | ((u64)index << 32);
+	ir_ref r = gvn_lookup(ir, NODE_PROJ, t, payload);
+	if (r)
+		return r;
+	r = node_new(ir, NODE_PROJ, 1, t);
+	set_input(ir, r, 0, tuple);
+	ir->nodes[r].u.in[1] = index;
+	gvn_insert(ir, r);
+	return r;
+}
+
+ir_ref ir_initial_memory(struct ir *ir)
+{
+	return ir_proj(ir, ir->start, 0, IR_MEM);
+}
+
+ir_ref ir_slot(struct ir *ir, u32 size, u32 align)
+{
+	if (ir->nslots == ir->slotcap) {
+		ir->slotcap *= 2;
+		ir->slots = xrealloc(ir->slots, ir->slotcap * sizeof(*ir->slots));
+	}
+	u32 index = ir->nslots++;
+	ir->slots[index] = (struct ir_slot) { size, align, false };
+	ir_ref r = node_new(ir, NODE_SLOT, 0, IR_I64);
+	ir->nodes[r].u.value = index;
+	gvn_insert(ir, r);
+	return r;
+}
+
+ir_ref ir_global(struct ir *ir, u32 symbol)
+{
+	ir_ref r = gvn_lookup(ir, NODE_GLOBAL, IR_I64, symbol);
+	if (r)
+		return r;
+	r = node_new(ir, NODE_GLOBAL, 0, IR_I64);
+	ir->nodes[r].u.value = symbol;
+	gvn_insert(ir, r);
+	return r;
+}
+
+/*
+ * An address as base + offset. Constant offsets fold into ADD with the
+ * constant on the right; `object + variable` keeps the object as its base
+ * with an unknown offset.
+ */
+struct base_offset {
+	ir_ref base;
+	i64 offset;
+	bool known;  /* the offset is exact */
+};
+
+static bool is_object(const struct ir *ir, ir_ref r);
+
+static struct base_offset decompose(const struct ir *ir, ir_ref a)
+{
+	i64 offset = 0;
+	bool known = true;
+	for (u32 depth = 0; depth < 32; depth++) {
+		const struct ir_node *n = &ir->nodes[a];
+		if (n->op == NODE_ADD && ir_is_const(ir, ir_in(ir, a, 1))) {
+			offset += const_value(ir, ir_in(ir, a, 1));
+			a = ir_in(ir, a, 0);
+			continue;
+		}
+		if (n->op == NODE_ADD || n->op == NODE_SUB) {
+			/* pointer + index: whichever operand is based on an object */
+			struct base_offset l = decompose(ir, ir_in(ir, a, 0));
+			if (is_object(ir, l.base))
+				return (struct base_offset) { l.base, 0, false };
+			if (n->op == NODE_ADD) {
+				struct base_offset r = decompose(ir, ir_in(ir, a, 1));
+				if (is_object(ir, r.base))
+					return (struct base_offset) { r.base, 0, false };
+			}
+		}
+		break;
+	}
+	return (struct base_offset) { a, offset, known };
+}
+
+i32 ir_slot_of(const struct ir *ir, ir_ref addr)
+{
+	ir_ref b = decompose(ir, addr).base;
+	return ir->nodes[b].op == NODE_SLOT ? (i32)ir->nodes[b].u.value : -1;
+}
+
+static bool is_object(const struct ir *ir, ir_ref r)
+{
+	return ir->nodes[r].op == NODE_SLOT || ir->nodes[r].op == NODE_GLOBAL;
+}
+
+/* A stack object whose address never escaped: unknown pointers and callees can't reach it. */
+static bool is_private(const struct ir *ir, ir_ref r)
+{
+	return ir->nodes[r].op == NODE_SLOT && !ir->slots[ir->nodes[r].u.value].escaped;
+}
+
+/*
+ * A pointer that comes from outside the function's own address
+ * computations (a parameter, a loaded value, a call result, a constant):
+ * it can only point to escaped objects. Other bases (Phis, arbitrary
+ * arithmetic) might be derived from anything, private slots included.
+ */
+static bool is_foreign(const struct ir *ir, ir_ref r)
+{
+	u8 op = ir->nodes[r].op;
+	return op == NODE_PARAM || op == NODE_LOAD || op == NODE_CONST
+		|| (op == NODE_PROJ && ir->nodes[ir_in(ir, r, 0)].op != NODE_START);
+}
+
+/*
+ * Can the `asize` bytes at `a` overlap the `bsize` bytes at `b`?
+ * Distinct objects never overlap; accesses to one object overlap if their
+ * exact offsets do; a foreign pointer can't reach a private stack object.
+ */
+static bool may_alias(const struct ir *ir, ir_ref a, u32 asize, ir_ref b, u32 bsize)
+{
+	struct base_offset x = decompose(ir, a), y = decompose(ir, b);
+	if (x.base == y.base)
+		return !x.known || !y.known || (x.offset < y.offset + (i64)bsize && y.offset < x.offset + (i64)asize);
+	if (is_object(ir, x.base) && is_object(ir, y.base))
+		return false;
+	if ((is_private(ir, x.base) && is_foreign(ir, y.base)) || (is_private(ir, y.base) && is_foreign(ir, x.base)))
+		return false;
+	return true;
+}
+
+static u32 access_size(struct ctype t)
+{
+	return t.bits / 8;
+}
+
+ir_ref ir_load(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, struct ctype t)
+{
+	u32 size = access_size(t);
+
+	/* Walk up the memory chain past stores that cannot affect this load. */
+	for (u32 steps = 0; steps < 64; steps++) {
+		const struct ir_node *m = &ir->nodes[mem];
+		if (m->op == NODE_STORE && !(m->flags & IRF_VOLATILE)) {
+			ir_ref sa = ir_in(ir, mem, 2), sv = ir_in(ir, mem, 3);
+			if (sa == addr && ctype_eq(ir_type(ir, sv), t))
+				return sv; /* store-to-load forwarding */
+			if (may_alias(ir, addr, size, sa, access_size(ir_type(ir, sv))))
+				break;
+			mem = ir_in(ir, mem, 1);
+		} else if (m->op == NODE_CLEAR || m->op == NODE_COPY) {
+			ir_ref dst = ir_in(ir, mem, 2);
+			u32 dsize = (u32)const_value(ir, ir_in(ir, mem, m->op == NODE_COPY ? 4 : 3));
+			struct base_offset x = decompose(ir, addr), d = decompose(ir, dst);
+			if (m->op == NODE_CLEAR && x.base == d.base && x.known && d.known && x.offset >= d.offset
+					&& x.offset + size <= d.offset + dsize)
+				return ir_const(ir, t, 0); /* reading zeroed memory (0.0 is all zero bits) */
+			if (may_alias(ir, addr, size, dst, dsize))
+				break;
+			mem = ir_in(ir, mem, 1);
+		} else if (m->op == NODE_PROJ && ir->nodes[ir_in(ir, mem, 0)].op == NODE_CALL
+				&& is_private(ir, decompose(ir, addr).base)) {
+			mem = ir_in(ir, ir_in(ir, mem, 0), 1); /* calls can't touch private stack objects */
+		} else if (m->op == NODE_PROJ && ir->nodes[ir_in(ir, mem, 0)].op == NODE_VLOAD) {
+			mem = ir_in(ir, ir_in(ir, mem, 0), 1); /* a volatile load writes nothing */
+		} else {
+			break;
+		}
+	}
+
+	ir_ref ins[3] = { ctrl, mem, addr };
+	return ext_node(ir, NODE_LOAD, t, 3, ins);
+}
+
+ir_ref ir_load_volatile(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, struct ctype t)
+{
+	ir_ref ins[3] = { ctrl, mem, addr };
+	ir_ref r = ext_node(ir, NODE_VLOAD, type_tuple, 3, ins);
+	(void)t;
+	return r;
+}
+
+ir_ref ir_store(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, ir_ref value, bool is_volatile)
+{
+	/* Storing back what was just loaded from the same place changes nothing. */
+	if (!is_volatile && ir->nodes[value].op == NODE_LOAD && ir_in(ir, value, 1) == mem && ir_in(ir, value, 2) == addr)
+		return mem;
+	ir_ref ins[4] = { ctrl, mem, addr, value };
+	ir_ref r = ext_node(ir, NODE_STORE, IR_MEM, 4, ins);
+	if (is_volatile)
+		ir->nodes[r].flags |= IRF_VOLATILE;
+	return r;
+}
+
+ir_ref ir_copy(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref dst, ir_ref src, u32 size)
+{
+	if (!size || dst == src)
+		return mem;
+	ir_ref ins[5] = { ctrl, mem, dst, src, ir_const(ir, IR_I64, size) };
+	return ext_node(ir, NODE_COPY, IR_MEM, 5, ins);
+}
+
+ir_ref ir_clear(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref dst, u32 size)
+{
+	if (!size)
+		return mem;
+	ir_ref ins[4] = { ctrl, mem, dst, ir_const(ir, IR_I64, size) };
+	return ext_node(ir, NODE_CLEAR, IR_MEM, 4, ins);
+}
+
+ir_ref ir_call(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref callee, u32 nargs, const ir_ref *args)
+{
+	ir_ref r = node_new(ir, NODE_CALL, 0, type_tuple);
+	ext_alloc(ir, r, 3 + nargs);
+	add_input(ir, r, ctrl);
+	add_input(ir, r, mem);
+	add_input(ir, r, callee);
+	for (u32 i = 0; i < nargs; i++)
+		add_input(ir, r, args[i]);
+	return r;
+}
+
+void ir_escape(struct ir *ir, ir_ref addr)
+{
+	if (ir->markcap < ir->count) {
+		free(ir->marks);
+		ir->markcap = ir->cap;
+		ir->marks = xcalloc(ir->markcap, sizeof(*ir->marks));
+		ir->epoch = 0;
+	}
+	ir->epoch += 1;
+
+	ir_ref stack[64];
+	ir_ref *st = stack;
+	u32 sp = 0, cap = 64;
+	st[sp++] = addr;
+	while (sp) {
+		ir_ref r = st[--sp];
+		if (!r || ir->marks[r] == ir->epoch)
+			continue;
+		ir->marks[r] = ir->epoch;
+		const struct ir_node *n = &ir->nodes[r];
+		u32 from = 0, to = 0;
+		if (n->op == NODE_SLOT) {
+			ir->slots[n->u.value].escaped = true;
+		} else if (n->op == NODE_ADD || n->op == NODE_SUB) {
+			to = 2; /* pointer arithmetic: the pointer is one of the operands */
+		} else if (n->op == NODE_PHI) {
+			from = 1;
+			to = n->nin;
+		}
+		for (u32 i = from; i < to; i++) {
+			if (sp == cap) {
+				cap *= 2;
+				if (st == stack) {
+					st = xmalloc(cap * sizeof(*st));
+					memcpy(st, stack, sizeof(stack));
+				} else {
+					st = xrealloc(st, cap * sizeof(*st));
+				}
+			}
+			st[sp++] = ir_in(ir, r, i);
+		}
+	}
+	if (st != stack)
+		free(st);
+}
+
+/* Is every use of the address `a` (and addresses derived from it by adding constants) a write? */
+static bool only_written(const struct ir *ir, ir_ref a, u32 depth)
+{
+	const struct ir_node *n = &ir->nodes[a];
+	if (depth > 16)
+		return false;
+	for (u32 k = 0; k < n->nout; k++) {
+		ir_ref u = ir->uses[n->outoff + k];
+		if (!u)
+			return false; /* pinned by someone */
+		const struct ir_node *un = &ir->nodes[u];
+		if (un->op == NODE_ADD && ir_is_const(ir, ir_in(ir, u, 1)) && ir_in(ir, u, 0) == a) {
+			if (!only_written(ir, u, depth + 1))
+				return false;
+		} else if (un->op == NODE_STORE && !(un->flags & IRF_VOLATILE)) {
+			if (ir_in(ir, u, 3) == a || ir_in(ir, u, 2) != a)
+				return false; /* the address itself is stored somewhere */
+		} else if (un->op == NODE_CLEAR || (un->op == NODE_COPY && ir_in(ir, u, 3) != a)) {
+			if (ir_in(ir, u, 2) != a)
+				return false;
+		} else {
+			return false; /* read, compared, passed, ... */
+		}
+	}
+	return true;
+}
+
+/* Bypass and delete the writes to `a` (see only_written()). */
+static void delete_writes(struct ir *ir, ir_ref a)
+{
+	for (u32 k = ir->nodes[a].nout; k-- > 0;) {
+		if (k >= ir->nodes[a].nout)
+			continue;
+		ir_ref u = ir->uses[ir->nodes[a].outoff + k];
+		u8 op = ir->nodes[u].op;
+		if (op == NODE_ADD) {
+			delete_writes(ir, u);
+			continue;
+		}
+		/* The memory after the write is the memory before it. */
+		ir_ref before = ir_in(ir, u, 1);
+		while (ir->nodes[u].nout) {
+			struct ir_node *w = &ir->nodes[u];
+			ir_ref user = ir->uses[w->outoff + w->nout - 1];
+			if (!user) {
+				remove_use(ir, u, IR_NONE);
+				add_use(ir, before, IR_NONE);
+				continue;
+			}
+			for (u32 i = 0; i < ir->nodes[user].nin; i++)
+				if (ir_in(ir, user, i) == u)
+					set_input(ir, user, i, before);
+		}
+		kill(ir, u, IR_NONE);
+		k = ir->nodes[a].nout;
+	}
+}
+
+void ir_optimize_memory(struct ir *ir)
+{
+	/*
+	 * Write-only stack objects: a slot that never escaped and is never
+	 * read is dead, and so is every store to it.
+	 */
+	for (ir_ref r = 1; r < ir->count; r++) {
+		const struct ir_node *n = &ir->nodes[r];
+		if (n->op == NODE_SLOT && !ir->slots[n->u.value].escaped && n->nout && only_written(ir, r, 0))
+			delete_writes(ir, r);
+	}
+
+	/*
+	 * Dead stores: a store whose memory is used only by another store to
+	 * the same location (of the same size) is overwritten before anything
+	 * can observe it.
+	 */
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (ir_ref r = 1; r < ir->count; r++) {
+			const struct ir_node *n = &ir->nodes[r];
+			if (n->op != NODE_STORE || (n->flags & IRF_VOLATILE) || n->nout != 1)
+				continue;
+			ir_ref u = ir->uses[n->outoff];
+			const struct ir_node *un = &ir->nodes[u];
+			if (!u || un->op != NODE_STORE || (un->flags & IRF_VOLATILE) || ir_in(ir, u, 1) != r
+					|| ir_in(ir, u, 2) != ir_in(ir, r, 2)
+					|| access_size(ir_type(ir, ir_in(ir, u, 3))) != access_size(ir_type(ir, ir_in(ir, r, 3))))
+				continue;
+			set_input(ir, u, 1, ir_in(ir, r, 1));
+			kill(ir, r, IR_NONE);
+			changed = true;
+		}
+	}
 }
 
 ir_ref ir_if(struct ir *ir, ir_ref ctrl, ir_ref cond)
@@ -1131,7 +1523,7 @@ static void destroy(struct ir *ir, ir_ref r)
 	struct ir_node *n = &ir->nodes[r];
 	if (gvn_eligible(n->op))
 		gvn_remove(ir, r);
-	u32 nin = n->op == NODE_PARAM || n->op == NODE_CPROJ ? 1 : n->nin;
+	u32 nin = n->op == NODE_PARAM || n->op == NODE_CPROJ || n->op == NODE_PROJ ? 1 : n->nin;
 	for (u32 i = 0; i < nin; i++) {
 		ir_ref in = ir_in(ir, r, i);
 		if (in) {
@@ -1453,9 +1845,10 @@ static void w_type(struct writer *w, struct ctype t)
 		w_lit(w, ":i");
 	else if (t.kind == IRT_FLOAT)
 		w_lit(w, ":f");
-	else
-		return;
-	w_u32(w, t.bits);
+	else if (t.kind == IRT_MEM)
+		w_lit(w, ":mem");
+	if (t.kind == IRT_INT || t.kind == IRT_FLOAT)
+		w_u32(w, t.bits);
 }
 
 void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
@@ -1501,6 +1894,36 @@ void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
 			w_u32(&w, n->u.in[1]);
 			nin = 1;
 			break;
+		case NODE_PROJ:
+			w_lit(&w, " [shape=rect style=rounded label=\"Proj ");
+			w_u32(&w, n->u.in[1]);
+			nin = 1;
+			break;
+		case NODE_SLOT:
+			w_lit(&w, " [shape=rect style=rounded label=\"Slot ");
+			w_u32(&w, (u32)n->u.value);
+			w_lit(&w, " [");
+			w_u32(&w, ir->slots[n->u.value].size);
+			w_lit(&w, "]");
+			break;
+		case NODE_GLOBAL:
+			w_lit(&w, " [shape=rect style=rounded label=\"&");
+			if (ir->symbols)
+				w_mem(&w, ir->symbols[n->u.value].name, ir->symbols[n->u.value].length);
+			else
+				w_u32(&w, (u32)n->u.value);
+			break;
+		case NODE_LOAD:
+		case NODE_VLOAD:
+		case NODE_STORE:
+		case NODE_COPY:
+		case NODE_CLEAR:
+		case NODE_CALL:
+			w_lit(&w, " [shape=rect style=filled fillcolor=lightblue label=\"");
+			w_str(&w, ops[n->op].name);
+			if (n->flags & IRF_VOLATILE)
+				w_lit(&w, " volatile");
+			break;
 		case NODE_CONST:
 			w_lit(&w, " [shape=rect style=rounded label=\"#");
 			if (n->type.kind == IRT_FLOAT) {
@@ -1525,10 +1948,12 @@ void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
 			w_node(&w, r);
 			w_lit(&w, " -> ");
 			w_node(&w, in);
-			/* Edges to control nodes are drawn red. */
+			/* Edges to control nodes are drawn red, to memory states blue. */
 			u8 k = ir->nodes[in].type.kind;
 			if (k == IRT_CTRL || k == IRT_TUPLE)
 				w_lit(&w, " [color=red]\n");
+			else if (k == IRT_MEM)
+				w_lit(&w, " [color=blue]\n");
 			else
 				w_lit(&w, "\n");
 		}

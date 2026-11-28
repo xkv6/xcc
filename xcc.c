@@ -46,20 +46,50 @@ static char *read_file(const char *path, u32 *size)
 struct dot_output {
 	FILE *out;
 	u32 functions;
+	u32 globals;
+	bool started;
 };
+
+static void dot_start(struct dot_output *d)
+{
+	if (!d->started)
+		fputs("digraph D {\nbgcolor=\"white\";\nsplines=polyline;\nrankdir=BT;\n"
+		      "ordering=\"in\";\nconcentrate=\"true\";\n", d->out);
+	d->started = true;
+}
 
 static void emit_function(void *ctx, const struct ir *ir, const char *name, u32 name_length)
 {
 	struct dot_output *d = ctx;
-
-	if (d->functions == 0)
-		fputs("digraph D {\nbgcolor=\"white\";\nsplines=polyline;\nrankdir=BT;\n"
-		      "ordering=\"in\";\nconcentrate=\"true\";\n", d->out);
-
+	dot_start(d);
 	fprintf(d->out, "subgraph cluster_%" PRIu32 " {\nlabel=\"%.*s\";\n", d->functions, (int)name_length, name);
 	ir_dump_dot(ir, d->out, d->functions);
 	fputs("}\n", d->out);
 	d->functions += 1;
+}
+
+/* Static data: one node per object, with its bytes and relocations. */
+static void emit_global(void *ctx, const char *name, u32 name_length, u32 size, u32 align,
+			const u8 *data, const struct global_reloc *relocs, u32 nrelocs, bool is_static)
+{
+	struct dot_output *d = ctx;
+	dot_start(d);
+	fprintf(d->out, "g%" PRIu32 " [shape=note label=\"%s%.*s: %" PRIu32 " bytes, align %" PRIu32,
+		d->globals, is_static ? "static " : "", (int)name_length, name, size, align);
+	if (data) {
+		fputs("\\n", d->out);
+		for (u32 i = 0; i < size && i < 64; i++)
+			fprintf(d->out, "%02x%s", data[i], i + 1 < size ? " " : "");
+		if (size > 64)
+			fputs("...", d->out);
+	} else {
+		fputs("\\nzero", d->out);
+	}
+	for (u32 i = 0; i < nrelocs; i++)
+		fprintf(d->out, "\\n+%" PRIu32 ": &%.*s%+" PRId64, relocs[i].offset, (int)relocs[i].symbol_length,
+			relocs[i].symbol, relocs[i].addend);
+	fputs("\"]\n", d->out);
+	d->globals += 1;
 }
 
 static void usage(FILE *out)
@@ -116,9 +146,9 @@ int main(int argc, char **argv)
 	struct diag d;
 	diag_init(&d, path, source, size);
 
-	struct dot_output dot = { .out = stdout, .functions = 0 };
-	bool ok = parse_translation_unit(source, size, &d, &opt, emit_function, &dot);
-	if (dot.functions)
+	struct dot_output dot = { .out = stdout };
+	bool ok = parse_translation_unit(source, size, &d, &opt, emit_function, emit_global, &dot);
+	if (dot.started)
 		fputs("}\n", stdout);
 
 	free(source);

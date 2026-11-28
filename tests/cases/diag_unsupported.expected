@@ -1,13 +1,4 @@
-tests/cases/diag_unsupported.c:1:1: error: struct types are not supported yet
-    1 | struct s { int x; };
-      | ^~~~~~
-tests/cases/diag_unsupported.c:2:5: error: global variables are not supported yet
-    2 | int g;
-      |     ^
-tests/cases/diag_unsupported.c:3:11: error: pointer types are not supported yet
-    3 | int f(int *p)
-      |           ^
-tests/cases/diag_unsupported.c:5:9: error: string literals are not supported yet
+tests/cases/diag_unsupported.c:5:9: error: incompatible pointer to integer conversion returning 'char *' from a function with result type 'int'
     5 | 	return "str";
       | 	       ^~~~~
 exit: 1

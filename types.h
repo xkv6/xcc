@@ -36,6 +36,10 @@ enum type_kind {
 	TY_BUILTIN_COUNT,
 	TY_ENUM = TY_BUILTIN_COUNT,
 	TY_FUNCTION,
+	TY_POINTER,
+	TY_ARRAY,
+	TY_STRUCT,
+	TY_UNION,
 };
 
 enum {
@@ -55,6 +59,15 @@ enum {
 	TC_INTEGER = 1, /* incl. _Bool, char and enums */
 	TC_FLOAT = 2,
 	TC_SIGNED = 4,
+	TC_POINTER = 8,
+};
+
+/* A struct or union member. */
+struct member {
+	u32 symbol;       /* interned name, or UINT32_MAX for an anonymous struct/union member */
+	u32 name_offset, name_length;
+	type_id type;
+	u32 offset;
 };
 
 struct type {
@@ -64,10 +77,13 @@ struct type {
 	u32 size;
 	u32 align;
 	type_id unqual;   /* the unqualified version (itself if unqualified) */
-	type_id base;     /* function: return type; enum: underlying integer type */
+	type_id base;     /* function: return type; enum: underlying type; pointer: pointee; array: element */
 	u32 nparams;      /* function */
 	u32 params;       /* function: index of the parameter types in `types.params` */
-	u32 name_offset;  /* enum: tag name in the source (length 0 if anonymous) */
+	u32 count;        /* array: number of elements (0 and !TF_COMPLETE if unknown) */
+	u32 members;      /* struct/union: index of the first member in `types.members` */
+	u32 nmembers;
+	u32 name_offset;  /* enum/struct/union: tag name in the source (length 0 if anonymous) */
 	u32 name_length;
 	/* Cached properties (same for all qualified versions of a type): */
 	u8 cls;           /* TC_* */
@@ -82,6 +98,8 @@ struct types {
 	u32 nparams, paramcap;
 	u32 *table; /* interning hash table: id + 1, 0 = empty */
 	u32 table_cap;
+	struct member *members;
+	u32 nmembers, membercap;
 	const char *source; /* for enum tag names */
 };
 
@@ -106,6 +124,17 @@ static inline type_id type_unqualified(const struct types *ts, type_id id)
 type_id type_function(struct types *ts, type_id ret, u32 nparams, const type_id *params, u8 flags);
 type_id type_enum(struct types *ts, u32 name_offset, u32 name_length);
 void type_enum_complete(struct types *ts, type_id e, type_id underlying);
+type_id type_pointer(struct types *ts, type_id pointee);
+/* `count` is ignored when !complete (`int a[]`). */
+type_id type_array(struct types *ts, type_id element, u32 count, bool complete);
+type_id type_struct(struct types *ts, bool is_union, u32 name_offset, u32 name_length);
+/* Lay out the members (offsets are computed here). False if the type is too large. */
+bool type_struct_complete(struct types *ts, type_id s, const struct member *members, u32 n);
+/*
+ * Find member `symbol` of struct/union `s` (searching anonymous members too).
+ * Returns the member, with its total byte offset in *offset, or NULL.
+ */
+const struct member *type_member(const struct types *ts, type_id s, u32 symbol, u32 *offset);
 
 static inline bool type_is_integer(const struct types *ts, type_id id)
 {
@@ -122,9 +151,30 @@ static inline bool type_is_arith(const struct types *ts, type_id id)
 	return ts->t[id].cls & (TC_INTEGER | TC_FLOAT);
 }
 
+static inline bool type_is_pointer(const struct types *ts, type_id id)
+{
+	return ts->t[id].cls & TC_POINTER;
+}
+
 static inline bool type_is_scalar(const struct types *ts, type_id id)
 {
-	return type_is_arith(ts, id);
+	return ts->t[id].cls & (TC_INTEGER | TC_FLOAT | TC_POINTER);
+}
+
+static inline bool type_is_record(const struct types *ts, type_id id)
+{
+	return ts->t[id].kind == TY_STRUCT || ts->t[id].kind == TY_UNION;
+}
+
+static inline bool type_is_array(const struct types *ts, type_id id)
+{
+	return ts->t[id].kind == TY_ARRAY;
+}
+
+/* Pointee of a pointer, element of an array. */
+static inline type_id type_base(const struct types *ts, type_id id)
+{
+	return ts->t[id].base;
 }
 
 /* Integer types only. */
@@ -155,7 +205,13 @@ static inline struct ctype type_ir(const struct types *ts, type_id id)
 	return ts->t[id].ir;
 }
 
-/* Human-readable spelling for diagnostics, e.g. "const unsigned long". */
+/* Whether `t` is void, possibly qualified. */
+static inline bool type_is_void(const struct types *ts, type_id id)
+{
+	return ts->t[id].kind == TY_VOID;
+}
+
+/* Human-readable spelling for diagnostics, e.g. "const unsigned long", "int (*)[4]". */
 const char *type_name(const struct types *ts, type_id id, char *buf, usize size);
 
 #endif

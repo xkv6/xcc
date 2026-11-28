@@ -1,0 +1,62 @@
+tests/cases/mem_volatile.c:7:2: warning: expression result unused
+    7 | 	reg;          /* a read that stays */
+      | 	^~~
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+subgraph cluster_0 {
+label="f";
+f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_18 [color=red]
+f0_3 [shape=rect style=rounded label="Proj 0:mem"]
+f0_3 -> f0_1 [color=red]
+f0_4 [shape=rect style=rounded label="&reg:i64"]
+f0_5 [shape=rect style=rounded label="#1:i32"]
+f0_6 [shape=rect style=filled fillcolor=lightblue label="Store volatile:mem"]
+f0_6 -> f0_1 [color=red]
+f0_6 -> f0_3 [color=blue]
+f0_6 -> f0_4
+f0_6 -> f0_5
+f0_7 [shape=rect style=rounded label="#2:i32"]
+f0_8 [shape=rect style=filled fillcolor=lightblue label="Store volatile:mem"]
+f0_8 -> f0_1 [color=red]
+f0_8 -> f0_6 [color=blue]
+f0_8 -> f0_4
+f0_8 -> f0_7
+f0_9 [shape=rect style=filled fillcolor=lightblue label="Load volatile"]
+f0_9 -> f0_1 [color=red]
+f0_9 -> f0_8 [color=blue]
+f0_9 -> f0_4
+f0_10 [shape=rect style=rounded label="Proj 0:mem"]
+f0_10 -> f0_9 [color=red]
+f0_11 [shape=rect style=filled fillcolor=lightblue label="Load volatile"]
+f0_11 -> f0_1 [color=red]
+f0_11 -> f0_10 [color=blue]
+f0_11 -> f0_4
+f0_12 [shape=rect style=rounded label="Proj 0:mem"]
+f0_12 -> f0_11 [color=red]
+f0_13 [shape=rect style=rounded label="Proj 1:i32"]
+f0_13 -> f0_11 [color=red]
+f0_14 [shape=rect style=filled fillcolor=lightblue label="Load volatile"]
+f0_14 -> f0_1 [color=red]
+f0_14 -> f0_12 [color=blue]
+f0_14 -> f0_4
+f0_15 [shape=rect style=rounded label="Proj 0:mem"]
+f0_15 -> f0_14 [color=red]
+f0_16 [shape=rect style=rounded label="Proj 1:i32"]
+f0_16 -> f0_14 [color=red]
+f0_17 [shape=rect style=rounded label="+:i32"]
+f0_17 -> f0_13
+f0_17 -> f0_16
+f0_18 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_18 -> f0_1 [color=red]
+f0_18 -> f0_15 [color=blue]
+f0_18 -> f0_17
+}
+g0 [shape=note label="reg: 4 bytes, align 4\nzero"]
+}
+exit: 0

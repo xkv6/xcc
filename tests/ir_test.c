@@ -52,7 +52,7 @@ static bool is_node(ir_ref r, u8 o, ir_ref a, ir_ref b)
 /* Anchor a result with a Return and check that nothing else is alive. */
 static void expect_live_at(int line, ir_ref result, u32 expected)
 {
-	ir_return(&ir, start, result);
+	ir_return(&ir, start, ir_initial_memory(&ir), result);
 	CHECK(ir.live == expected);
 	if (ir.live != expected)
 		fprintf(stderr, "  line %d: live = %" PRIu32 ", expected %" PRIu32 "\n", line, ir.live, expected);
@@ -68,8 +68,8 @@ static ir_ref mul(ir_ref a, ir_ref b) { return ir_binary(&ir, NODE_MUL, a, b); }
 static ir_ref dvd(ir_ref a, ir_ref b) { return ir_binary(&ir, NODE_SDIV, a, b); }
 static ir_ref neg(ir_ref a) { return ir_unary(&ir, NODE_NEG, IR_I64, a); }
 
-/* Start, Stop, x, y and Return are always alive. */
-#define BASE 5
+/* Start, Stop, initial memory, x, y and Return are always alive. */
+#define BASE 6
 
 static void test_gvn(void)
 {
@@ -362,7 +362,7 @@ static void test_fuzz(void)
 		ast_used = 0;
 		ir_ref result;
 		struct ast *tree = gen(1 + (int)(next_random() % 6), &result);
-		ir_return(&ir, start, result);
+		ir_return(&ir, start, ir_initial_memory(&ir), result);
 
 		/* No leaks: everything alive is reachable from Stop (params are pinned). */
 		memset(seen, 0, ir.count);
@@ -401,6 +401,86 @@ static void test_fuzz(void)
 		fprintf(stderr, "  fuzz: %d leaks, %d mismatches out of %d evaluations\n", leaks, mismatches, compared);
 }
 
+static void test_memory(void)
+{
+	ir_ref m0, s1, s2, r;
+
+	setup();
+	m0 = ir_initial_memory(&ir);
+	s1 = ir_slot(&ir, 8, 4);
+	ir_keep(&ir, s1);
+	ir_ref a0 = s1, a4 = ir_binary(&ir, NODE_ADD, s1, ir_const(&ir, IR_I64, 4));
+	ir_keep(&ir, a4);
+	ir_ref m1 = ir_store(&ir, start, m0, a0, ir_const(&ir, IR_I32, 11), false);
+	ir_ref m2 = ir_store(&ir, start, m1, a4, ir_const(&ir, IR_I32, 22), false);
+	ir_keep(&ir, m2);
+	/* Forwarding: through a store to a disjoint offset of the same slot. */
+	r = ir_load(&ir, start, m2, a0, IR_I32);
+	CHECK(r == ir_const(&ir, IR_I32, 11));
+	r = ir_load(&ir, start, m2, a4, IR_I32);
+	CHECK(r == ir_const(&ir, IR_I32, 22));
+	/* A variable index into the slot may alias either store: no bypass. */
+	ir_ref var = ir_binary(&ir, NODE_ADD, s1, x);
+	ir_keep(&ir, var);
+	r = ir_load(&ir, start, m2, var, IR_I32);
+	CHECK(op(r) == NODE_LOAD && ir_in(&ir, r, 1) == m2);
+	/* A foreign pointer (a parameter) cannot reach the private slot. */
+	r = ir_load(&ir, start, m2, y, IR_I32);
+	CHECK(op(r) == NODE_LOAD && ir_in(&ir, r, 1) == m0);
+	ir_free(&ir);
+
+	setup();
+	m0 = ir_initial_memory(&ir);
+	s1 = ir_slot(&ir, 4, 4);
+	s2 = ir_slot(&ir, 4, 4);
+	ir_keep(&ir, s1);
+	ir_keep(&ir, s2);
+	ir_ref g = ir_global(&ir, 0);
+	ir_keep(&ir, g);
+	m1 = ir_store(&ir, start, m0, s1, ir_const(&ir, IR_I32, 1), false);
+	m2 = ir_store(&ir, start, m1, g, ir_const(&ir, IR_I32, 2), false);
+	ir_keep(&ir, m2);
+	/* Distinct objects never alias. */
+	r = ir_load(&ir, start, m2, s1, IR_I32);
+	CHECK(r == ir_const(&ir, IR_I32, 1));
+	/* A call clobbers globals and escaped slots, not private ones. */
+	ir_ref call = ir_call(&ir, start, m2, ir_global(&ir, 1), 0, NULL);
+	ir_ref m3 = ir_proj(&ir, call, 1, IR_MEM);
+	ir_keep(&ir, m3);
+	r = ir_load(&ir, start, m3, s1, IR_I32);
+	CHECK(r == ir_const(&ir, IR_I32, 1));
+	r = ir_load(&ir, start, m3, g, IR_I32);
+	CHECK(op(r) == NODE_LOAD && ir_in(&ir, r, 1) == m3);
+	ir_escape(&ir, s2);
+	ir_ref m4 = ir_store(&ir, start, m3, s2, ir_const(&ir, IR_I32, 5), false);
+	ir_ref call2 = ir_call(&ir, start, m4, ir_global(&ir, 1), 0, NULL);
+	ir_ref m5 = ir_proj(&ir, call2, 1, IR_MEM);
+	r = ir_load(&ir, start, m5, s2, IR_I32);
+	CHECK(op(r) == NODE_LOAD && ir_in(&ir, r, 1) == m5);
+	/* Zeroed memory reads as zero; storing back a loaded value is a no-op. */
+	ir_ref m6 = ir_clear(&ir, start, m0, s1, 4);
+	ir_keep(&ir, m6);
+	CHECK(ir_load(&ir, start, m6, s1, IR_I32) == ir_const(&ir, IR_I32, 0));
+	ir_ref l = ir_load(&ir, start, m0, g, IR_I32);
+	CHECK(ir_store(&ir, start, m0, g, l, false) == m0);
+	ir_free(&ir);
+
+	setup();
+	/* Dead stores: overwritten, or into a write-only private slot. */
+	m0 = ir_initial_memory(&ir);
+	ir_ref gg = ir_global(&ir, 0);
+	m1 = ir_store(&ir, start, m0, gg, ir_const(&ir, IR_I64, 1), false); /* same size as x */
+	m2 = ir_store(&ir, start, m1, gg, x, false);
+	s1 = ir_slot(&ir, 4, 4);
+	ir_ref m3b = ir_store(&ir, start, m2, s1, y, false);
+	ir_return(&ir, start, m3b, x);
+	ir_optimize_memory(&ir);
+	CHECK(op(ir_in(&ir, ir_in(&ir, ir.stop, 0), 1)) == NODE_STORE);
+	CHECK(ir_in(&ir, ir_in(&ir, ir.stop, 0), 1) == m2);
+	CHECK(ir_in(&ir, m2, 1) == m0);
+	ir_free(&ir);
+}
+
 int main(void)
 {
 	test_gvn();
@@ -409,6 +489,7 @@ int main(void)
 	test_reassociation();
 	test_sharing_and_keep();
 	test_gvn_table_growth();
+	test_memory();
 	test_fuzz();
 
 	printf("ir_test: %d/%d checks passed\n", checks - failures, checks);

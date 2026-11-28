@@ -49,6 +49,7 @@ enum ir_type_kind {
 	IRT_TUPLE, /* Start, If: projected by Param/CProj */
 	IRT_INT,
 	IRT_FLOAT,
+	IRT_MEM,   /* a memory state */
 };
 
 struct ctype {
@@ -62,6 +63,8 @@ struct ctype {
 #define IR_I64 ((struct ctype) { IRT_INT, 64 })
 #define IR_F32 ((struct ctype) { IRT_FLOAT, 32 })
 #define IR_F64 ((struct ctype) { IRT_FLOAT, 64 })
+#define IR_MEM ((struct ctype) { IRT_MEM, 0 })
+#define IR_CTRL ((struct ctype) { IRT_CTRL, 0 })
 
 static inline bool ctype_eq(struct ctype a, struct ctype b)
 {
@@ -92,6 +95,16 @@ enum ir_op {
 	/* conversions */
 	NODE_TRUNC, NODE_SEXT, NODE_ZEXT,
 	NODE_SITOFP, NODE_UITOFP, NODE_FPTOSI, NODE_FPTOUI, NODE_FPEXT, NODE_FPTRUNC,
+	/* memory (addresses are i64 values) */
+	NODE_PROJ,    /* in[0] = Start/Call/VLoad; u.in[1] = index, not an edge */
+	NODE_SLOT,    /* address of stack object u.value (see ir->slots) */
+	NODE_GLOBAL,  /* address of global symbol u.value (see ir->symbols) */
+	NODE_LOAD,    /* ext: ctrl, mem, addr -> value */
+	NODE_VLOAD,   /* volatile load, ext: ctrl, mem, addr -> tuple (0: mem, 1: value) */
+	NODE_STORE,   /* ext: ctrl, mem, addr, value -> mem */
+	NODE_COPY,    /* ext: ctrl, mem, dst, src, size (a constant) -> mem */
+	NODE_CLEAR,   /* ext: ctrl, mem, dst, size (a constant) -> mem: zero bytes */
+	NODE_CALL,    /* ext: ctrl, mem, callee, args... -> tuple (0: ctrl, 1: mem, 2: result) */
 	NODE_COUNT,
 };
 
@@ -99,7 +112,20 @@ enum ir_op {
 #define IR_MAX_INPUTS 2
 
 enum {
-	IRF_EXT = 1, /* inputs live in ir->ins[u.ext.off ..] */
+	IRF_EXT = 1,      /* inputs live in ir->ins[u.ext.off ..] */
+	IRF_VOLATILE = 2, /* a volatile store: never removed or merged */
+};
+
+/* A stack object of the current function. */
+struct ir_slot {
+	u32 size, align;
+	bool escaped; /* its address may be known outside the direct accesses */
+};
+
+/* Global symbol names, for printing (owned by the front end). */
+struct ir_symbol {
+	const char *name;
+	u32 length;
 };
 
 struct ir_node {
@@ -141,6 +167,13 @@ struct ir {
 	u32 ngarbage, garbagecap;
 	/* Node being re-optimized in place by ir_subsume() (see value_node()). */
 	ir_ref idealizing;
+	/* Stack objects of the current function. */
+	struct ir_slot *slots;
+	u32 nslots, slotcap;
+	/* Global symbols (functions, variables, string literals) by index. */
+	const struct ir_symbol *symbols;
+	u32 *marks;       /* per-node scratch marks (ir_escape) */
+	u32 markcap, epoch;
 	/* Called by ir_subsume() before `old` is deleted, so that holders of
 	 * plain refs (the parser's variable bindings) can follow the move. */
 	void (*on_subsume)(void *ctx, ir_ref old, ir_ref replacement);
@@ -162,7 +195,9 @@ static inline struct ir_node *ir_node(const struct ir *ir, ir_ref r)
 static inline ir_ref ir_in(const struct ir *ir, ir_ref r, u32 i)
 {
 	const struct ir_node *n = &ir->nodes[r];
-	return n->flags & IRF_EXT ? ir->ins[n->u.ext.off + i] : n->u.in[i];
+	if (n->flags & IRF_EXT)
+		return ir->ins[n->u.ext.off + i];
+	return i < IR_MAX_INPUTS ? n->u.in[i] : IR_NONE;
 }
 
 static inline ir_ref ir_out(const struct ir *ir, ir_ref r, u32 i)
@@ -204,7 +239,29 @@ ir_ref ir_param(struct ir *ir, struct ctype t, u32 index);
 ir_ref ir_const(struct ir *ir, struct ctype t, i64 value);
 ir_ref ir_unary(struct ir *ir, enum ir_op op, struct ctype result, ir_ref a);
 ir_ref ir_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b);
-ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref value); /* value may be IR_NONE */
+ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref value); /* value may be IR_NONE */
+
+/* Memory. */
+ir_ref ir_initial_memory(struct ir *ir);
+ir_ref ir_proj(struct ir *ir, ir_ref tuple, u32 index, struct ctype t);
+ir_ref ir_slot(struct ir *ir, u32 size, u32 align);
+ir_ref ir_global(struct ir *ir, u32 symbol);
+/* A load of type `t`; returns the value (forwarded from a store when possible). */
+ir_ref ir_load(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, struct ctype t);
+/* A volatile load: returns the VLoad tuple (Proj 0: memory, Proj 1: value). */
+ir_ref ir_load_volatile(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, struct ctype t);
+/* Stores return the new memory state. */
+ir_ref ir_store(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, ir_ref value, bool is_volatile);
+ir_ref ir_copy(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref dst, ir_ref src, u32 size);
+ir_ref ir_clear(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref dst, u32 size);
+/* A call: returns the Call tuple (Proj 0: control, 1: memory, 2: result). */
+ir_ref ir_call(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref callee, u32 nargs, const ir_ref *args);
+/* The address `addr` (and anything it is derived from) becomes visible to unknown code. */
+void ir_escape(struct ir *ir, ir_ref addr);
+/* The stack object `addr` is based on, or -1. */
+i32 ir_slot_of(const struct ir *ir, ir_ref addr);
+/* Late memory optimizations (dead stores), run once the function is complete. */
+void ir_optimize_memory(struct ir *ir);
 
 ir_ref ir_if(struct ir *ir, ir_ref ctrl, ir_ref cond);
 ir_ref ir_cproj(struct ir *ir, ir_ref if_node, u32 index);  /* 0 = true, 1 = false */

@@ -31,10 +31,20 @@ static void classify(struct types *ts, type_id id)
 {
 	struct type *t = &ts->t[id];
 	enum type_kind k = t->kind == TY_ENUM ? (enum type_kind)ts->t[t->base].kind : (enum type_kind)t->kind;
-	u32 size = t->kind == TY_ENUM ? ts->t[t->base].size : builtins[k].size;
 
 	t->cls = 0;
 	t->ir = (struct ctype) { IRT_NONE, 0 };
+	if (t->kind == TY_POINTER) {
+		t->cls = TC_POINTER;
+		t->ir = (struct ctype) { IRT_INT, 64 };
+		t->promoted = t->unqual;
+		return;
+	}
+	if (t->kind == TY_ARRAY || t->kind == TY_STRUCT || t->kind == TY_UNION || t->kind == TY_FUNCTION) {
+		t->promoted = t->unqual;
+		return;
+	}
+	u32 size = t->kind == TY_ENUM ? ts->t[t->base].size : builtins[k].size;
 	if (k >= TY_BOOL && k <= TY_ULLONG) {
 		t->cls = TC_INTEGER;
 		if (k == TY_CHAR || k == TY_SCHAR || k == TY_SHORT || k == TY_INT || k == TY_LONG || k == TY_LLONG)
@@ -69,6 +79,9 @@ void types_init(struct types *ts, const char *source)
 	ts->params = xmalloc(ts->paramcap * sizeof(*ts->params));
 	ts->table_cap = 256;
 	ts->table = xcalloc(ts->table_cap, sizeof(*ts->table));
+	ts->membercap = 64;
+	ts->nmembers = 0;
+	ts->members = xmalloc(ts->membercap * sizeof(*ts->members));
 	ts->source = source;
 
 	for (u32 k = 0; k < TY_BUILTIN_COUNT; k++) {
@@ -89,6 +102,7 @@ void types_free(struct types *ts)
 	free(ts->t);
 	free(ts->params);
 	free(ts->table);
+	free(ts->members);
 }
 
 /* ---- interning of derived types ---- */
@@ -100,9 +114,11 @@ static u32 hash_type(const struct types *ts, const struct type *t, const type_id
 	MIX(t->kind);
 	MIX(t->quals);
 	MIX(t->flags);
-	MIX(t->kind == TY_FUNCTION ? 0 : t->unqual); /* functions are their own unqualified type */
+	/* Unqualified types are identified by their structure; qualified ones by what they qualify. */
+	MIX(t->quals ? t->unqual : 0);
 	MIX(t->base);
 	MIX(t->nparams);
+	MIX(t->count);
 	for (u32 i = 0; i < t->nparams; i++)
 		MIX(params[i]);
 #undef MIX
@@ -114,7 +130,8 @@ static bool same_type(const struct types *ts, type_id id, const struct type *t, 
 {
 	const struct type *u = &ts->t[id];
 	if (u->kind != t->kind || u->quals != t->quals || u->flags != t->flags
-			|| (t->kind != TY_FUNCTION && u->unqual != t->unqual) || u->base != t->base || u->nparams != t->nparams)
+			|| (t->quals && u->unqual != t->unqual) || u->base != t->base || u->nparams != t->nparams
+			|| u->count != t->count)
 		return false;
 	return t->nparams == 0 || memcmp(ts->params + u->params, params, t->nparams * sizeof(*params)) == 0;
 }
@@ -148,11 +165,9 @@ static type_id intern(struct types *ts, struct type t, const type_id *params)
 	}
 
 	type_id id = push(ts, t);
-	if (t.kind == TY_FUNCTION) {
+	if (t.kind == TY_FUNCTION || t.unqual == UINT32_MAX) {
 		ts->t[id].unqual = id;
-		ts->t[id].promoted = id;
-		ts->t[id].cls = 0;
-		ts->t[id].ir = (struct ctype) { IRT_NONE, 0 };
+		classify(ts, id);
 	}
 
 	if ((ts->count - TY_BUILTIN_COUNT) * 2 > ts->table_cap) {
@@ -160,7 +175,8 @@ static type_id intern(struct types *ts, struct type t, const type_id *params)
 		ts->table_cap *= 2;
 		ts->table = xcalloc(ts->table_cap, sizeof(*ts->table));
 		for (type_id j = TY_BUILTIN_COUNT; j < ts->count; j++)
-			if (ts->t[j].kind != TY_ENUM || ts->t[j].quals)
+			if ((ts->t[j].kind != TY_ENUM && ts->t[j].kind != TY_STRUCT && ts->t[j].kind != TY_UNION)
+					|| ts->t[j].quals)
 				table_place(ts, j);
 	} else {
 		table_place(ts, id);
@@ -174,6 +190,11 @@ type_id type_qualified(struct types *ts, type_id id, u8 quals)
 	quals |= ts->t[id].quals;
 	if (!quals || base->kind == TY_FUNCTION)
 		return base->unqual;
+	if (base->kind == TY_ARRAY) {
+		/* Qualifying an array type qualifies its elements (C11 6.7.3p9). */
+		type_id elem = type_qualified(ts, base->base, quals);
+		return type_array(ts, elem, base->count, base->flags & TF_COMPLETE);
+	}
 
 	struct type t = *base;
 	t.quals = quals;
@@ -230,6 +251,122 @@ void type_enum_complete(struct types *ts, type_id e, type_id underlying)
 			ts->t[i].promoted = underlying;
 		}
 	}
+}
+
+type_id type_pointer(struct types *ts, type_id pointee)
+{
+	struct type t = {
+		.kind = TY_POINTER,
+		.flags = TF_COMPLETE,
+		.size = 8,
+		.align = 8,
+		.base = pointee,
+		.unqual = UINT32_MAX,
+	};
+	return intern(ts, t, NULL);
+}
+
+type_id type_array(struct types *ts, type_id element, u32 count, bool complete)
+{
+	const struct type *e = &ts->t[element];
+	u64 size = complete ? (u64)count * e->size : 0;
+	struct type t = {
+		.kind = TY_ARRAY,
+		.flags = complete ? TF_COMPLETE : 0,
+		.size = size > UINT32_MAX ? UINT32_MAX : (u32)size,
+		.align = e->align,
+		.base = element,
+		.count = complete ? count : 0,
+		.unqual = UINT32_MAX,
+	};
+	return intern(ts, t, NULL);
+}
+
+type_id type_struct(struct types *ts, bool is_union, u32 name_offset, u32 name_length)
+{
+	/* Nominal, like enums: never interned; incomplete until completed. */
+	type_id id = push(ts, (struct type) {
+		.kind = is_union ? TY_UNION : TY_STRUCT,
+		.size = 0,
+		.align = 1,
+		.name_offset = name_offset,
+		.name_length = name_length,
+	});
+	ts->t[id].unqual = id;
+	classify(ts, id);
+	return id;
+}
+
+bool type_struct_complete(struct types *ts, type_id s, const struct member *members, u32 n)
+{
+	bool is_union = ts->t[s].kind == TY_UNION;
+	u64 offset = 0, size = 0;
+	u32 align = 1;
+
+	while (ts->nmembers + n > ts->membercap) {
+		ts->membercap *= 2;
+		ts->members = xrealloc(ts->members, ts->membercap * sizeof(*ts->members));
+	}
+	u32 first = ts->nmembers;
+	for (u32 i = 0; i < n; i++) {
+		const struct type *m = &ts->t[members[i].type];
+		u32 a = m->align ? m->align : 1;
+		struct member mb = members[i];
+		if (is_union) {
+			mb.offset = 0;
+			if (m->size > size)
+				size = m->size;
+		} else {
+			offset = (offset + a - 1) / a * a;
+			mb.offset = (u32)offset;
+			offset += m->size; /* a flexible array member adds nothing */
+			size = offset;
+		}
+		if (a > align)
+			align = a;
+		ts->members[ts->nmembers++] = mb;
+	}
+	size = (size + align - 1) / align * align;
+
+	struct type *t = &ts->t[s];
+	t->members = first;
+	t->nmembers = n;
+	t->align = align;
+	t->size = size > UINT32_MAX ? UINT32_MAX : (u32)size;
+	t->flags |= TF_COMPLETE;
+	/* Qualified versions made while it was incomplete share the layout. */
+	for (type_id i = TY_BUILTIN_COUNT; i < ts->count; i++) {
+		if (i != s && ts->t[i].unqual == s) {
+			ts->t[i].members = first;
+			ts->t[i].nmembers = n;
+			ts->t[i].align = align;
+			ts->t[i].size = t->size;
+			ts->t[i].flags |= TF_COMPLETE;
+		}
+	}
+	return size <= UINT32_MAX;
+}
+
+const struct member *type_member(const struct types *ts, type_id s, u32 symbol, u32 *offset)
+{
+	const struct type *t = &ts->t[ts->t[s].unqual];
+	for (u32 i = 0; i < t->nmembers; i++) {
+		const struct member *m = &ts->members[t->members + i];
+		if (m->symbol == symbol) {
+			*offset = m->offset;
+			return m;
+		}
+		if (m->symbol == UINT32_MAX) {
+			/* An anonymous struct/union: its members belong to the enclosing one. */
+			u32 inner;
+			const struct member *found = type_member(ts, m->type, symbol, &inner);
+			if (found) {
+				*offset = m->offset + inner;
+				return found;
+			}
+		}
+	}
+	return NULL;
 }
 
 /* ---- classification ---- */
@@ -315,8 +452,15 @@ bool type_compatible(const struct types *ts, type_id a, type_id b)
 		return true;
 	if (tb->kind == TY_ENUM && !ta->quals && tb->base == a)
 		return true;
-	if (ta->kind != TY_FUNCTION || tb->kind != TY_FUNCTION)
+	if (ta->kind != tb->kind)
 		return false;
+	if (ta->kind == TY_POINTER)
+		return type_compatible(ts, ta->base, tb->base);
+	if (ta->kind == TY_ARRAY)
+		return type_compatible(ts, ta->base, tb->base)
+			&& (!(ta->flags & TF_COMPLETE) || !(tb->flags & TF_COMPLETE) || ta->count == tb->count);
+	if (ta->kind != TY_FUNCTION)
+		return false; /* distinct nominal types (enum, struct, union) */
 	if (!type_compatible(ts, ta->base, tb->base))
 		return false;
 	/* A non-prototype declaration `int f()` is compatible with any prototype. */
@@ -354,38 +498,88 @@ static void puts_(struct sbuf *s, const char *str)
 	put(s, str, strlen(str));
 }
 
-static void name_into(const struct types *ts, type_id id, struct sbuf *s)
+static const char *quals_text(u8 quals)
+{
+	static const char *const text[8] = {
+		"", "const", "volatile", "const volatile", "restrict", "const restrict",
+		"volatile restrict", "const volatile restrict",
+	};
+	return text[quals & 7];
+}
+
+/*
+ * Spell type `id` around the declarator text `inner`, in C declarator
+ * syntax as clang prints it: "int *", "const char *", "int (*)[10]",
+ * "int (*)(int)".
+ */
+static void spell(const struct types *ts, type_id id, const char *inner, struct sbuf *s)
 {
 	const struct type *t = &ts->t[id];
-
-	if (t->quals & Q_CONST) puts_(s, "const ");
-	if (t->quals & Q_VOLATILE) puts_(s, "volatile ");
-	if (t->quals & Q_RESTRICT) puts_(s, "restrict ");
+	char buf[512];
 
 	switch (t->kind) {
+	case TY_POINTER: {
+		const struct type *b = &ts->t[t->base];
+		bool paren = b->kind == TY_ARRAY || b->kind == TY_FUNCTION;
+		const char *q = quals_text(t->quals);
+		snprintf(buf, sizeof(buf), "%s*%s%s%s%s", paren ? "(" : "", q, *q && *inner ? " " : "", inner,
+			 paren ? ")" : "");
+		spell(ts, t->base, buf, s);
+		return;
+	}
+	case TY_ARRAY:
+		if (t->flags & TF_COMPLETE)
+			snprintf(buf, sizeof(buf), "%s[%u]", inner, t->count);
+		else
+			snprintf(buf, sizeof(buf), "%s[]", inner);
+		spell(ts, t->base, buf, s);
+		return;
+	case TY_FUNCTION: {
+		struct sbuf p = { buf, sizeof(buf), 0 };
+		buf[0] = '\0';
+		put(&p, inner, strlen(inner));
+		puts_(&p, "(");
+		for (u32 i = 0; i < t->nparams; i++) {
+			if (i)
+				puts_(&p, ", ");
+			char pbuf[256];
+			struct sbuf ps = { pbuf, sizeof(pbuf), 0 };
+			pbuf[0] = '\0';
+			spell(ts, ts->params[t->params + i], "", &ps);
+			puts_(&p, pbuf);
+		}
+		if (t->flags & TF_VARIADIC)
+			puts_(&p, t->nparams ? ", ..." : "...");
+		else if (!t->nparams && (t->flags & TF_PROTOTYPED))
+			puts_(&p, "void");
+		puts_(&p, ")");
+		spell(ts, t->base, buf, s);
+		return;
+	}
+	default:
+		break;
+	}
+
+	if (t->quals) {
+		puts_(s, quals_text(t->quals));
+		puts_(s, " ");
+	}
+	switch (t->kind) {
 	case TY_ENUM:
-		puts_(s, "enum ");
+	case TY_STRUCT:
+	case TY_UNION:
+		puts_(s, t->kind == TY_ENUM ? "enum " : t->kind == TY_STRUCT ? "struct " : "union ");
 		if (t->name_length)
 			put(s, ts->source + t->name_offset, t->name_length);
 		else
 			puts_(s, "(anonymous)");
 		break;
-	case TY_FUNCTION:
-		name_into(ts, t->base, s);
-		puts_(s, " (");
-		for (u32 i = 0; i < t->nparams; i++) {
-			if (i)
-				puts_(s, ", ");
-			name_into(ts, ts->params[t->params + i], s);
-		}
-		if (t->flags & TF_VARIADIC)
-			puts_(s, t->nparams ? ", ..." : "...");
-		else if (!t->nparams && (t->flags & TF_PROTOTYPED))
-			puts_(s, "void");
-		puts_(s, ")");
-		break;
 	default:
 		puts_(s, builtins[t->kind].name);
+	}
+	if (*inner) {
+		puts_(s, " ");
+		puts_(s, inner);
 	}
 }
 
@@ -393,6 +587,6 @@ const char *type_name(const struct types *ts, type_id id, char *buf, usize size)
 {
 	struct sbuf s = { buf, size, 0 };
 	buf[0] = '\0';
-	name_into(ts, id, &s);
+	spell(ts, id, "", &s);
 	return buf;
 }

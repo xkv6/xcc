@@ -1,0 +1,98 @@
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+subgraph cluster_0 {
+label="f1";
+f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_38 [color=red]
+f0_3 [shape=rect style=rounded label="Proj 0:mem"]
+f0_3 -> f0_1 [color=red]
+f0_6 [shape=rect style=rounded label="Slot 0 [24]:i64"]
+f0_9 [shape=rect style=rounded label="Slot 1 [16]:i64"]
+f0_10 [shape=rect style=rounded label="&g1:i64"]
+f0_11 [shape=rect style=filled fillcolor=lightblue label="Load:i64"]
+f0_11 -> f0_1 [color=red]
+f0_11 -> f0_3 [color=blue]
+f0_11 -> f0_10
+f0_12 [shape=rect style=rounded label="trunc:i32"]
+f0_12 -> f0_11
+f0_13 [shape=rect style=rounded label="#8:i64"]
+f0_14 [shape=rect style=rounded label="+:i64"]
+f0_14 -> f0_6
+f0_14 -> f0_13
+f0_15 [shape=rect style=rounded label="#16:i64"]
+f0_16 [shape=rect style=filled fillcolor=lightblue label="Clear:mem"]
+f0_16 -> f0_1 [color=red]
+f0_16 -> f0_3 [color=blue]
+f0_16 -> f0_9
+f0_16 -> f0_15
+f0_17 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
+f0_17 -> f0_1 [color=red]
+f0_17 -> f0_16 [color=blue]
+f0_17 -> f0_9
+f0_17 -> f0_12
+f0_18 [shape=rect style=rounded label="#4:i64"]
+f0_19 [shape=rect style=rounded label="+:i64"]
+f0_19 -> f0_9
+f0_19 -> f0_18
+f0_20 [shape=rect style=rounded label="#7:i32"]
+f0_21 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
+f0_21 -> f0_1 [color=red]
+f0_21 -> f0_17 [color=blue]
+f0_21 -> f0_19
+f0_21 -> f0_20
+f0_22 [shape=rect style=rounded label="+:i64"]
+f0_22 -> f0_9
+f0_22 -> f0_13
+f0_23 [shape=rect style=rounded label="#8:i32"]
+f0_24 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
+f0_24 -> f0_1 [color=red]
+f0_24 -> f0_21 [color=blue]
+f0_24 -> f0_22
+f0_24 -> f0_23
+f0_25 [shape=rect style=rounded label="#12:i64"]
+f0_26 [shape=rect style=rounded label="+:i64"]
+f0_26 -> f0_9
+f0_26 -> f0_25
+f0_27 [shape=rect style=rounded label="#0:i32"]
+f0_28 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
+f0_28 -> f0_1 [color=red]
+f0_28 -> f0_24 [color=blue]
+f0_28 -> f0_26
+f0_28 -> f0_27
+f0_29 [shape=rect style=rounded label="&g0:i64"]
+f0_30 [shape=rect style=filled fillcolor=lightblue label="Load:i64"]
+f0_30 -> f0_1 [color=red]
+f0_30 -> f0_3 [color=blue]
+f0_30 -> f0_29
+f0_31 [shape=rect style=rounded label="trunc:i32"]
+f0_31 -> f0_30
+f0_32 [shape=rect style=rounded label="#4:i32"]
+f0_33 [shape=rect style=rounded label="%u:i32"]
+f0_33 -> f0_31
+f0_33 -> f0_32
+f0_34 [shape=rect style=rounded label="zext:i64"]
+f0_34 -> f0_33
+f0_35 [shape=rect style=rounded label="*:i64"]
+f0_35 -> f0_34
+f0_35 -> f0_18
+f0_36 [shape=rect style=rounded label="+:i64"]
+f0_36 -> f0_9
+f0_36 -> f0_35
+f0_37 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
+f0_37 -> f0_1 [color=red]
+f0_37 -> f0_28 [color=blue]
+f0_37 -> f0_36
+f0_38 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_38 -> f0_1 [color=red]
+f0_38 -> f0_28 [color=blue]
+f0_38 -> f0_37
+}
+g0 [shape=note label="g0: 8 bytes, align 8\n25 00 00 00 00 00 00 00"]
+g1 [shape=note label="g1: 8 bytes, align 8\nd8 ff ff ff ff ff ff ff"]
+}
+exit: 0

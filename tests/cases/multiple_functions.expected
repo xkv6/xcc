@@ -8,35 +8,44 @@ subgraph cluster_0 {
 label="one";
 f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f0_2 -> f0_4 [color=red]
-f0_3 [shape=rect style=rounded label="#1:i32"]
-f0_4 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f0_4 -> f0_1 [color=red]
-f0_4 -> f0_3
+f0_2 -> f0_5 [color=red]
+f0_3 [shape=rect style=rounded label="Proj 0:mem"]
+f0_3 -> f0_1 [color=red]
+f0_4 [shape=rect style=rounded label="#1:i32"]
+f0_5 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_5 -> f0_1 [color=red]
+f0_5 -> f0_3 [color=blue]
+f0_5 -> f0_4
 }
 subgraph cluster_1 {
 label="twice";
 f1_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f1_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f1_2 -> f1_5 [color=red]
-f1_3 [shape=rect style=rounded label="Param 0:i32"]
+f1_2 -> f1_6 [color=red]
+f1_3 [shape=rect style=rounded label="Proj 0:mem"]
 f1_3 -> f1_1 [color=red]
-f1_4 [shape=rect style=rounded label="+:i32"]
-f1_4 -> f1_3
-f1_4 -> f1_3
-f1_5 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f1_5 -> f1_1 [color=red]
+f1_4 [shape=rect style=rounded label="Param 0:i32"]
+f1_4 -> f1_1 [color=red]
+f1_5 [shape=rect style=rounded label="+:i32"]
 f1_5 -> f1_4
+f1_5 -> f1_4
+f1_6 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f1_6 -> f1_1 [color=red]
+f1_6 -> f1_3 [color=blue]
+f1_6 -> f1_5
 }
 subgraph cluster_2 {
 label="main";
 f2_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f2_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f2_2 -> f2_4 [color=red]
-f2_3 [shape=rect style=rounded label="#42:i32"]
-f2_4 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f2_4 -> f2_1 [color=red]
-f2_4 -> f2_3
+f2_2 -> f2_5 [color=red]
+f2_3 [shape=rect style=rounded label="Proj 0:mem"]
+f2_3 -> f2_1 [color=red]
+f2_4 [shape=rect style=rounded label="#42:i32"]
+f2_5 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f2_5 -> f2_1 [color=red]
+f2_5 -> f2_3 [color=blue]
+f2_5 -> f2_4
 }
 }
 exit: 0

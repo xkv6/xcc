@@ -1,0 +1,68 @@
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+subgraph cluster_0 {
+label="get";
+f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_20 [color=red]
+f0_3 [shape=rect style=rounded label="Proj 0:mem"]
+f0_3 -> f0_1 [color=red]
+f0_4 [shape=rect style=rounded label="Param 0:i32"]
+f0_4 -> f0_1 [color=red]
+f0_5 [shape=rect style=rounded label="&table:i64"]
+f0_6 [shape=rect style=rounded label="sext:i64"]
+f0_6 -> f0_4
+f0_7 [shape=rect style=rounded label="#4:i64"]
+f0_8 [shape=rect style=rounded label="*:i64"]
+f0_8 -> f0_6
+f0_8 -> f0_7
+f0_9 [shape=rect style=rounded label="+:i64"]
+f0_9 -> f0_5
+f0_9 -> f0_8
+f0_10 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
+f0_10 -> f0_1 [color=red]
+f0_10 -> f0_3 [color=blue]
+f0_10 -> f0_9
+f0_11 [shape=rect style=rounded label="&counter:i64"]
+f0_12 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
+f0_12 -> f0_1 [color=red]
+f0_12 -> f0_3 [color=blue]
+f0_12 -> f0_11
+f0_13 [shape=rect style=rounded label="+:i32"]
+f0_13 -> f0_10
+f0_13 -> f0_12
+f0_14 [shape=rect style=rounded label="&name:i64"]
+f0_15 [shape=rect style=rounded label="#1:i64"]
+f0_16 [shape=rect style=rounded label="+:i64"]
+f0_16 -> f0_14
+f0_16 -> f0_15
+f0_17 [shape=rect style=filled fillcolor=lightblue label="Load:i8"]
+f0_17 -> f0_1 [color=red]
+f0_17 -> f0_3 [color=blue]
+f0_17 -> f0_16
+f0_18 [shape=rect style=rounded label="sext:i32"]
+f0_18 -> f0_17
+f0_19 [shape=rect style=rounded label="+:i32"]
+f0_19 -> f0_13
+f0_19 -> f0_18
+f0_20 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_20 -> f0_1 [color=red]
+f0_20 -> f0_3 [color=blue]
+f0_20 -> f0_19
+}
+g0 [shape=note label="counter: 4 bytes, align 4\n03 00 00 00"]
+g1 [shape=note label="table: 16 bytes, align 4\n01 00 00 00 02 00 00 00 00 00 00 00 09 00 00 00"]
+g2 [shape=note label="greeting: 8 bytes, align 8\n00 00 00 00 00 00 00 00\n+0: &.str.0+0"]
+g3 [shape=note label="static .str.0: 3 bytes, align 1\n68 69 00"]
+g4 [shape=note label="middle: 8 bytes, align 8\n00 00 00 00 00 00 00 00\n+0: &table+8"]
+g5 [shape=note label="pairs: 32 bytes, align 8\n01 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00"]
+g6 [shape=note label="name: 4 bytes, align 1\n78 63 63 00"]
+g7 [shape=note label="static .str.1: 4 bytes, align 1\n78 63 63 00"]
+g8 [shape=note label="static zeroed: 8 bytes, align 8\nzero"]
+g9 [shape=note label="fp: 8 bytes, align 8\n00 00 00 00 00 00 00 00"]
+}
+exit: 0

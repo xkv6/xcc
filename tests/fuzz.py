@@ -36,6 +36,10 @@ INT_TYPES = {
     'long long': (64, True, 5), 'unsigned long long': (64, False, 5),
 }
 VAR_TYPES = list(INT_TYPES) + ['double']
+# The struct type every generated file declares, and its members.
+STRUCT_DECL = 'struct S { int a; long b; char c; };'
+MEMBERS = [('a', 'int'), ('b', 'long'), ('c', 'char')]
+MEMBER_TYPE = dict(MEMBERS)
 
 class UB(Exception):
     pass
@@ -133,21 +137,29 @@ def arith(op, t, x, y):
 # ---------------------------------------------------------------- generator
 
 class Gen:
-    def __init__(self, rng):
+    def __init__(self, rng, globals_=(), callees=()):
         self.rng = rng
-        self.scopes = [[('a', 'int'), ('b', 'int')]]
+        # Scope entries: (name, kind) where kind is a scalar type, 'arr:K', 'ptr' or 'struct'.
+        self.scopes = [list(globals_), [('a', 'int'), ('b', 'int')]]
+        self.callees = list(callees)  # (name, return type) of earlier functions
         self.names = 0
         self.loop_depth = 0
         self.switch_depth = 0
         self.protected = set()  # loop counters: never assigned by the body
 
-    def visible(self):
+    def visible_all(self):
         seen = {}
         for scope in self.scopes:
             for name, t in scope:
                 seen[name] = t
         seen.pop(getattr(self, 'hidden', None), None)
         return seen
+
+    def visible(self):
+        return {n: t for n, t in self.visible_all().items() if t in INT_TYPES or t == 'double'}
+
+    def of_kind(self, prefix):
+        return [(n, t) for n, t in self.visible_all().items() if t.startswith(prefix)]
 
     def assignable(self):
         return [(n, t) for n, t in self.visible().items() if n not in self.protected]
@@ -169,8 +181,17 @@ class Gen:
         r = self.rng
         k = r.random()
         if depth <= 0 or k < 0.25:
-            if r.random() < 0.35:
+            j = r.random()
+            if j < 0.3:
                 return self.constant()
+            arrays, ptrs, structs = self.of_kind('arr'), self.of_kind('ptr'), self.of_kind('struct')
+            if j < 0.4 and arrays:
+                name, t = r.choice(arrays)
+                return ('idx', name, int(t[4:]), self.expr(depth - 1))
+            if j < 0.47 and ptrs:
+                return ('deref', r.choice(ptrs)[0])
+            if j < 0.55 and structs:
+                return ('member', r.choice(structs)[0], r.choice(MEMBERS)[0])
             name, t = r.choice(list(self.visible().items()))
             return ('var', name, t)
         if k < 0.35:
@@ -196,6 +217,10 @@ class Gen:
         body = self.stmts(n, depth)
         self.scopes.pop()
         return ('block', body)
+
+    def fresh(self):
+        self.names += 1
+        return 'm%d' % self.names
 
     def counter(self):
         self.names += 1
@@ -259,6 +284,38 @@ class Gen:
                 out.append(('jump', r.choice(['break', 'continue']), self.expr(1)))
             elif k < 0.88 and depth < 3:
                 out.append(self.block(r.randint(1, 3), depth + 1))
+            elif k < 0.90:
+                name, n = self.fresh(), r.randint(2, 4)
+                inits = [self.expr(2) for _ in range(r.randint(0, n))]
+                self.scopes[-1].append((name, 'arr:%d' % n))
+                out.append(('arrdecl', name, n, inits))
+            elif k < 0.92 and self.of_kind('arr'):
+                name, t = r.choice(self.of_kind('arr'))
+                out.append(('arrstore', name, int(t[4:]), self.expr(2), self.expr(2)))
+            elif k < 0.935:
+                targets = [(n, t) for n, t in self.visible().items() if t == 'int' and n not in self.protected]
+                if targets:
+                    name = self.fresh()
+                    self.scopes[-1].append((name, 'ptr'))
+                    out.append(('ptrdecl', name, r.choice(targets)[0]))
+            elif k < 0.95 and self.of_kind('ptr'):
+                out.append(('ptrstore', r.choice(self.of_kind('ptr'))[0], self.expr(2)))
+            elif k < 0.965:
+                name = self.fresh()
+                inits = [self.expr(2) for _ in range(r.randint(0, 3))]
+                self.scopes[-1].append((name, 'struct'))
+                out.append(('structdecl', name, inits))
+            elif k < 0.98 and self.of_kind('struct'):
+                structs = self.of_kind('struct')
+                if len(structs) > 1 and r.random() < 0.3:
+                    dst, src = r.sample(structs, 2)
+                    out.append(('structcopy', dst[0], src[0]))
+                else:
+                    out.append(('memstore', r.choice(structs)[0], r.choice(MEMBERS)[0], self.expr(2)))
+            elif self.callees and self.assignable():
+                target = r.choice(self.assignable())[0]
+                callee = r.choice(self.callees)
+                out.append(('call', target, callee[0], self.expr(1), self.expr(1)))
         return out
 
 # ---------------------------------------------------------------- C output
@@ -278,6 +335,9 @@ def c_expr(e):
     if k == 'unary': return '%s(%s)' % (e[1], c_expr(e[2]))
     if k == 'cast': return '(%s)(%s)' % (e[1], c_expr(e[2]))
     if k == 'cond': return '(%s ? %s : %s)' % (c_expr(e[1]), c_expr(e[2]), c_expr(e[3]))
+    if k == 'idx': return '%s[(unsigned)(%s) %% %d]' % (e[1], c_expr(e[3]), e[2])
+    if k == 'deref': return '(*%s)' % e[1]
+    if k == 'member': return '%s.%s' % (e[1], e[2])
     return '(%s %s %s)' % (c_expr(e[2]), e[1], c_expr(e[3]))
 
 def c_stmts(stmts, ind):
@@ -332,6 +392,22 @@ def c_stmts(stmts, ind):
             out.append(pad + '}')
         elif k == 'jump':
             out.append('%sif (%s) %s;' % (pad, c_expr(s[2]), s[1]))
+        elif k == 'arrdecl':
+            out.append('%sint %s[%d] = { %s };' % (pad, s[1], s[2], ', '.join(c_expr(e) for e in s[3])))
+        elif k == 'arrstore':
+            out.append('%s%s[(unsigned)(%s) %% %d] = %s;' % (pad, s[1], c_expr(s[3]), s[2], c_expr(s[4])))
+        elif k == 'ptrdecl':
+            out.append('%sint *%s = &%s;' % (pad, s[1], s[2]))
+        elif k == 'ptrstore':
+            out.append('%s*%s = %s;' % (pad, s[1], c_expr(s[2])))
+        elif k == 'structdecl':
+            out.append('%sstruct S %s = { %s };' % (pad, s[1], ', '.join(c_expr(e) for e in s[2])))
+        elif k == 'memstore':
+            out.append('%s%s.%s = %s;' % (pad, s[1], s[2], c_expr(s[3])))
+        elif k == 'structcopy':
+            out.append('%s%s = %s;' % (pad, s[1], s[2]))
+        elif k == 'call':
+            out.append('%s%s = %s(%s, %s);' % (pad, s[1], s[2], c_expr(s[3]), c_expr(s[4])))
     return out
 
 # ---------------------------------------------------------------- reference evaluator
@@ -351,6 +427,12 @@ def store(env, name, v):
             scope[name] = (scope[name][0], v)
             return
 
+def find_scope(env, name):
+    for scope in reversed(env):
+        if name in scope:
+            return scope
+    raise KeyError(name)
+
 def ev(e, env):
     """Returns (type, value)."""
     k = e[0]
@@ -359,6 +441,15 @@ def ev(e, env):
         return t, (float(e[1]) if t == 'double' else wrap(t, e[1]))
     if k == 'var':
         return lookup(env, e[1])
+    if k == 'idx':
+        t, i = ev(e[3], env)
+        i = convert(i, t, 'unsigned int') % e[2]
+        return 'int', lookup(env, e[1])[1][i]
+    if k == 'deref':
+        scope, name = lookup(env, e[1])[1]
+        return scope[name]
+    if k == 'member':
+        return MEMBER_TYPE[e[2]], lookup(env, e[1])[1][e[2]]
     if k == 'cast':
         t, v = ev(e[2], env)
         return e[1], convert(v, t, e[1])
@@ -419,6 +510,8 @@ def types_of(e, env):
     k = e[0]
     if k == 'const': return e[2], None
     if k == 'var': return lookup(env, e[1])[0], None
+    if k in ('idx', 'deref'): return 'int', None
+    if k == 'member': return MEMBER_TYPE[e[2]], None
     if k == 'cast': return e[1], None
     if k == 'unary': return ('int' if e[1] == '!' else promote(types_of(e[2], env)[0])), None
     if k == 'cond': return usual(types_of(e[2], env)[0], types_of(e[3], env)[0]), None
@@ -430,7 +523,8 @@ def types_of(e, env):
 def check_types(e, env):
     """Reject expressions that are not valid C (float operands of integer operators)."""
     k = e[0]
-    if k in ('const', 'var'): return True
+    if k in ('const', 'var', 'deref', 'member'): return True
+    if k == 'idx': return check_types(e[3], env)
     if k == 'cast': return check_types(e[2], env)
     if k == 'unary':
         return check_types(e[2], env) and not (e[1] == '~' and is_float(types_of(e[2], env)[0]))
@@ -532,10 +626,47 @@ def run(stmts, env):
             t, c = ev(s[2], env)
             if c != 0:
                 raise Break() if s[1] == 'break' else Continue()
+        elif k == 'arrdecl':
+            vals = []
+            for e in s[3]:
+                t, v = ev(e, env)
+                vals.append(convert(v, t, 'int'))
+            env[-1][s[1]] = ('arr', vals + [0] * (s[2] - len(vals)))
+        elif k == 'arrstore':
+            t, i = ev(s[3], env)
+            i = convert(i, t, 'unsigned int') % s[2]
+            t, v = ev(s[4], env)
+            lookup(env, s[1])[1][i] = convert(v, t, 'int')
+        elif k == 'ptrdecl':
+            env[-1][s[1]] = ('ptr', (find_scope(env, s[2]), s[2]))
+        elif k == 'ptrstore':
+            scope, name = lookup(env, s[1])[1]
+            t, v = ev(s[2], env)
+            scope[name] = ('int', convert(v, t, 'int'))
+        elif k == 'structdecl':
+            vals = {m: 0 for m, _ in MEMBERS}
+            for (m, mt), e in zip(MEMBERS, s[2]):
+                t, v = ev(e, env)
+                vals[m] = convert(v, t, mt)
+            env[-1][s[1]] = ('struct', vals)
+        elif k == 'memstore':
+            t, v = ev(s[3], env)
+            lookup(env, s[1])[1][s[2]] = convert(v, t, MEMBER_TYPE[s[2]])
+        elif k == 'structcopy':
+            find_scope(env, s[1])[s[1]] = ('struct', dict(lookup(env, s[2])[1]))
+        elif k == 'call':
+            ta, a = ev(s[3], env)
+            tb, b = ev(s[4], env)
+            func, ret = FUNCS[s[2]]
+            r = reference(func, ret, convert(a, ta, 'int'), convert(b, tb, 'int'), env[0])
+            vt = lookup(env, s[1])[0]
+            store(env, s[1], convert(r, ret, vt))
 
-def reference(func, ret, a, b):
+FUNCS = {}  # name -> ((stmts, result), return type), for calls
+
+def reference(func, ret, a, b, globals_):
     stmts, result = func
-    env = [{'a': ('int', a), 'b': ('int', b)}]
+    env = [globals_, {'a': ('int', a), 'b': ('int', b)}]
     run(stmts, env)
     t, v = ev(result, env)
     return convert(v, t, ret)
@@ -549,7 +680,10 @@ def valid(stmts, env_types):
             env = [{n: (t, 0) for n, t in sc.items()} for sc in scopes]
             exprs = {'decl': [s[3]] if k == 'decl' else [], 'assign': [s[2]] if k == 'assign' else [],
                      'compound': [s[3]] if k == 'compound' else [], 'if': [s[1]] if k == 'if' else [],
-                     'switch': [s[1]] if k == 'switch' else [], 'jump': [s[2]] if k == 'jump' else []}.get(k, [])
+                     'switch': [s[1]] if k == 'switch' else [], 'jump': [s[2]] if k == 'jump' else [],
+                     'arrdecl': list(s[3]) if k == 'arrdecl' else [], 'arrstore': list(s[3:5]) if k == 'arrstore' else [],
+                     'ptrstore': [s[2]] if k == 'ptrstore' else [], 'structdecl': list(s[2]) if k == 'structdecl' else [],
+                     'memstore': [s[3]] if k == 'memstore' else [], 'call': list(s[3:5]) if k == 'call' else []}.get(k, [])
             for e in exprs:
                 if not check_types(e, env):
                     return False
@@ -563,6 +697,8 @@ def valid(stmts, env_types):
                 return False
             if k == 'decl':
                 scopes[-1][s[1]] = s[2]
+            if k in ('arrdecl', 'ptrdecl', 'structdecl'):
+                scopes[-1][s[1]] = {'arrdecl': 'arr', 'ptrdecl': 'ptr', 'structdecl': 'struct'}[k]
             if k == 'block':
                 scopes.append({})
                 ok = walk(s[1])
@@ -593,11 +729,27 @@ def valid(stmts, env_types):
 # ---------------------------------------------------------------- graph interpreter
 
 def parse_dot(text):
-    funcs, cur = {}, None
+    """Functions: name -> (labels, inputs); globals: name -> (size, bytes, relocs)."""
+    funcs, globs, cur = {}, {}, None
     for line in text.splitlines():
-        m = re.match(r'label="(\w+)";', line)
+        m = re.match(r'label="([\w.]+)";', line)
         if m:
             cur = funcs.setdefault(m.group(1), ({}, {}))
+            continue
+        m = re.match(r'g\d+ \[shape=note label="(?:static )?([\w.]+): (\d+) bytes, align \d+(.*)"\]$', line)
+        if m:
+            parts = m.group(3).split('\\n')[1:]
+            data = bytearray(int(m.group(2)))
+            relocs = []
+            for part in parts:
+                if part == 'zero':
+                    continue
+                r = re.match(r'\+(\d+): &([\w.]+)([+-]\d+)', part)
+                if r:
+                    relocs.append((int(r.group(1)), r.group(2), int(r.group(3))))
+                else:
+                    data[:len(part.split())] = bytes(int(x, 16) for x in part.split())
+            globs[m.group(1)] = (int(m.group(2)), data, relocs)
             continue
         m = re.match(r'(f\d+_\d+) \[.*label="([^"]*)"\]', line)
         if m:
@@ -606,7 +758,7 @@ def parse_dot(text):
         m = re.match(r'(f\d+_\d+) -> (f\d+_\d+)', line)
         if m:
             cur[1].setdefault(m.group(1), []).append(m.group(2))
-    return funcs
+    return funcs, globs
 
 def f32(x):
     return struct.unpack('f', struct.pack('f', x))[0] if math.isfinite(x) else x
@@ -616,23 +768,93 @@ def norm(bits, v):
     return v - (1 << bits) if v >> (bits - 1) else v
 
 def split(label):
-    """'+:i32' -> ('+', 'i', 32); 'Start' -> ('Start', None, 0)."""
+    """'+:i32' -> ('+', 'i', 32); 'Store:mem' -> ('Store', 'm', 0); 'Start' -> ('Start', None, 0)."""
     if ':' in label:
         name, ty = label.rsplit(':', 1)
+        if ty == 'mem':
+            return name, 'm', 0
         return name, ty[0], int(ty[1:])
     return label, None, 0
 
+class Memory:
+    """A persistent memory state: writes layered on a parent state."""
+    __slots__ = ('parent', 'writes')
+    def __init__(self, parent, writes):
+        self.parent, self.writes = parent, writes
+    def read(self, addr):
+        m = self
+        while m is not None:
+            if addr in m.writes:
+                return m.writes[addr]
+            m = m.parent
+        return 0
+
+class Program:
+    def __init__(self, funcs, globs):
+        self.funcs = funcs
+        self.addr = {}       # symbol -> address
+        self.names = {}      # address -> function name
+        base = 0x10000
+        for name, (size, data, relocs) in globs.items():
+            self.addr[name] = base
+            base += (size + 15) // 16 * 16 + 16
+        for name in funcs:
+            self.addr[name] = base
+            self.names[base] = name
+            base += 16
+        writes = {}
+        for name, (size, data, relocs) in globs.items():
+            for i, byte in enumerate(data):
+                writes[self.addr[name] + i] = byte
+            for off, sym, add in relocs:
+                v = (self.addr[sym] + add) & ((1 << 64) - 1)
+                for i in range(8):
+                    writes[self.addr[name] + off + i] = (v >> (8 * i)) & 0xff
+        self.initial = Memory(None, writes)
+        self.stack = 1 << 40
+        self.depth = 0
+
+    def call(self, name, args, mem):
+        self.depth += 1
+        if self.depth > 50:
+            raise RuntimeError('call depth')
+        try:
+            return Graph(self, *self.funcs[name]).run(args, mem)
+        finally:
+            self.depth -= 1
+
+def to_bytes(v, kind, bits):
+    if kind == 'f':
+        raw = struct.pack('<f' if bits == 32 else '<d', v)
+    else:
+        raw = (v & ((1 << bits) - 1)).to_bytes(bits // 8, 'little')
+    return raw
+
+def from_bytes(raw, kind, bits):
+    if kind == 'f':
+        return struct.unpack('<f' if bits == 32 else '<d', bytes(raw))[0]
+    return norm(bits, int.from_bytes(bytes(raw), 'little'))
+
 class Graph:
-    def __init__(self, nodes, inputs):
-        self.nodes, self.inputs = nodes, inputs
+    def __init__(self, program, nodes, inputs):
+        self.prog, self.nodes, self.inputs = program, nodes, inputs
         self.users = {}
         for n, ins in inputs.items():
             for i in ins:
                 self.users.setdefault(i, []).append(n)
         self.start = next(n for n, l in nodes.items() if l == 'Start')
+        self.slots = {}
+        self.calls = {}
 
     def label(self, n):
         return split(self.nodes[n])
+
+    def slot_addr(self, n):
+        if n not in self.slots:
+            size = int(re.search(r'\[(\d+)\]', self.nodes[n]).group(1))
+            self.slots[n] = self.prog.stack
+            self.prog.stack += (size + 15) // 16 * 16 + 16
+        return self.slots[n]
 
     def value(self, n, args, phis, memo):
         if n in memo:
@@ -642,10 +864,49 @@ class Graph:
         if name.startswith('#'):
             v = float(name[1:]) if kind == 'f' else int(name[1:])
         elif name.startswith('Param '):
-            v = args[int(name[6:])]
-            v = norm(bits, v)
+            v = norm(bits, args[int(name[6:])])
+        elif name.startswith('Slot '):
+            v = self.slot_addr(n)
+        elif name.startswith('&') and len(name) > 1:
+            v = self.prog.addr[name[1:]]
         elif name == 'Phi':
             v = phis[n]
+        elif name.startswith('Proj '):
+            idx = int(name[5:])
+            src = ins[0]
+            sname = self.label(src)[0]
+            if sname == 'Start':
+                v = self.entry_mem
+            elif sname == 'Call':
+                v = self.calls[src][idx]
+            else:  # volatile load
+                if idx == 0:
+                    v = self.value(self.inputs[src][1], args, phis, memo)
+                else:
+                    mem = self.value(self.inputs[src][1], args, phis, memo)
+                    addr = self.value(self.inputs[src][2], args, phis, memo)
+                    v = from_bytes([mem.read(addr + i) for i in range(bits // 8)], kind, bits)
+        elif name == 'Load':
+            mem = self.value(ins[1], args, phis, memo)
+            addr = self.value(ins[2], args, phis, memo) & ((1 << 64) - 1)
+            v = from_bytes([mem.read(addr + i) for i in range(bits // 8)], kind, bits)
+        elif name in ('Store', 'Store volatile'):
+            mem = self.value(ins[1], args, phis, memo)
+            addr = self.value(ins[2], args, phis, memo) & ((1 << 64) - 1)
+            vk, vb = self.label(ins[3])[1:]
+            raw = to_bytes(self.value(ins[3], args, phis, memo), vk, vb)
+            v = Memory(mem, {addr + i: b for i, b in enumerate(raw)})
+        elif name == 'Copy':
+            mem = self.value(ins[1], args, phis, memo)
+            dst = self.value(ins[2], args, phis, memo) & ((1 << 64) - 1)
+            src = self.value(ins[3], args, phis, memo) & ((1 << 64) - 1)
+            size = self.value(ins[4], args, phis, memo)
+            v = Memory(mem, {dst + i: mem.read(src + i) for i in range(size)})
+        elif name == 'Clear':
+            mem = self.value(ins[1], args, phis, memo)
+            dst = self.value(ins[2], args, phis, memo) & ((1 << 64) - 1)
+            size = self.value(ins[3], args, phis, memo)
+            v = Memory(mem, {dst + i: 0 for i in range(size)})
         else:
             xs = [self.value(i, args, phis, memo) for i in ins]
             v = self.op(name, kind, bits, xs, [self.label(i) for i in ins])
@@ -692,18 +953,31 @@ class Graph:
         out = []
         for user in self.users.get(n, []):
             name = self.label(user)[0]
-            if name in ('If', 'Return', 'Region', 'Loop', 'True', 'False'):
+            if name in ('If', 'Return', 'Region', 'Loop', 'True', 'False', 'Call') or self.nodes[user] == 'Proj 0':
+                if name == 'Call' and self.inputs[user][0] != n:
+                    continue
                 out.append(user)
         return out
 
-    def run(self, args):
+    def run(self, args, mem):
+        self.entry_mem = mem
         cur, prev = self.start, None
         phis, memo = {}, {}
         for _ in range(MAX_STEPS):
             name = self.label(cur)[0]
             if name == 'Return':
                 ins = self.inputs[cur]
-                return self.value(ins[1], args, phis, memo) if len(ins) > 1 else None
+                rmem = self.value(ins[1], args, phis, memo)
+                rv = self.value(ins[2], args, phis, memo) if len(ins) > 2 else None
+                return rv, rmem
+            if name == 'Call':
+                ins = self.inputs[cur]
+                cmem = self.value(ins[1], args, phis, memo)
+                callee = self.prog.names[self.value(ins[2], args, phis, memo) & ((1 << 64) - 1)]
+                cargs = [self.value(i, args, phis, memo) for i in ins[3:]]
+                rv, rmem = self.prog.call(callee, cargs, cmem)
+                self.calls[cur] = {1: rmem, 2: rv}
+                memo = {}
             if name in ('Region', 'Loop') and prev is not None:
                 k = self.inputs[cur].index(prev)
                 new = {}
@@ -737,16 +1011,27 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         done = 0
         while done < total:
-            funcs, src = [], []
+            funcs, src = [], [STRUCT_DECL]
+            # Globals of this file: (name, type, initial value).
+            gvars = [('g%d' % k, rng.choice(['int', 'long', 'unsigned int', 'char']), rng.randint(-50, 50))
+                     for k in range(rng.randint(0, 3))]
+            for name, t, v in gvars:
+                src.append('%s %s = %d;' % (t, name, v))
+            gtypes = {name: t for name, t, v in gvars}
+            FUNCS.clear()
             while len(funcs) < min(FUNCS_PER_FILE, total - done):
-                g = Gen(rng)
+                i = len(funcs)
+                callees = [('f%d' % j, funcs[j][2]) for j in range(max(0, i - 5), i)]
+                g = Gen(rng, list(gtypes.items()), callees)
                 body = g.stmts(rng.randint(2, 8), 0)
                 ret = rng.choice(ret_types)
                 result = g.expr(3)
-                if not valid(body + [('assign', 'a', result)], {'a': 'int', 'b': 'int'}):
+                env_types = dict(gtypes)
+                env_types.update({'a': 'int', 'b': 'int'})
+                if not valid(body + [('assign', 'a', result)], env_types):
                     continue
-                i = len(funcs)
                 funcs.append((body, result, ret))
+                FUNCS['f%d' % i] = ((body, result), ret)
                 src.append('%s f%d(int a, int b)\n{' % (ret, i))
                 src += c_stmts(body, 1)
                 src.append('\treturn %s;\n}\n' % c_expr(result))
@@ -755,15 +1040,19 @@ def main():
             with open(funcs_c, 'w') as f:
                 f.write('\n'.join(src))
 
-            harness = ['#include <stdio.h>', '#include "funcs.c"', 'int main(void)', '{']
+            harness = ['#include <stdio.h>', '#include "funcs.c"', 'static void reset(void)', '{']
+            harness += ['\t%s = %d;' % (name, v) for name, t, v in gvars]
+            harness += ['}', 'int main(void)', '{']
             for i, (body, result, ret) in enumerate(funcs):
                 for _ in range(ARGS_PER_FUNC):
                     a, b = rng.randint(-20, 20), rng.randint(-20, 20)
+                    gl = {name: (t, wrap(t, v)) for name, t, v in gvars}
                     try:
-                        reference((body, result), ret, a, b)
-                    except UB:
+                        reference((body, result), ret, a, b, gl)
+                    except (UB, RecursionError):
                         skipped += 1
                         continue
+                    harness.append('\treset();')
                     harness.append('\tprintf("%d %d %d %%lld\\n", (long long)f%d(%d, %d));' % (i, a, b, i, a, b))
             harness.append('\treturn 0;\n}')
             harness_c = os.path.join(tmp, 'harness.c')
@@ -782,15 +1071,15 @@ def main():
                 print('xcc failed with status %d (seed %d), input saved as %s:\n%s'
                       % (out.returncode, seed, keep, out.stderr[:3000]))
                 return 1
-            graphs = parse_dot(out.stdout)
+            graphs, globs = parse_dot(out.stdout)
+            program = Program(graphs, globs)
 
             for line in oracle.splitlines():
                 i, a, b, expect = map(int, line.split())
                 ret = funcs[i][2]
                 bits = INT_TYPES[ret][0]
-                nodes, inputs = graphs['f%d' % i]
                 try:
-                    got = Graph(nodes, inputs).run([a, b])
+                    got = program.call('f%d' % i, [a, b], program.initial)[0]
                     got_n = got & ((1 << bits) - 1)
                 except (ZeroDivisionError, RuntimeError) as exc:
                     got, got_n = 'error: %s' % exc, None

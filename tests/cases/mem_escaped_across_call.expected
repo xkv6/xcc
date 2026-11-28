@@ -1,0 +1,41 @@
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+subgraph cluster_0 {
+label="f";
+f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_12 [color=red]
+f0_3 [shape=rect style=rounded label="Proj 0:mem"]
+f0_3 -> f0_1 [color=red]
+f0_4 [shape=rect style=rounded label="Slot 0 [4]:i64"]
+f0_5 [shape=rect style=rounded label="#1:i32"]
+f0_6 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
+f0_6 -> f0_1 [color=red]
+f0_6 -> f0_3 [color=blue]
+f0_6 -> f0_4
+f0_6 -> f0_5
+f0_7 [shape=rect style=rounded label="&take:i64"]
+f0_8 [shape=rect style=filled fillcolor=lightblue label="Call"]
+f0_8 -> f0_1 [color=red]
+f0_8 -> f0_6 [color=blue]
+f0_8 -> f0_7
+f0_8 -> f0_4
+f0_9 [shape=rect style=rounded label="Proj 0"]
+f0_9 -> f0_8 [color=red]
+f0_10 [shape=rect style=rounded label="Proj 1:mem"]
+f0_10 -> f0_8 [color=red]
+f0_11 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
+f0_11 -> f0_9 [color=red]
+f0_11 -> f0_10 [color=blue]
+f0_11 -> f0_4
+f0_12 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_12 -> f0_9 [color=red]
+f0_12 -> f0_10 [color=blue]
+f0_12 -> f0_11
+}
+}
+exit: 0

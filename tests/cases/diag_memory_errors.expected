@@ -1,0 +1,61 @@
+tests/cases/diag_memory_errors.c:7:24: warning: excess elements in array initializer
+    7 | 	int a[3] = { 1, 2, 3, 4 };
+      | 	                      ^
+tests/cases/diag_memory_errors.c:9:13: warning: incompatible pointer types initializing 'long *' with an expression of type 'int *'
+    9 | 	long *lp = ip;
+      | 	           ^~
+tests/cases/diag_memory_errors.c:11:13: warning: initializing 'int *' with an expression of type 'const int *' discards qualifiers
+   11 | 	int *bad = cp;
+      | 	           ^~
+tests/cases/diag_memory_errors.c:12:13: error: incompatible integer to pointer conversion initializing 'int *' with an expression of type 'int'
+   12 | 	int *num = 5;
+      | 	           ^
+tests/cases/diag_memory_errors.c:14:2: error: array type 'int [3]' is not assignable
+   14 | 	a = a;
+      | 	^
+tests/cases/diag_memory_errors.c:15:2: error: expression is not assignable
+   15 | 	&i = 0;
+      | 	^~
+tests/cases/diag_memory_errors.c:16:8: error: no member named 'z' in 'struct point'
+   16 | 	(*pp).z = 1;
+      | 	      ^
+tests/cases/diag_memory_errors.c:17:4: error: member reference type 'struct point *' is a pointer; did you mean to use '->'?
+   17 | 	pp.x = 2;
+      | 	  ^
+tests/cases/diag_memory_errors.c:18:3: error: member reference type 'struct point' is not a pointer; did you mean to use '.'?
+   18 | 	p->x = 3;
+      | 	 ^~
+tests/cases/diag_memory_errors.c:19:2: error: incomplete definition of type 'struct node'
+   19 | 	np->next = 0;
+      | 	^~
+tests/cases/diag_memory_errors.c:20:2: error: indirection requires pointer operand ('int' invalid)
+   20 | 	*i = 1;
+      | 	^~
+tests/cases/diag_memory_errors.c:21:2: error: subscripted value is not an array or pointer ('int' invalid)
+   21 | 	i[0] = 1;
+      | 	^
+tests/cases/diag_memory_errors.c:22:4: error: no member named 'yy' in 'struct point'
+   22 | 	p.yy = 1;
+      | 	  ^~
+tests/cases/diag_memory_errors.c:23:2: warning: ISO C does not allow indirection on operand of type 'void *'
+   23 | 	*vp = 1;
+      | 	^~~
+tests/cases/diag_memory_errors.c:23:2: error: expression is not assignable
+   23 | 	*vp = 1;
+      | 	^~~
+tests/cases/diag_memory_errors.c:24:2: error: address of register variable 'r' requested
+   24 | 	&r;
+      | 	^~
+tests/cases/diag_memory_errors.c:25:2: error: cannot take the address of an rvalue of type 'int'
+   25 | 	&5;
+      | 	^~
+tests/cases/diag_memory_errors.c:26:11: error: array subscript is not an integer
+   26 | 	return a[1.5] + (ip == lp) + (ip < 3);
+      | 	         ^~~
+tests/cases/diag_memory_errors.c:30:23: error: too few arguments to function call, expected 2, have 1
+   30 | int h(void) { return g(1) + g(1, 2, 3) + undeclared_fn(1); }
+      |                       ^~~
+tests/cases/diag_memory_errors.c:29:5: note: 'g' declared here
+   29 | int g(int a, int b);
+      |     ^
+exit: 1
