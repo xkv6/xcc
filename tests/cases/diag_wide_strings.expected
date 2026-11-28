@@ -1,0 +1,40 @@
+tests/cases/diag_wide_strings.c:1:12: error: initializing char array with wide string literal
+    1 | char a[] = L"x";
+      |            ^~~~
+tests/cases/diag_wide_strings.c:2:11: error: initializing wide char array with non-wide string literal
+    2 | int b[] = "x";
+      |           ^~~
+tests/cases/diag_wide_strings.c:3:22: error: initializing wide char array with incompatible wide string literal
+    3 | unsigned short c[] = U"x";
+      |                      ^~~~
+tests/cases/diag_wide_strings.c:4:23: error: unsupported non-standard concatenation of string literals
+    4 | const int *d = L"a" u"b";
+      |                       ^
+tests/cases/diag_wide_strings.c:4:18: note: previous literal is here
+    4 | const int *d = L"a" u"b";
+      |                  ^
+tests/cases/diag_wide_strings.c:5:11: error: character too large for enclosing character literal type
+    5 | int e = u'\U0001F600';
+      |           ^~~~~~~~~~
+tests/cases/diag_wide_strings.c:6:23: error: character too large for enclosing character literal type
+    6 | int f = u8'\xff' + u8'é';
+      |                       ^~
+tests/cases/diag_wide_strings.c:7:12: warning: extraneous characters in character constant ignored
+    7 | int g = L'ab';
+      |            ^
+tests/cases/diag_wide_strings.c:8:13: error: character 'A' cannot be specified by a universal character name
+    8 | char h[] = "\u0041\u0007";
+      |             ^~~~~~
+tests/cases/diag_wide_strings.c:8:19: error: universal character name refers to a control character
+    8 | char h[] = "\u0041\u0007";
+      |                   ^~~~~~
+tests/cases/diag_wide_strings.c:9:13: error: hex escape sequence out of range
+    9 | char i[] = "\xfff";
+      |             ^~~~~
+tests/cases/diag_wide_strings.c:10:11: error: hex escape sequence out of range
+   10 | int j = u'\x12345';
+      |           ^~~~~~~
+tests/cases/diag_wide_strings.c:11:13: error: incomplete universal character name
+   11 | char k[] = "\u12";
+      |             ^~~~
+exit: 1

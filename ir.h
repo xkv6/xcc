@@ -105,6 +105,13 @@ enum ir_op {
 	NODE_COPY,    /* ext: ctrl, mem, dst, src, size (a constant) -> mem */
 	NODE_CLEAR,   /* ext: ctrl, mem, dst, size (a constant) -> mem: zero bytes */
 	NODE_CALL,    /* ext: ctrl, mem, callee, args... -> tuple (0: ctrl, 1: mem, 2: result) */
+	/* variable arguments (the va_list object's layout is the target's business) */
+	NODE_VASTART, /* ext: ctrl, mem, ap, named -> mem: start the variable arguments (after `named` Params) at ap */
+	NODE_VAARG,   /* ext: ctrl, mem, ap, type -> tuple (0: mem, 1: value); type: constant kind << 8 | bits */
+	/* dynamic stack allocation (variable length arrays) */
+	NODE_ALLOCA,  /* ext: ctrl, mem, size, align (a constant) -> tuple (0: mem, 1: address) */
+	NODE_STACKSAVE,    /* ext: ctrl, mem -> tuple (0: mem, 1: stack position) */
+	NODE_STACKRESTORE, /* ext: ctrl, mem, position -> mem: free what was allocated since the save */
 	NODE_COUNT,
 };
 
@@ -126,6 +133,7 @@ struct ir_slot {
 struct ir_symbol {
 	const char *name;
 	u32 length;
+	bool is_thread_local; /* its address is per thread */
 };
 
 struct ir_node {
@@ -170,10 +178,13 @@ struct ir {
 	/* Stack objects of the current function. */
 	struct ir_slot *slots;
 	u32 nslots, slotcap;
+	bool is_variadic; /* the function takes variable arguments (after its Params) */
 	/* Global symbols (functions, variables, string literals) by index. */
 	const struct ir_symbol *symbols;
-	u32 *marks;       /* per-node scratch marks (ir_escape) */
+	u32 *marks;       /* per-node scratch marks: marks[r] == epoch (ir_escape, the passes) */
 	u32 markcap, epoch;
+	ir_ref *work;     /* scratch work stack of the passes */
+	u32 workcap;
 	/* Called by ir_subsume() before `old` is deleted, so that holders of
 	 * plain refs (the parser's variable bindings) can follow the move. */
 	void (*on_subsume)(void *ctx, ir_ref old, ir_ref replacement);
@@ -256,6 +267,16 @@ ir_ref ir_copy(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref dst, ir_ref src, u
 ir_ref ir_clear(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref dst, u32 size);
 /* A call: returns the Call tuple (Proj 0: control, 1: memory, 2: result). */
 ir_ref ir_call(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref callee, u32 nargs, const ir_ref *args);
+/* va_start: the variable arguments follow the `named` Params; returns the new memory state. */
+ir_ref ir_va_start(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref ap, u32 named);
+/* va_arg of type `t`: returns the VaArg tuple (Proj 0: memory, Proj 1: value). */
+ir_ref ir_va_arg(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref ap, struct ctype t);
+/* Allocate `size` bytes (an i64 value) on the stack: returns the Alloca tuple (Proj 0: memory, 1: address). */
+ir_ref ir_alloca(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref size, u32 align);
+/* Remember the stack position: returns the tuple (Proj 0: memory, 1: position). */
+ir_ref ir_stack_save(struct ir *ir, ir_ref ctrl, ir_ref mem);
+/* Free the allocations made since `position` was saved; returns the new memory state. */
+ir_ref ir_stack_restore(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref position);
 /* The address `addr` (and anything it is derived from) becomes visible to unknown code. */
 void ir_escape(struct ir *ir, ir_ref addr);
 /* The stack object `addr` is based on, or -1. */
@@ -270,6 +291,8 @@ ir_ref ir_region(struct ir *ir, u32 n, const ir_ref *ctrls);
 ir_ref ir_loop(struct ir *ir, ir_ref entry);
 ir_ref ir_phi(struct ir *ir, ir_ref region, struct ctype t, u32 n, const ir_ref *values);
 void ir_set_input(struct ir *ir, ir_ref r, u32 i, ir_ref def);
+/* Append an input (possibly an IR_NONE placeholder) to a Region or Phi. */
+void ir_add_input(struct ir *ir, ir_ref r, ir_ref def);
 /* Remove the (dead) control input `i` of a Region, and the matching input of its Phis. */
 void ir_region_remove_input(struct ir *ir, ir_ref region, u32 i);
 /* If `phi` merges a single value (ignoring itself), replace it by that value. */
@@ -277,6 +300,9 @@ ir_ref ir_phi_simplify(struct ir *ir, ir_ref phi);
 
 /* Delete control not reachable from Start (and the Phis and values only it used). */
 void ir_prune_unreachable(struct ir *ir);
+
+/* Delete values nothing observable depends on (incl. dead cycles through Phis). */
+void ir_remove_dead(struct ir *ir);
 
 /* Remove merges of a single path and empty if/else diamonds. */
 void ir_simplify_control(struct ir *ir);

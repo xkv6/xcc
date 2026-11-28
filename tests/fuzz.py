@@ -146,6 +146,7 @@ class Gen:
         self.loop_depth = 0
         self.switch_depth = 0
         self.protected = set()  # loop counters: never assigned by the body
+        self.labels = []        # goto targets in scope: labels of enclosing gblock/gloop
 
     def visible_all(self):
         seen = {}
@@ -226,10 +227,57 @@ class Gen:
         self.names += 1
         return 'i%d' % self.names
 
+    def goto_stmt(self, depth):
+        """goto: exits (a label after a block), restarts (a label before it), Duff's device."""
+        r = self.rng
+        k = r.random()
+        if k < 0.35 and self.labels:
+            label, guard = r.choice(self.labels)
+            cond = self.expr(1)
+            if guard:  # a restart: bounded by the counter
+                cond = ('bin', '&&', ('bin', '<', ('var', guard[0], 'int'), ('const', guard[1], 'int')), cond)
+            return ('goto', label, cond)
+        if depth >= 3:
+            return None
+        if k < 0.6:
+            self.names += 1
+            label = 'L%d' % self.names
+            self.labels.append((label, None))
+            body = self.block(r.randint(1, 4), depth + 1)
+            self.labels.pop()
+            return ('gblock', label, body)
+        sel = self.expr(2)  # evaluated before the counter is declared
+        c = self.counter()
+        self.protected.add(c)
+        self.scopes.append([(c, 'int')])
+        if k < 0.85:
+            self.names += 1
+            label = 'L%d' % self.names
+            n = r.randint(1, 4)
+            self.labels.append((label, (c, n)))
+            body = self.block(r.randint(1, 3), depth + 1)
+            self.labels.pop()
+            result = ('gloop', label, c, n, body)
+        else:
+            self.loop_depth += 1
+            bodies = []
+            for v in r.sample(range(-1, 5), r.randint(2, 4)):
+                bodies.append((v, self.block(r.randint(0, 2), depth + 1)))
+            self.loop_depth -= 1
+            result = ('duff', sel, c, r.randint(1, 3), bodies)
+        self.scopes.pop()
+        self.protected.discard(c)
+        return result
+
     def stmts(self, n, depth):
         r = self.rng
         out = []
         for _ in range(n):
+            if r.random() < 0.08:
+                st = self.goto_stmt(depth)
+                if st:
+                    out.append(st)
+                continue
             k = r.random()
             targets = self.assignable()
             if k < 0.22:
@@ -408,12 +456,36 @@ def c_stmts(stmts, ind):
             out.append('%s%s = %s;' % (pad, s[1], s[2]))
         elif k == 'call':
             out.append('%s%s = %s(%s, %s);' % (pad, s[1], s[2], c_expr(s[3]), c_expr(s[4])))
+        elif k == 'goto':
+            out.append('%sif (%s) goto %s;' % (pad, c_expr(s[2]), s[1]))
+        elif k == 'gblock':
+            out.append(pad + '{')
+            out += c_stmts([s[2]], ind + 1)
+            out.append('%s%s:;' % (pad, s[1]))
+            out.append(pad + '}')
+        elif k == 'gloop':
+            _, label, c, n, body = s
+            out.append('%s{ int %s = 0;' % (pad, c))
+            out.append('%s%s: %s++;' % (pad, label, c))
+            out += c_stmts([body], ind + 1)
+            out.append('%s\tif (%s < %d) goto %s;' % (pad, c, n, label))
+            out.append(pad + '}')
+        elif k == 'duff':
+            _, sel, c, n, bodies = s
+            out.append('%s{ int %s = 0; switch (%s) {' % (pad, c, c_expr(sel)))
+            for i, (v, body) in enumerate(bodies):
+                out.append('%scase %d:%s' % (pad, v, ' do { %s++;' % c if i == 0 else ''))
+                out += c_stmts([body], ind + 1)
+            out.append('%s} while (%s < %d); } }' % (pad, c, n))
     return out
 
 # ---------------------------------------------------------------- reference evaluator
 
 class Break(Exception): pass
 class Continue(Exception): pass
+class Goto(Exception):
+    def __init__(self, label):
+        self.label = label
 
 def lookup(env, name):
     for scope in reversed(env):
@@ -654,6 +726,57 @@ def run(stmts, env):
             lookup(env, s[1])[1][s[2]] = convert(v, t, MEMBER_TYPE[s[2]])
         elif k == 'structcopy':
             find_scope(env, s[1])[s[1]] = ('struct', dict(lookup(env, s[2])[1]))
+        elif k == 'goto':
+            t, c = ev(s[2], env)
+            if c != 0:
+                raise Goto(s[1])
+        elif k == 'gblock':
+            try:
+                run([s[2]], env)
+            except Goto as g:
+                if g.label != s[1]:
+                    raise
+        elif k == 'gloop':
+            _, label, c, n, body = s
+            env.append({c: ('int', 0)})
+            try:
+                while True:
+                    store(env, c, lookup(env, c)[1] + 1)
+                    try:
+                        run([body], env)
+                    except Goto as g:
+                        if g.label != label:
+                            raise
+                        continue
+                    if not lookup(env, c)[1] < n:
+                        break
+            finally:
+                env.pop()
+        elif k == 'duff':
+            _, sel, c, n, bodies = s
+            t, v = ev(sel, env)
+            pt = promote(t)
+            v = convert(v, t, pt)
+            start = next((i for i, (cv, _) in enumerate(bodies) if wrap(pt, cv) == v), None)
+            if start is not None:
+                env.append({c: ('int', 0)})
+                try:
+                    if start == 0:
+                        store(env, c, 1)
+                    while True:
+                        try:
+                            for _, body in bodies[start:]:
+                                run([body], env)
+                        except Continue:
+                            pass
+                        except Break:
+                            break
+                        if not lookup(env, c)[1] < n:
+                            break
+                        start = 0
+                        store(env, c, lookup(env, c)[1] + 1)
+                finally:
+                    env.pop()
         elif k == 'call':
             ta, a = ev(s[3], env)
             tb, b = ev(s[4], env)
@@ -683,7 +806,8 @@ def valid(stmts, env_types):
                      'switch': [s[1]] if k == 'switch' else [], 'jump': [s[2]] if k == 'jump' else [],
                      'arrdecl': list(s[3]) if k == 'arrdecl' else [], 'arrstore': list(s[3:5]) if k == 'arrstore' else [],
                      'ptrstore': [s[2]] if k == 'ptrstore' else [], 'structdecl': list(s[2]) if k == 'structdecl' else [],
-                     'memstore': [s[3]] if k == 'memstore' else [], 'call': list(s[3:5]) if k == 'call' else []}.get(k, [])
+                     'memstore': [s[3]] if k == 'memstore' else [], 'call': list(s[3:5]) if k == 'call' else [],
+                     'goto': [s[2]] if k == 'goto' else [], 'duff': [s[1]] if k == 'duff' else []}.get(k, [])
             for e in exprs:
                 if not check_types(e, env):
                     return False
@@ -693,8 +817,15 @@ def valid(stmts, env_types):
                     return False
                 if s[2] in ('%', '&', '|', '^', '<<', '>>') and is_float(types_of(s[3], env)[0]):
                     return False
-            if k == 'switch' and is_float(types_of(s[1], env)[0]):
+            if k in ('switch', 'duff') and is_float(types_of(s[1], env)[0]):
                 return False
+            if k == 'gblock' and not walk([s[2]]):
+                return False
+            if k in ('gloop', 'duff'):
+                scopes.append({s[2]: 'int'})
+                ok = walk([s[4]]) if k == 'gloop' else all(walk([b]) for _, b in s[4])
+                scopes.pop()
+                if not ok: return False
             if k == 'decl':
                 scopes[-1][s[1]] = s[2]
             if k in ('arrdecl', 'ptrdecl', 'structdecl'):
@@ -736,7 +867,7 @@ def parse_dot(text):
         if m:
             cur = funcs.setdefault(m.group(1), ({}, {}))
             continue
-        m = re.match(r'g\d+ \[shape=note label="(?:static )?([\w.]+): (\d+) bytes, align \d+(.*)"\]$', line)
+        m = re.match(r'g\d+ \[shape=note label="(?:static |thread_local |const )*([\w.]+): (\d+) bytes, align \d+(.*)"\]$', line)
         if m:
             parts = m.group(3).split('\\n')[1:]
             data = bytearray(int(m.group(2)))
@@ -813,6 +944,7 @@ class Program:
         self.initial = Memory(None, writes)
         self.stack = 1 << 40
         self.depth = 0
+        self.va_frames = []  # arguments of the calls that ran va_start
 
     def call(self, name, args, mem):
         self.depth += 1
@@ -845,6 +977,7 @@ class Graph:
         self.start = next(n for n, l in nodes.items() if l == 'Start')
         self.slots = {}
         self.calls = {}
+        self.allocas = {}
 
     def label(self, n):
         return split(self.nodes[n])
@@ -879,6 +1012,29 @@ class Graph:
                 v = self.entry_mem
             elif sname == 'Call':
                 v = self.calls[src][idx]
+            elif sname == 'Alloca':
+                mem = self.value(self.inputs[src][1], args, phis, memo)
+                if idx == 0:
+                    v = mem
+                else:
+                    size = self.value(self.inputs[src][2], args, phis, memo)
+                    key = (src, id(mem), size)  # one object per execution (memory state) of the Alloca
+                    if key not in self.allocas:
+                        self.allocas[key] = (self.prog.stack, mem)  # keep `mem` alive: its id stays unique
+                        self.prog.stack += (size + 15) // 16 * 16 + 16
+                    v = self.allocas[key][0]
+            elif sname == 'StackSave':
+                v = self.value(self.inputs[src][1], args, phis, memo) if idx == 0 else 0
+            elif sname == 'VaArg':
+                # The va_list holds the frame that started it and the index of the next argument.
+                mem = self.value(self.inputs[src][1], args, phis, memo)
+                ap = self.value(self.inputs[src][2], args, phis, memo) & ((1 << 64) - 1)
+                cursor = from_bytes([mem.read(ap + i) for i in range(8)], 'i', 64)
+                if idx == 0:
+                    v = Memory(mem, {ap + i: b for i, b in enumerate(to_bytes(cursor + 1, 'i', 64))})
+                else:
+                    a = self.prog.va_frames[cursor >> 32][cursor & 0xffffffff]
+                    v = float(a) if kind == 'f' else norm(bits, int(a))
             else:  # volatile load
                 if idx == 0:
                     v = self.value(self.inputs[src][1], args, phis, memo)
@@ -902,6 +1058,15 @@ class Graph:
             src = self.value(ins[3], args, phis, memo) & ((1 << 64) - 1)
             size = self.value(ins[4], args, phis, memo)
             v = Memory(mem, {dst + i: mem.read(src + i) for i in range(size)})
+        elif name == 'StackRestore':
+            v = self.value(ins[1], args, phis, memo)
+        elif name == 'VaStart':
+            mem = self.value(ins[1], args, phis, memo)
+            ap = self.value(ins[2], args, phis, memo) & ((1 << 64) - 1)
+            named = self.value(ins[3], args, phis, memo)
+            self.prog.va_frames.append(args)
+            cursor = (len(self.prog.va_frames) - 1) << 32 | named
+            v = Memory(mem, {ap + i: b for i, b in enumerate(to_bytes(cursor, 'i', 64))})
         elif name == 'Clear':
             mem = self.value(ins[1], args, phis, memo)
             dst = self.value(ins[2], args, phis, memo) & ((1 << 64) - 1)

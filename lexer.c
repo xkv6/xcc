@@ -268,6 +268,10 @@ struct token lexer_next(struct lexer *l)
 		i += 1;
 		while (is_ident(s[i]))
 			i += 1;
+		/* An encoding prefix: L"..", u"..", U"..", u8"..", and the same for '..'. */
+		if ((s[i] == '"' || s[i] == '\'') && ((i - start == 1 && (c == 'L' || c == 'u' || c == 'U'))
+				|| (i - start == 2 && c == 'u' && n1 == '8')))
+			return lex_quoted(l, i, s[i]);
 		l->pos = i;
 		return make_token(keyword_or_identifier(s + start, i - start), start, i - start);
 	}

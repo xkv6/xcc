@@ -1,0 +1,34 @@
+tests/cases/diag_vla.c:2:14: error: variable length array declaration not allowed at file scope
+    2 | int file_vla[n];
+      |              ^
+tests/cases/diag_vla.c:3:18: error: fields must have a constant size: 'variable length array in structure' extension will never be supported
+    3 | struct s { int a[n]; };
+      |                  ^
+tests/cases/diag_vla.c:6:13: error: variable length array declaration cannot have 'static' storage duration
+    6 | 	static int sv[k];
+      | 	           ^~
+tests/cases/diag_vla.c:7:13: error: variably modified type 'int [*]' cannot have linkage
+    7 | 	extern int ev[k];
+      | 	           ^~
+tests/cases/diag_vla.c:8:14: error: variable-sized object may not be initialized
+    8 | 	int init[k] = { 1 };
+      | 	            ^
+tests/cases/diag_vla.c:9:7: error: cannot jump from this goto statement to its label
+    9 | 	goto inside;
+      | 	     ^~~~~~
+tests/cases/diag_vla.c:11:7: note: jump bypasses initialization of variable length array
+   11 | 		int v[k];
+      | 		    ^
+tests/cases/diag_vla.c:17:2: error: cannot jump from switch statement to this case label
+   17 | 	case 1:
+      | 	^~~~
+tests/cases/diag_vla.c:16:7: note: jump bypasses initialization of variable length array
+   16 | 		int w[k];
+      | 		    ^
+tests/cases/diag_vla.c:20:13: error: compound literal cannot be of variable-length array type
+   20 | 	int *lit = (int[k]){ 0 };
+      | 	           ^~~~~~~~
+tests/cases/diag_vla.c:21:9: error: star modifier used outside of function prototype
+   21 | 	int ok[*];
+      | 	       ^
+exit: 1

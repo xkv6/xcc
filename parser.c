@@ -34,6 +34,8 @@ struct value {
 	ir_ref addr;     /* lvalue in memory (V_LVAL): its address */
 	u32 begin, end;  /* source range, for diagnostics */
 	u8 flags;
+	u8 bit_offset;   /* a bit-field lvalue (bit_width > 0): the bits within the unit at `addr` */
+	u8 bit_width;
 	i64 imm;
 };
 
@@ -88,6 +90,10 @@ struct global {
 	u8 is_static;
 	u8 defined;          /* has a definition (body, initializer or tentative) */
 	u8 initialized;
+	u8 dropped;          /* a string literal only used to initialize a char array: not emitted */
+	u8 is_thread_local;
+	u8 is_string;
+	u32 align;           /* _Alignas (0: the type's) */
 	u8 *data;            /* initial bytes (NULL: all zero) */
 	struct reloc *relocs;
 	u32 nrelocs, capr;
@@ -117,6 +123,9 @@ struct snapshot {
 	u32 n;
 	bool heap;  /* vals from xmalloc (outlives nested statements) vs. the arena */
 	struct var_state *vals;
+	u32 *decls; /* goto: the entity of each value (its decl_offset), or NULL */
+	u32 vla_seq; /* goto: VLA objects declared before it */
+	u32 at;      /* goto: where it is (offset of the label name) */
 };
 
 /* Control that will reach a Region input only later (switch default). */
@@ -149,9 +158,58 @@ struct jump_ctx {
 	u32 default_slot;
 	u32 default_offset;
 	bool has_default;
-	u32 cf_depth;          /* labels must be at this control-flow depth */
 	struct case_label *cases;
 	u32 ncases, capcases;
+	u32 scope_depth;       /* where the statement is: jumps out free deeper VLAs */
+	u32 vla_seq;           /* switch: VLA objects declared before it */
+};
+
+/*
+ * A label of the current function. Gotos before its definition are
+ * snapshots merged where it is defined. If gotos follow the definition
+ * (counted by the prescan), it becomes a merge with a Phi per variable,
+ * like a loop header, and every later goto appends an input; the last
+ * input is an IR_NONE placeholder until the end of the function.
+ */
+struct label {
+	u32 symbol;
+	struct token name;        /* definition, or the first goto */
+	bool defined, used;
+	u32 total, seen;          /* gotos in the function (prescan) / parsed so far */
+	struct snaplist pending;  /* forward gotos */
+	ir_ref region;            /* backward gotos: the merge (IR_NONE: none expected) */
+	ir_ref mem_phi;
+	ir_ref *phis;             /* per entity from fn_base (IR_NONE: none) */
+	u32 *decls;               /* the entity each Phi is for */
+	u32 nphis;
+};
+
+/* A lexer position to come back to (for steps, trial parses). */
+struct lex_state {
+	struct lexer lex;
+	struct token tok, prev;
+};
+
+/* The length (in elements) of a variable length array type, by `type.count`. */
+struct vla_length {
+	struct value count;      /* TY_ULONG: a constant, or a pinned node */
+	bool deferred;           /* a parameter's: evaluated when the function body starts */
+	bool known;              /* has a value (a deferred one once evaluated; `[*]` never) */
+	u32 proto_depth;         /* parameter list nesting it was declared in */
+	struct lex_state expr;   /* deferred: where the length expression is */
+};
+
+/* A block that allocated VLAs: the stack position to go back to when it ends. */
+struct vla_scope {
+	u32 depth;
+	ir_ref save;             /* pinned; IR_NONE if unreachable */
+};
+
+/* A VLA object in scope, for jumps into its scope (C11 6.8.6.1p1, 6.8.4.2p2). */
+struct vla_object {
+	u32 seq;
+	u32 depth;
+	struct token name;
 };
 
 struct parser {
@@ -198,9 +256,35 @@ struct parser {
 	type_id ret_type;
 	struct token fn_name;
 	u32 nreturns;
+	bool in_function;
+	i32 last_param;    /* entity of the last named parameter, or -1 (va_start) */
+	u32 nparams_ir;    /* Params of the function, including a hidden struct return pointer */
+	i32 func_global;   /* __func__ of the current function (global index), or -1 */
+	u32 ncompound;     /* file-scope compound literals, for their names */
 	struct jump_ctx *jumps;
-	u32 cf_depth;      /* nesting of if/loop/switch statements */
+	struct label *labels;
+	u32 nlabels, caplabels;
+	u32 *label_of;     /* per symbol: label index + 1, or 0 */
+	u32 label_of_cap;
 	u32 unevaluated;   /* inside sizeof or a short-circuited operand */
+	u32 silent;        /* diagnostics are counted, not reported (a trial parse) */
+	u32 silenced;
+	char tnames[4][128]; /* see tname() */
+	u32 *litbuf;       /* code units of the string literal being parsed */
+	u32 litcap;
+	u32 tname_next;
+
+	/* variable length arrays */
+	struct vla_length *vlas;
+	u32 nvlas, capvlas;
+	u32 vla_serial;    /* changes after each function: tells stale VLA types apart */
+	u32 proto_depth;   /* > 0 inside a parameter list */
+	u32 member_depth;  /* > 0 inside a struct/union member declarator */
+	struct vla_scope *vscopes;
+	u32 nvscopes, capvscopes;
+	struct vla_object *vobjs;
+	u32 nvobjs, capvobjs;
+	u32 vla_seq;       /* VLA objects declared so far in the function */
 
 	function_callback emit;
 	global_callback emit_global;
@@ -216,6 +300,10 @@ struct parser {
 
 static void error_at(struct parser *p, u32 offset, u32 length, const char *fmt, ...)
 {
+	if (p->silent) {
+		p->silenced += 1;
+		return;
+	}
 	va_list ap;
 	va_start(ap, fmt);
 	diag_report(p->d, DIAG_ERROR, offset, length, fmt, ap);
@@ -225,6 +313,10 @@ static void error_at(struct parser *p, u32 offset, u32 length, const char *fmt, 
 
 static void warning_at(struct parser *p, u32 offset, u32 length, const char *fmt, ...)
 {
+	if (p->silent) {
+		p->silenced += 1;
+		return;
+	}
 	p->suppress_notes = p->opt->no_warnings;
 	if (p->opt->no_warnings)
 		return;
@@ -236,6 +328,10 @@ static void warning_at(struct parser *p, u32 offset, u32 length, const char *fmt
 
 static void note_at(struct parser *p, u32 offset, u32 length, const char *fmt, ...)
 {
+	if (p->silent) {
+		p->silenced += 1;
+		return;
+	}
 	if (p->suppress_notes)
 		return;
 	va_list ap;
@@ -246,6 +342,10 @@ static void note_at(struct parser *p, u32 offset, u32 length, const char *fmt, .
 
 static void error_tok(struct parser *p, struct token t, const char *fmt, ...)
 {
+	if (p->silent) {
+		p->silenced += 1;
+		return;
+	}
 	va_list ap;
 	va_start(ap, fmt);
 	diag_report(p->d, DIAG_ERROR, t.offset, t.length ? t.length : 1, fmt, ap);
@@ -255,6 +355,10 @@ static void error_tok(struct parser *p, struct token t, const char *fmt, ...)
 
 static void error_value(struct parser *p, struct value v, const char *fmt, ...)
 {
+	if (p->silent) {
+		p->silenced += 1;
+		return;
+	}
 	va_list ap;
 	va_start(ap, fmt);
 	diag_report(p->d, DIAG_ERROR, v.begin, v.end > v.begin ? v.end - v.begin : 1, fmt, ap);
@@ -262,8 +366,13 @@ static void error_value(struct parser *p, struct value v, const char *fmt, ...)
 	p->suppress_notes = false;
 }
 
+/* A type's spelling for a message; NULL `buf`: one of a few rotating buffers (no big locals on deep paths). */
 static const char *tname(struct parser *p, type_id t, char *buf)
 {
+	if (!buf) {
+		buf = p->tnames[p->tname_next];
+		p->tname_next = (p->tname_next + 1) % 4;
+	}
 	return type_name(&p->types, t, buf, 128);
 }
 
@@ -328,10 +437,6 @@ static void skip_group(struct parser *p);
 static bool recover_unknown_type(struct parser *p, bool file_scope);
 
 /* Lexer position, for one-token lookahead and re-parsing (for-loop steps). */
-struct lex_state {
-	struct lexer lex;
-	struct token tok, prev;
-};
 
 static struct lex_state save_lex(struct parser *p)
 {
@@ -521,8 +626,13 @@ static void scope_push(struct parser *p)
 	p->scope_depth += 1;
 }
 
+static void vla_scope_exit(struct parser *p);
+static void vla_restore(struct parser *p, u32 depth);
+static bool vla_jump_ok(struct parser *p, u32 seq, u32 at, u32 at_len, const char *what);
+
 static void scope_pop(struct parser *p)
 {
+	vla_scope_exit(p);
 	while (p->nents && p->ents[p->nents - 1].depth == p->scope_depth) {
 		struct entity *e = &p->ents[--p->nents];
 		p->syms.syms[e->symbol].binding = e->prev;
@@ -562,7 +672,6 @@ static i32 declare(struct parser *p, struct token name, u8 kind, type_id type)
 
 	if (prev >= 0 && p->ents[prev].depth == p->scope_depth) {
 		struct entity *e = &p->ents[prev];
-		char a[128], b[128];
 		if (e->kind != kind) {
 			error_tok(p, name, "redefinition of '%.*s' as different kind of symbol", TOK(p, name));
 			note_at(p, e->decl_offset, e->decl_length, "previous definition is here");
@@ -572,7 +681,7 @@ static i32 declare(struct parser *p, struct token name, u8 kind, type_id type)
 			return prev; /* C11 allows repeating an identical typedef */
 		if (kind == ENT_TYPEDEF) {
 			error_tok(p, name, "typedef redefinition with different types ('%s' vs '%s')",
-				  tname(p, type, a), tname(p, e->type, b));
+				  tname(p, type, NULL), tname(p, e->type, NULL));
 			note_at(p, e->decl_offset, e->decl_length, "previous definition is here");
 			return -1;
 		}
@@ -639,6 +748,14 @@ static void on_subsume(void *ctx, ir_ref old, ir_ref replacement)
 		if (j->kind == JUMP_SWITCH)
 			follow_in_snapshot(&j->entry, old, replacement);
 	}
+	for (u32 i = 0; i < p->nlabels; i++)
+		follow_in_list(&p->labels[i].pending, old, replacement);
+	for (u32 i = 0; i < p->nvlas; i++)
+		if (p->vlas[i].count.node == old)
+			p->vlas[i].count.node = replacement;
+	for (u32 i = 0; i < p->nvscopes; i++)
+		if (p->vscopes[i].save == old)
+			p->vscopes[i].save = replacement;
 }
 
 /* ---------------------------------------------------------------- */
@@ -683,6 +800,8 @@ static void snapshot_release(struct parser *p, struct snapshot *s)
 	}
 	if (s->heap)
 		free(s->vals);
+	free(s->decls);
+	s->decls = NULL;
 	s->vals = NULL;
 	s->n = 0;
 }
@@ -994,9 +1113,9 @@ enum conv_context { CONV_INIT, CONV_ASSIGN, CONV_RETURN, CONV_ARG };
 static bool convert_implicit(struct parser *p, struct value *v, type_id to, enum conv_context ctx)
 {
 	struct types *ts = &p->types;
-	char a[128], b[128], what[400];
+	char what[400];
 	type_id from = v->type;
-	const char *tn = tname(p, to, a), *fn = tname(p, from, b);
+	const char *tn = tname(p, to, NULL), *fn = tname(p, from, NULL);
 
 	switch (ctx) {
 	case CONV_INIT: snprintf(what, sizeof(what), "initializing '%s' with an expression of type '%s'", tn, fn); break;
@@ -1096,8 +1215,7 @@ static bool require_scalar(struct parser *p, struct value v, const char *what)
 {
 	if (type_is_scalar(&p->types, v.type))
 		return true;
-	char a[128];
-	error_value(p, v, "%s requires expression of scalar type ('%s' invalid)", what, tname(p, v.type, a));
+	error_value(p, v, "%s requires expression of scalar type ('%s' invalid)", what, tname(p, v.type, NULL));
 	return false;
 }
 
@@ -1270,71 +1388,249 @@ static bool parse_float_literal(struct parser *p, struct token t, struct value *
 }
 
 /* Character constants (C11 6.4.4.4): type int, plain char is signed. */
+/* Encoding prefixes of string and character literals (C11 6.4.4.4, 6.4.5). */
+enum encoding { ENC_PLAIN, ENC_UTF8, ENC_UTF16, ENC_UTF32, ENC_WIDE };
+
+static bool ident_char(char c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/* The prefix of a string/character token (its lexeme starts after the opening quote). */
+static enum encoding literal_encoding(struct parser *p, struct token t)
+{
+	const char *s = p->lex.source;
+	u32 q = t.offset - 1; /* the quote */
+	if (q >= 2 && s[q - 2] == 'u' && s[q - 1] == '8' && (q == 2 || !ident_char(s[q - 3])))
+		return ENC_UTF8;
+	if (q >= 1 && (q == 1 || !ident_char(s[q - 2]))) {
+		switch (s[q - 1]) {
+		case 'L': return ENC_WIDE;
+		case 'u': return ENC_UTF16;
+		case 'U': return ENC_UTF32;
+		}
+	}
+	return ENC_PLAIN;
+}
+
+static u32 prefix_length(enum encoding e)
+{
+	return e == ENC_PLAIN ? 0 : e == ENC_UTF8 ? 2 : 1;
+}
+
+/* The element type of a literal with this encoding (Linux: wchar_t is int). */
+static type_id encoding_type(enum encoding e, bool is_char)
+{
+	switch (e) {
+	case ENC_UTF8: return is_char ? TY_UCHAR : TY_CHAR;
+	case ENC_UTF16: return TY_USHORT;
+	case ENC_UTF32: return TY_UINT;
+	case ENC_WIDE: return TY_INT;
+	default: return is_char ? TY_INT : TY_CHAR;
+	}
+}
+
+static u32 encoding_unit(enum encoding e)
+{
+	return e == ENC_UTF16 ? 2 : e == ENC_UTF32 || e == ENC_WIDE ? 4 : 1;
+}
+
+/*
+ * One character of a literal at s[*i]: an escape sequence or a source
+ * character (UTF-8 decoded unless `raw`). *ucn is set for a code point
+ * (a source character or \u/\U), cleared for a code unit (\x, octal, and
+ * the simple escapes, which are both). Returns -1 after an error.
+ */
+static i64 literal_char(struct parser *p, const char *s, u32 *i, u32 len, u32 base, u32 max_unit, bool raw, bool *ucn)
+{
+	u32 at = *i;
+	u32 c = (u8)s[(*i)++];
+	*ucn = false;
+	if (c != '\\') {
+		if (raw || c < 0x80)
+			return c;
+		/* UTF-8 in the source. */
+		u32 n = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+		u32 cp = n == 3 ? c & 7 : n == 2 ? c & 15 : c & 31;
+		for (u32 k = 0; k < n; k++) {
+			if (*i >= len || ((u8)s[*i] & 0xc0) != 0x80) {
+				error_at(p, base + at, 1, "illegal UTF-8 encoding in literal");
+				return -1;
+			}
+			cp = (cp << 6) | ((u8)s[(*i)++] & 0x3f);
+		}
+		if (!n) {
+			error_at(p, base + at, 1, "illegal UTF-8 encoding in literal");
+			return -1;
+		}
+		*ucn = true;
+		return cp;
+	}
+	c = (u8)s[(*i)++];
+	switch (c) {
+	case 'n': return '\n';
+	case 't': return '\t';
+	case 'r': return '\r';
+	case 'v': return '\v';
+	case 'b': return '\b';
+	case 'f': return '\f';
+	case 'a': return '\a';
+	case '\\': case '\'': case '"': case '?': return c;
+	case 'x': {
+		u64 v = 0;
+		u32 digits = 0;
+		while (*i < len && digit_value(s[*i]) < 16) {
+			if (v <= 0xffffffffu)
+				v = (v << 4) | (u32)digit_value(s[*i]);
+			(*i)++;
+			digits += 1;
+		}
+		if (!digits) {
+			error_at(p, base + at, 2, "\\x used with no following hex digits");
+			return -1;
+		}
+		if (v > max_unit) {
+			error_at(p, base + at, *i - at, "hex escape sequence out of range");
+			return -1;
+		}
+		return (i64)v;
+	}
+	case 'u':
+	case 'U': {
+		u32 want = c == 'u' ? 4 : 8, cp = 0;
+		for (u32 k = 0; k < want; k++, (*i)++) {
+			if (*i >= len || digit_value(s[*i]) >= 16) {
+				error_at(p, base + at, *i - at, "incomplete universal character name");
+				return -1;
+			}
+			cp = (cp << 4) | (u32)digit_value(s[*i]);
+		}
+		if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+			error_at(p, base + at, *i - at, "invalid universal character");
+			return -1;
+		}
+		if (cp < 0xa0 && cp != '$' && cp != '@' && cp != '`') {
+			if (cp >= 0x20 && cp < 0x7f)
+				error_at(p, base + at, *i - at, "character '%c' cannot be specified by a universal character name", (char)cp);
+			else
+				error_at(p, base + at, *i - at, "universal character name refers to a control character");
+			return -1;
+		}
+		*ucn = true;
+		return cp;
+	}
+	default:
+		if (c >= '0' && c <= '7') {
+			u32 v = c - '0';
+			for (u32 k = 0; k < 2 && *i < len && s[*i] >= '0' && s[*i] <= '7'; k++)
+				v = v * 8 + (u32)(s[(*i)++] - '0');
+			if (v > max_unit) {
+				error_at(p, base + at, *i - at, "octal escape sequence out of range");
+				return -1;
+			}
+			return v;
+		}
+		warning_at(p, base + at, 2, "unknown escape sequence '\\%c'", (char)c);
+		return c;
+	}
+}
+
+/* Encode code point `cp` as UTF-8 (1..4 bytes); returns the length. */
+static u32 utf8_encode(u32 cp, u8 *out)
+{
+	if (cp < 0x80) {
+		out[0] = (u8)cp;
+		return 1;
+	}
+	if (cp < 0x800) {
+		out[0] = (u8)(0xc0 | cp >> 6);
+		out[1] = (u8)(0x80 | (cp & 0x3f));
+		return 2;
+	}
+	if (cp < 0x10000) {
+		out[0] = (u8)(0xe0 | cp >> 12);
+		out[1] = (u8)(0x80 | ((cp >> 6) & 0x3f));
+		out[2] = (u8)(0x80 | (cp & 0x3f));
+		return 3;
+	}
+	out[0] = (u8)(0xf0 | cp >> 18);
+	out[1] = (u8)(0x80 | ((cp >> 12) & 0x3f));
+	out[2] = (u8)(0x80 | ((cp >> 6) & 0x3f));
+	out[3] = (u8)(0x80 | (cp & 0x3f));
+	return 4;
+}
+
+/* The code units of one literal character in encoding `e`; returns their number (up to 4). */
+static u32 encode_char(enum encoding e, u32 c, bool ucn, u32 *units)
+{
+	if (!ucn) {
+		units[0] = c; /* a code unit as written */
+		return 1;
+	}
+	switch (e) {
+	case ENC_UTF16:
+		if (c >= 0x10000) {
+			units[0] = 0xd800 + ((c - 0x10000) >> 10);
+			units[1] = 0xdc00 + ((c - 0x10000) & 0x3ff);
+			return 2;
+		}
+		units[0] = c;
+		return 1;
+	case ENC_UTF32:
+	case ENC_WIDE:
+		units[0] = c;
+		return 1;
+	default: {
+		u8 b[4];
+		u32 n = utf8_encode(c, b);
+		for (u32 k = 0; k < n; k++)
+			units[k] = b[k];
+		return n;
+	}
+	}
+}
+
 static bool parse_char_literal(struct parser *p, struct token t, struct value *out)
 {
+	enum encoding e = literal_encoding(p, t);
 	const char *s = p->lex.source + t.offset;
+	u32 begin = t.offset - 1 - prefix_length(e), end = t.offset + t.length + 1;
+	type_id type = encoding_type(e, true);
+	u32 bits = encoding_unit(e) * 8;
+	u32 max_unit = bits >= 32 ? 0xffffffffu : (1u << bits) - 1;
 	u32 n = 0;
 	i64 value = 0;
 
 	for (u32 i = 0; i < t.length;) {
+		bool ucn;
 		u32 at = i;
-		u32 c = (u8)s[i++];
-		if (c == '\\') {
-			c = (u8)s[i++];
-			switch (c) {
-			case 'n': c = '\n'; break;
-			case 't': c = '\t'; break;
-			case 'r': c = '\r'; break;
-			case 'v': c = '\v'; break;
-			case 'b': c = '\b'; break;
-			case 'f': c = '\f'; break;
-			case 'a': c = '\a'; break;
-			case '\\': case '\'': case '"': case '?': break;
-			case 'x': {
-				u32 v = 0, digits = 0;
-				while (i < t.length && digit_value(s[i]) < 16 && v <= 0xfff) {
-					v = (v << 4) | (u32)digit_value(s[i++]);
-					digits += 1;
-				}
-				if (!digits) {
-					error_at(p, t.offset + at, 2, "\\x used with no following hex digits");
-					return false;
-				}
-				if (v > 0xff) {
-					error_at(p, t.offset + at, i - at, "hex escape sequence out of range");
-					return false;
-				}
-				c = v;
-				break;
-			}
-			default:
-				if (c >= '0' && c <= '7') {
-					u32 v = c - '0';
-					for (u32 k = 0; k < 2 && i < t.length && s[i] >= '0' && s[i] <= '7'; k++)
-						v = v * 8 + (u32)(s[i++] - '0');
-					if (v > 0xff) {
-						error_at(p, t.offset + at, i - at, "octal escape sequence out of range");
-						return false;
-					}
-					c = v;
-				} else {
-					warning_at(p, t.offset + at, 2, "unknown escape sequence '\\%c'", (char)c);
-				}
-			}
+		i64 c = literal_char(p, s, &i, t.length, t.offset, max_unit, false, &ucn);
+		if (c < 0)
+			c = 0; /* reported: go on with some value */
+		u32 units[4];
+		u32 k = encode_char(e, (u32)c, ucn, units);
+		if (e != ENC_PLAIN && (k > 1 || (e == ENC_UTF8 && ucn && c >= 0x80))) {
+			error_at(p, t.offset + at, i - at, "character too large for enclosing character literal type");
+			k = 1;
+			units[0] = 0;
 		}
-		value = (value << 8) | (i64)(u8)c;
-		n += 1;
+		if (e != ENC_PLAIN && n == 1) {
+			warning_at(p, t.offset + at, t.length - at, "extraneous characters in character constant ignored");
+			break;
+		}
+		for (u32 j = 0; j < k; j++, n++)
+			value = e == ENC_PLAIN ? (value << 8) | (i64)(units[j] & 0xff) : (i64)units[j];
 	}
 
-	if (n == 1)
-		value = (i64)(signed char)(u8)value; /* plain char is signed */
-	else
-		warning_at(p, t.offset - 1, t.length + 2, "multi-character character constant");
-
-	*out = imm_value(TY_INT, ir_normalize(IR_I32, value), t.offset - 1, t.offset + t.length + 1, V_ICE);
+	if (e == ENC_PLAIN) {
+		if (n == 1)
+			value = (i64)(signed char)(u8)value; /* plain char is signed */
+		else
+			warning_at(p, begin, end - begin, "multi-character character constant");
+	}
+	*out = imm_value(type, ir_normalize(type_ir(&p->types, type), value), begin, end, V_ICE);
 	return true;
 }
-
 
 /* ---------------------------------------------------------------- */
 /* Static storage and memory accesses                               */
@@ -1351,7 +1647,7 @@ static u32 new_global(struct parser *p, const char *name, u32 length, type_id ty
 	}
 	u32 g = p->nglobals++;
 	p->globals[g] = (struct global) { .symbol = g, .type = type, .decl_offset = decl_offset, .decl_length = decl_length };
-	p->symbols[g] = (struct ir_symbol) { name, length };
+	p->symbols[g] = (struct ir_symbol) { .name = name, .length = length };
 	return g;
 }
 
@@ -1421,6 +1717,98 @@ static struct value load_scalar(struct parser *p, ir_ref addr, type_id t, u32 be
 }
 
 /*
+ * The type a bit-field reads as (C11 6.3.1.1p2): narrower than int, or
+ * of int's rank and width, it promotes to int (unsigned int for a full
+ * 32-bit unsigned one); wider declared types keep their type (GCC).
+ */
+static type_id bitfield_type(struct parser *p, type_id declared, u32 width)
+{
+	struct types *ts = &p->types;
+	type_id t = type_unqualified(ts, declared);
+	if (type_kind(ts, t) == TY_BOOL || type_get(ts, t)->size > 4)
+		return t;
+	if (width < 32 || type_is_signed(ts, t))
+		return TY_INT;
+	return TY_UINT;
+}
+
+/* The low `width` bits of `v` (of type `declared`), sign- or zero-extended, as the bit-field reads them. */
+static struct value bitfield_truncate(struct parser *p, struct value v, type_id declared, u32 width)
+{
+	struct types *ts = &p->types;
+	type_id t = type_unqualified(ts, declared);
+	u32 bits = type_get(ts, t)->size * 8;
+	bool sgn = type_is_signed(ts, t);
+	type_id rt = bitfield_type(p, t, width);
+	if (width < bits) {
+		struct ctype ct = irt(p, t);
+		u32 sh = bits - width;
+		if (is_imm(v)) {
+			u64 field = (1ull << width) - 1, low = (u64)v.imm & field;
+			if (sgn && width && (low >> (width - 1)) & 1)
+				low |= ~field;
+			v.imm = ir_normalize(ct, (i64)low);
+		} else {
+			ir_ref x = ir_binary(&p->ir, NODE_SHL, v.node, ir_const(&p->ir, ct, sh));
+			x = ir_binary(&p->ir, sgn ? NODE_SAR : NODE_SHR, x, ir_const(&p->ir, ct, sh));
+			v = from_node(p, x, t, v.begin, v.end, v.flags);
+		}
+	}
+	v.type = t;
+	return convert(p, v, rt);
+}
+
+/* Read the bit-field at `addr` (its storage unit). */
+static struct value load_bitfield(struct parser *p, ir_ref addr, type_id declared, u32 off, u32 width, u32 begin, u32 end)
+{
+	struct types *ts = &p->types;
+	if (!live(p->ctrl))
+		return imm_value(bitfield_type(p, declared, width), 0, begin, end, 0);
+	struct value unit = load_scalar(p, addr, declared, begin, end);
+	type_id t = type_unqualified(ts, declared);
+	if (off) {
+		/* Move the field to the low bits; truncation then extends it. */
+		struct ctype ct = irt(p, t);
+		if (is_imm(unit)) {
+			unit.imm = ir_normalize(ct, (i64)((u64)unit.imm >> off));
+		} else {
+			ir_ref x = ir_binary(&p->ir, NODE_SHR, unit.node, ir_const(&p->ir, ct, off));
+			unit = from_node(p, x, t, begin, end, 0);
+		}
+	}
+	return bitfield_truncate(p, unit, t, width);
+}
+
+static void store_to(struct parser *p, ir_ref addr, type_id t, struct value v);
+
+/* Write `v` (converted to the bit-field's declared type) into the bits of the unit at `addr`. */
+static void store_bitfield(struct parser *p, ir_ref addr, type_id declared, u32 off, u32 width, struct value v)
+{
+	struct types *ts = &p->types;
+	if (!live(p->ctrl))
+		return;
+	type_id t = type_unqualified(ts, declared);
+	struct ctype ct = irt(p, t);
+	u32 bits = type_get(ts, t)->size * 8;
+	u64 field = width >= 64 ? ~0ull : (1ull << width) - 1;
+	u64 mask = field << off;
+	pin(p, addr);
+	struct value unit = load_scalar(p, addr, declared, 0, 0);
+	ir_ref kept = width == bits ? IR_NONE
+		      : ir_binary(&p->ir, NODE_AND, materialize(p, unit), ir_const(&p->ir, ct, ir_normalize(ct, (i64)~mask)));
+	if (width == bits)
+		discard(p, unit);
+	pin(p, kept);
+	ir_ref bitsv = ir_binary(&p->ir, NODE_AND, materialize(p, v), ir_const(&p->ir, ct, ir_normalize(ct, (i64)field)));
+	if (off)
+		bitsv = ir_binary(&p->ir, NODE_SHL, bitsv, ir_const(&p->ir, ct, off));
+	unpin(p, kept);
+	ir_ref merged = kept ? ir_binary(&p->ir, NODE_OR, kept, bitsv) : bitsv;
+	store_to(p, addr, declared, from_node(p, merged, t, 0, 0, 0));
+	unpin(p, addr);
+}
+
+/*
  * Turn an expression into a value (C11 6.3.2.1): load an lvalue in
  * memory, decay arrays and functions to pointers. Aggregates are
  * represented by their address.
@@ -1452,7 +1840,8 @@ static void rvalue(struct parser *p, struct value *v)
 		v->type = type_unqualified(ts, t);
 		return;
 	default: {
-		struct value r = load_scalar(p, addr, t, v->begin, v->end);
+		struct value r = v->bit_width ? load_bitfield(p, addr, t, v->bit_offset, v->bit_width, v->begin, v->end)
+					      : load_scalar(p, addr, t, v->begin, v->end);
 		r.flags |= keep;
 		*v = r;
 	}
@@ -1493,99 +1882,77 @@ static ir_ref offset_addr(struct parser *p, ir_ref addr, u32 offset)
 	return r;
 }
 
-/* Decode one escape sequence at s[*i] (after the backslash); -1 after an error. */
-static i32 decode_escape(struct parser *p, const char *s, u32 *i, u32 len, u32 base_offset)
-{
-	u32 at = *i - 1;
-	u32 c = (u8)s[(*i)++];
-	switch (c) {
-	case 'n': return '\n';
-	case 't': return '\t';
-	case 'r': return '\r';
-	case 'v': return '\v';
-	case 'b': return '\b';
-	case 'f': return '\f';
-	case 'a': return '\a';
-	case '\\': case '\'': case '"': case '?': return (i32)c;
-	case 'x': {
-		u32 v = 0, digits = 0;
-		while (*i < len && digit_value(s[*i]) < 16 && v <= 0xfff) {
-			v = (v << 4) | (u32)digit_value(s[(*i)++]);
-			digits += 1;
-		}
-		if (!digits) {
-			error_at(p, base_offset + at, 2, "\\x used with no following hex digits");
-			return -1;
-		}
-		if (v > 0xff) {
-			error_at(p, base_offset + at, *i - at, "hex escape sequence out of range");
-			return -1;
-		}
-		return (i32)v;
-	}
-	default:
-		if (c >= '0' && c <= '7') {
-			u32 v = c - '0';
-			for (u32 k = 0; k < 2 && *i < len && s[*i] >= '0' && s[*i] <= '7'; k++)
-				v = v * 8 + (u32)(s[(*i)++] - '0');
-			if (v > 0xff) {
-				error_at(p, base_offset + at, *i - at, "octal escape sequence out of range");
-				return -1;
-			}
-			return (i32)v;
-		}
-		warning_at(p, base_offset + at, 2, "unknown escape sequence '\\%c'", (char)c);
-		return (i32)c;
-	}
-}
-
-/* String literal(s), concatenated: a char array with static storage (C11 6.4.5). */
+/*
+ * String literal(s), concatenated (C11 6.4.5): an array with static
+ * storage, of char, or of char16_t/char32_t/wchar_t for u"", U"", L"".
+ * A prefix applies to the unprefixed pieces of the concatenation.
+ */
 static bool parse_string_literal(struct parser *p, struct value *out)
 {
-	u8 stack[256];
-	u8 *buf = stack;
-	u32 n = 0, cap = sizeof(stack);
-	u32 begin = p->tok.offset - 1;
+	u32 *buf = p->litbuf; /* the parser's: no big buffer on the (deep) expression stack */
+	u32 n = 0, cap = p->litcap;
+	enum encoding e = ENC_PLAIN;
+	u32 begin = p->tok.offset - 1 - prefix_length(literal_encoding(p, p->tok));
 	bool ok = true;
 
+	/* The encoding of the whole: the prefixes must agree. */
+	struct lex_state at = save_lex(p);
+	struct token first_prefixed = { 0 };
+	for (; match_peek(p, TOKEN_STRING); advance(p)) {
+		enum encoding pe = literal_encoding(p, p->tok);
+		if (pe == ENC_PLAIN)
+			continue;
+		if (e == ENC_PLAIN) {
+			e = pe;
+			first_prefixed = p->tok;
+		} else if (pe != e) {
+			error_tok(p, p->tok, "unsupported non-standard concatenation of string literals");
+			note_at(p, first_prefixed.offset, first_prefixed.length, "previous literal is here");
+			ok = false;
+		}
+	}
+	restore_lex(p, at);
+
+	u32 unit = encoding_unit(e);
+	u32 max_unit = unit == 4 ? 0xffffffffu : unit == 2 ? 0xffff : 0xff;
 	while (match_peek(p, TOKEN_STRING)) {
 		struct token t = p->tok;
 		const char *s = p->lex.source + t.offset;
 		for (u32 i = 0; i < t.length;) {
-			i32 c;
-			if (s[i] == '\\') {
-				i += 1;
-				c = decode_escape(p, s, &i, t.length, t.offset);
-				if (c < 0)
-					ok = false;
-			} else {
-				c = (u8)s[i++];
+			bool ucn;
+			/* Plain and u8 strings keep the source bytes as they are. */
+			i64 c = literal_char(p, s, &i, t.length, t.offset, max_unit, unit == 1, &ucn);
+			if (c < 0)
+				continue; /* reported; the literal is still usable */
+			u32 units[4];
+			u32 k = encode_char(e, (u32)c, ucn, units);
+			if (n + k + 1 >= cap) {
+				cap = cap ? cap * 2 : 256;
+				buf = p->litbuf = xrealloc(buf, cap * sizeof(*buf));
+				p->litcap = cap;
 			}
-			if (n + 1 >= cap) {
-				cap *= 2;
-				if (buf == stack) {
-					buf = xmalloc(cap);
-					memcpy(buf, stack, n);
-				} else {
-					buf = xrealloc(buf, cap);
-				}
-			}
-			buf[n++] = (u8)c;
+			for (u32 j = 0; j < k; j++)
+				buf[n++] = units[j];
 		}
 		advance(p);
 	}
-	buf[n++] = '\0';
+	if (n + 1 >= cap) {
+		cap = cap ? cap * 2 : 256;
+		buf = p->litbuf = xrealloc(buf, cap * sizeof(*buf));
+		p->litcap = cap;
+	}
+	buf[n++] = 0;
 
 	char name[32];
 	int len = snprintf(name, sizeof(name), ".str.%u", p->nstrings++);
-	type_id t = type_array(&p->types, TY_CHAR, n, true);
+	type_id t = type_array(&p->types, encoding_type(e, false), n, true);
 	u32 g = new_global(p, keep_name(p, name, (u32)len), (u32)len, t, begin, prev_end(p) - begin);
 	struct global *gl = &p->globals[g];
-	gl->is_static = gl->defined = gl->initialized = true;
-	gl->data = xmalloc(n);
-	memcpy(gl->data, buf, n);
-	if (buf != stack)
-		free(buf);
+	gl->is_static = gl->defined = gl->initialized = gl->is_string = true;
+	gl->data = xmalloc(n * unit);
+	for (u32 i = 0; i < n; i++)
+		for (u32 b = 0; b < unit; b++)
+			gl->data[i * unit + b] = (u8)(buf[i] >> (8 * b)); /* little endian */
 
 	*out = lvalue_at(ir_global(&p->ir, g), t, begin, prev_end(p) + 1); /* + the closing quote */
 	out->flags |= V_STRING;
@@ -1609,17 +1976,31 @@ struct declspec {
 	type_id type;
 	u8 storage;
 	u32 storage_offset, storage_length;
-	bool is_inline, is_noreturn;
+	bool is_inline, is_noreturn, is_thread_local;
+	u32 align;          /* _Alignas (0: none) */
+	struct token align_tok, thread_tok;
 	u32 offset;
 	bool declared_tag; /* `enum e { ... }` or `enum e;` declares something */
 };
+
+static bool spelled(struct parser *p, struct token t, const char *word)
+{
+	usize n = strlen(word);
+	return t.length == n && !memcmp(p->lex.source + t.offset, word, n);
+}
+
+/* `__builtin_va_list` is a predefined type name (unless redeclared). */
+static bool is_builtin_va_list(struct parser *p, struct token t)
+{
+	return t.length == 17 && spelled(p, t, "__builtin_va_list") && lookup(p, t) < 0;
+}
 
 static bool is_typedef_name(struct parser *p, struct token t)
 {
 	if (t.type != TOKEN_IDENTIFIER)
 		return false;
 	i32 e = lookup(p, t);
-	return e >= 0 && p->ents[e].kind == ENT_TYPEDEF;
+	return (e >= 0 && p->ents[e].kind == ENT_TYPEDEF) || (e < 0 && is_builtin_va_list(p, t));
 }
 
 static bool starts_type_name(struct parser *p)
@@ -1793,13 +2174,47 @@ static i32 tag_in_scope(struct parser *p, struct token name)
 }
 
 /* `struct tag { members }`, `struct tag`, `union ...` (C11 6.7.2.1); the keyword is consumed. */
+/* `: width` after a member declarator (C11 6.7.2.1p4-5). */
+static bool parse_bitfield_width(struct parser *p, struct token name, type_id t, struct member *bf)
+{
+	struct types *ts = &p->types;
+	struct value w;
+	char what[160];
+	if (name.length)
+		snprintf(what, sizeof(what), "bit-field '%.*s'", TOK(p, name));
+	else
+		snprintf(what, sizeof(what), "anonymous bit-field");
+	if (!parse_ice(p, &w, "bit-field width"))
+		return false;
+	if (!type_is_integer(ts, t)) {
+		error_tok(p, name.length ? name : p->prev, "%s has non-integral type '%s'", what, tname(p, t, NULL));
+		return false;
+	}
+	u32 bits = type_kind(ts, type_unqualified(ts, t)) == TY_BOOL ? 1 : type_get(ts, t)->size * 8;
+	if (w.imm < 0) {
+		error_value(p, w, "%s has negative width (%" PRId64 ")", what, w.imm);
+		return false;
+	}
+	if ((u64)w.imm > bits) {
+		error_value(p, w, "width of %s (%" PRId64 " bits) exceeds the width of its type (%u bit%s)", what, w.imm, bits,
+			    bits == 1 ? "" : "s");
+		return false;
+	}
+	if (w.imm == 0 && name.length) {
+		error_tok(p, name, "named bit-field '%.*s' has zero width", TOK(p, name));
+		return false;
+	}
+	bf->bit_width = (u8)w.imm;
+	bf->flags = MF_BITFIELD;
+	return true;
+}
+
 static bool parse_record(struct parser *p, struct declspec *ds, bool is_union, type_id *out)
 {
 	struct types *ts = &p->types;
 	const char *kw = is_union ? "union" : "struct";
 	struct token name = { .offset = p->tok.offset, .length = 0 };
 	type_id rec = 0;
-	char a[128];
 
 	if (match_peek(p, TOKEN_IDENTIFIER)) {
 		name = p->tok;
@@ -1878,25 +2293,40 @@ static bool parse_record(struct parser *p, struct declspec *ds, bool is_union, t
 					cap = cap ? cap * 2 : 8;
 					members = xrealloc(members, cap * sizeof(*members));
 				}
-				members[n++] = (struct member) { UINT32_MAX, at.offset, 0, mds.type, 0 };
+				members[n++] = (struct member) { MEMBER_ANONYMOUS, at.offset, 0, mds.type, 0, .align = mds.align };
 			} else {
 				warning_at(p, at.offset, p->prev.offset - at.offset, "declaration does not declare anything");
 			}
 			continue;
 		}
 		for (;;) {
-			struct token mname;
-			type_id mt;
-			if (!parse_declarator_for_member(p, mds.type, &mname, &mt)) {
+			struct token mname = { .offset = p->tok.offset, .length = 0 };
+			type_id mt = mds.type;
+			/* `int : 3;` is an unnamed bit-field: no declarator. */
+			p->member_depth += 1;
+			bool declared = match_peek(p, TOKEN_COLON) || parse_declarator_for_member(p, mds.type, &mname, &mt);
+			p->member_depth -= 1;
+			if (!declared) {
 				ok = false;
 				break;
 			}
-			if (match(p, TOKEN_COLON)) {
-				error_tok(p, p->prev, "bit-fields are not supported yet");
-				struct value w;
-				if (parse_ice(p, &w, "bit-field width"))
-					discard(p, w);
+			struct member bf = { 0 };
+			if (match(p, TOKEN_COLON) && !parse_bitfield_width(p, mname, mt, &bf))
 				ok = false;
+			if (!mname.length) {
+				if (!(bf.flags & MF_BITFIELD))
+					break; /* reported by parse_bitfield_width */
+				bf.symbol = MEMBER_UNNAMED;
+				bf.name_offset = mname.offset;
+				bf.type = mt;
+				if (n == cap) {
+					cap = cap ? cap * 2 : 8;
+					members = xrealloc(members, cap * sizeof(*members));
+				}
+				members[n++] = bf;
+				if (!match(p, TOKEN_COMMA))
+					break;
+				continue;
 			}
 			u32 sym = symbols_intern(&p->syms, mname.offset, mname.length);
 			bool flexible = type_is_array(ts, mt) && !type_is_complete(ts, mt);
@@ -1904,7 +2334,7 @@ static bool parse_record(struct parser *p, struct declspec *ds, bool is_union, t
 				error_tok(p, mname, "field '%.*s' declared as a function", TOK(p, mname));
 				ok = false;
 			} else if (!type_is_complete(ts, mt) && !flexible) {
-				error_tok(p, mname, "field has incomplete type '%s'", tname(p, mt, a));
+				error_tok(p, mname, "field has incomplete type '%s'", tname(p, mt, NULL));
 				ok = false;
 			} else if (type_is_void(ts, mt)) {
 				error_tok(p, mname, "field has incomplete type 'void'");
@@ -1921,7 +2351,12 @@ static bool parse_record(struct parser *p, struct declspec *ds, bool is_union, t
 				cap = cap ? cap * 2 : 8;
 				members = xrealloc(members, cap * sizeof(*members));
 			}
-			members[n++] = (struct member) { sym, mname.offset, mname.length, mt, 0 };
+			members[n++] = (struct member) { sym, mname.offset, mname.length, mt, 0, .align = mds.align,
+							  .bit_width = bf.bit_width, .flags = bf.flags };
+			if (mds.align && (bf.flags & MF_BITFIELD)) {
+				error_tok(p, mname, "'_Alignas' attribute cannot be applied to a bit-field");
+				ok = false;
+			}
 			if (!match(p, TOKEN_COMMA))
 				break;
 		}
@@ -1938,7 +2373,7 @@ static bool parse_record(struct parser *p, struct declspec *ds, bool is_union, t
 				 is_union ? "flexible array member '%.*s' in a union is not allowed"
 					  : i != n - 1 ? "flexible array member '%.*s' with type '%s' is not at the end of struct"
 						       : "flexible array member '%.*s' not allowed in otherwise empty struct",
-				 (int)members[i].name_length, p->lex.source + members[i].name_offset, tname(p, members[i].type, a));
+				 (int)members[i].name_length, p->lex.source + members[i].name_offset, tname(p, members[i].type, NULL));
 			ok = false;
 		}
 	}
@@ -1949,6 +2384,68 @@ static bool parse_record(struct parser *p, struct declspec *ds, bool is_union, t
 	free(members);
 	*out = rec;
 	(void)ok;
+	return true;
+}
+
+static bool parse_type_name(struct parser *p, type_id *out);
+static bool parse_unevaluated_operand(struct parser *p, struct value *v);
+
+/* `_Alignas(type-name)` or `_Alignas(constant-expression)` (C11 6.7.5). */
+static bool parse_alignas(struct parser *p, struct token kw, u32 *out)
+{
+	struct types *ts = &p->types;
+	struct token open = p->tok;
+	if (!expect(p, TOKEN_LPAREN, "'(' after '_Alignas'"))
+		return false;
+	*out = 0;
+	if (starts_type_name(p)) {
+		type_id t;
+		if (!parse_type_name(p, &t))
+			return false;
+		if (!type_is_complete(ts, t) || type_kind(ts, t) == TY_FUNCTION) {
+			error_tok(p, kw, "invalid application of '_Alignas' to an incomplete type '%s'", tname(p, t, NULL));
+		} else {
+			*out = type_get(ts, t)->align;
+		}
+	} else {
+		struct value v;
+		if (!parse_ice(p, &v, "alignment"))
+			return false;
+		if (v.imm < 0 || (v.imm & (v.imm - 1)) || v.imm > (1 << 15)) {
+			error_value(p, v, v.imm > (1 << 15) && !(v.imm & (v.imm - 1)) ? "requested alignment must be %d bytes or smaller"
+				    : "requested alignment is not a power of 2", 1 << 15);
+		} else {
+			*out = (u32)v.imm;
+		}
+	}
+	return expect_closing(p, TOKEN_RPAREN, "')'", open);
+}
+
+/* `typeof(expression or type-name)`, `typeof_unqual(...)` (C23 6.7.2.5). */
+static bool parse_typeof(struct parser *p, struct token kw, type_id *out)
+{
+	struct types *ts = &p->types;
+	struct token open = p->tok;
+	if (!expect(p, TOKEN_LPAREN, "'(' after 'typeof'"))
+		return false;
+	type_id t;
+	if (starts_type_name(p)) {
+		if (!parse_type_name(p, &t))
+			return false;
+	} else {
+		/* The type of the expression as written: no lvalue conversion, not evaluated. */
+		struct value v;
+		if (!parse_unevaluated_operand(p, &v))
+			return false;
+		if (v.bit_width) {
+			error_value(p, v, "'typeof' applied to a bit-field");
+			return false;
+		}
+		t = v.type;
+	}
+	if (!expect_closing(p, TOKEN_RPAREN, "')'", open))
+		return false;
+	*out = kw.type == TOKEN_TYPEOF_UNQUAL ? type_unqualified(ts, t) : t;
 	return true;
 }
 
@@ -2001,9 +2498,32 @@ static bool parse_declspec(struct parser *p, struct declspec *ds, bool allow_sto
 			ds->is_noreturn = true;
 			advance(p);
 			continue;
-		case TOKEN_THREAD_LOCAL: case TOKEN_ALIGNAS: case TOKEN_ATOMIC:
+		case TOKEN_THREAD_LOCAL:
+			advance(p);
+			if (!allow_storage) {
+				error_tok(p, t, "type name does not allow storage class to be specified");
+				continue;
+			}
+			if (ds->is_thread_local)
+				warning_at(p, t.offset, t.length, "duplicate '%.*s' declaration specifier", TOK(p, t));
+			ds->is_thread_local = true;
+			ds->thread_tok = t;
+			continue;
+		case TOKEN_ALIGNAS: {
+			advance(p);
+			u32 al;
+			if (!parse_alignas(p, t, &al))
+				return false;
+			if (al > ds->align)
+				ds->align = al;
+			ds->align_tok = t;
+			continue;
+		}
+		case TOKEN_ATOMIC:
 			error_tok(p, t, "'%.*s' is not supported yet", TOK(p, t));
 			advance(p);
+			if (match_peek(p, TOKEN_LPAREN))
+				skip_group(p);
 			continue;
 		case TOKEN_VOID: add = B_VOID; break;
 		case TOKEN_CHAR: add = B_CHAR; break;
@@ -2065,7 +2585,18 @@ static bool parse_declspec(struct parser *p, struct declspec *ds, bool allow_sto
 			base = B_OTHER;
 			first = t;
 			continue;
-		case TOKEN_COMPLEX: case TOKEN_IMAGINARY: case TOKEN_BITINT: case TOKEN_TYPEOF: case TOKEN_TYPEOF_UNQUAL:
+		case TOKEN_TYPEOF: case TOKEN_TYPEOF_UNQUAL:
+			advance(p);
+			if (base) {
+				error_tok(p, t, "cannot combine with previous '%.*s' declaration specifier", TOK(p, first));
+				return false;
+			}
+			if (!parse_typeof(p, t, &other))
+				return false;
+			base = B_OTHER;
+			first = t;
+			continue;
+		case TOKEN_COMPLEX: case TOKEN_IMAGINARY: case TOKEN_BITINT:
 			error_tok(p, t, "'%.*s' is not supported yet", TOK(p, t));
 			advance(p);
 			if (match_peek(p, TOKEN_LPAREN))
@@ -2073,7 +2604,8 @@ static bool parse_declspec(struct parser *p, struct declspec *ds, bool allow_sto
 			continue;
 		case TOKEN_IDENTIFIER:
 			if (!base && !nlong && !nshort && !nsigned && !nunsigned && is_typedef_name(p, t)) {
-				other = p->ents[lookup(p, t)].type;
+				i32 e = lookup(p, t);
+				other = e >= 0 ? p->ents[e].type : type_va_list(&p->types);
 				base = B_OTHER;
 				first = t;
 				advance(p);
@@ -2102,7 +2634,7 @@ static bool parse_declspec(struct parser *p, struct declspec *ds, bool allow_sto
 done:;
 	bool sized = nlong || nshort, sign = nsigned || nunsigned;
 	if (!base && !sized && !sign) {
-		if (!quals && !ds->storage && !ds->is_inline && !ds->is_noreturn)
+		if (!quals && !ds->storage && !ds->is_inline && !ds->is_noreturn && !ds->is_thread_local && !ds->align)
 			return false; /* not a declaration */
 		error_at(p, p->tok.offset, p->tok.length ? p->tok.length : 1,
 			 "type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int");
@@ -2207,12 +2739,203 @@ static void report_undeclared(struct parser *p, struct token name)
 	error_tok(p, name, "use of undeclared identifier '%.*s'", TOK(p, name));
 }
 
+static bool parse_unevaluated(struct parser *p, struct value *v);
+
+/* The va_list argument of a va_* builtin: its address (the array decays). */
+static bool va_list_arg(struct parser *p, struct token builtin, ir_ref *addr)
+{
+	struct types *ts = &p->types;
+	struct value v;
+	if (!parse_assignment(p, &v))
+		return false;
+	rvalue(p, &v);
+	type_va_list(ts);
+	if (!type_is_pointer(ts, v.type) || type_unqualified(ts, type_base(ts, v.type)) != ts->va_list_tag) {
+		error_value(p, v, "passing '%s' to parameter of incompatible type '__builtin_va_list' in '%.*s'",
+			    tname(p, v.type, NULL), TOK(p, builtin));
+		discard(p, v);
+		return false;
+	}
+	*addr = materialize(p, v);
+	ir_escape(&p->ir, *addr); /* the target code reads and writes it */
+	return true;
+}
+
+/*
+ * __builtin_va_start(ap, last), __builtin_va_arg(ap, type),
+ * __builtin_va_end(ap), __builtin_va_copy(dst, src): what <stdarg.h>'s
+ * macros expand to.
+ */
+static bool parse_va_builtin(struct parser *p, struct token name, struct value *out)
+{
+	struct types *ts = &p->types;
+	enum { VA_START, VA_ARG, VA_END, VA_COPY } which;
+	if (spelled(p, name, "__builtin_va_start"))
+		which = VA_START;
+	else if (spelled(p, name, "__builtin_va_arg"))
+		which = VA_ARG;
+	else if (spelled(p, name, "__builtin_va_end"))
+		which = VA_END;
+	else if (spelled(p, name, "__builtin_va_copy"))
+		which = VA_COPY;
+	else {
+		error_tok(p, name, "use of unknown builtin '%.*s'", TOK(p, name));
+		parser_sync(p);
+		return false;
+	}
+	struct token open = p->tok;
+	advance(p);
+	ir_ref ap = IR_NONE;
+	if (!va_list_arg(p, name, &ap)) {
+		parser_sync(p);
+		return false;
+	}
+	pin(p, ap);
+	bool ok = true;
+	*out = imm_value(TY_VOID, 0, name.offset, name.offset, V_EFFECT);
+
+	switch (which) {
+	case VA_START:
+		if (!p->in_function || !(type_get(ts, p->fn_type)->flags & TF_VARIADIC)) {
+			error_tok(p, name, "'va_start' used in function with fixed args");
+			ok = false;
+		}
+		if (match(p, TOKEN_COMMA)) {
+			/* C23 makes the parameter name optional; it must be the last one. */
+			struct token last = p->tok;
+			struct value v;
+			if (!parse_unevaluated(p, &v)) {
+				ok = false;
+				break;
+			}
+			i32 e = last.type == TOKEN_IDENTIFIER ? lookup(p, last) : -1;
+			if (ok && (e < 0 || e != p->last_param))
+				warning_at(p, v.begin, v.end - v.begin, "second argument to 'va_start' is not the last named parameter");
+		}
+		if (ok && live(p->ctrl))
+			set_mem(p, ir_va_start(&p->ir, p->ctrl, p->mem, ap, p->nparams_ir));
+		break;
+	case VA_ARG: {
+		if (!expect(p, TOKEN_COMMA, "','")) {
+			ok = false;
+			break;
+		}
+		struct token at = p->tok;
+		type_id t;
+		if (!parse_type_name(p, &t)) {
+			ok = false;
+			break;
+		}
+		u32 end = prev_end(p);
+		t = type_unqualified(ts, t);
+		if (!type_is_complete(ts, t) || type_kind(ts, t) == TY_FUNCTION || type_is_array(ts, t)) {
+			error_at(p, at.offset, end - at.offset, "second argument to 'va_arg' is of %s type '%s'",
+				 type_is_array(ts, t) ? "array" : "incomplete", tname(p, t, NULL));
+			ok = false;
+			break;
+		}
+		if (type_is_record(ts, t)) {
+			error_at(p, at.offset, end - at.offset, "'va_arg' of structure type '%s' is not supported yet", tname(p, t, NULL));
+			ok = false;
+			break;
+		}
+		type_id promoted = type_is_float(ts, t) && type_kind(ts, t) == TY_FLOAT ? TY_DOUBLE : type_promote(ts, t);
+		if (promoted != t)
+			warning_at(p, at.offset, end - at.offset,
+				   "second argument to 'va_arg' is of promotable type '%s'; this va_arg has undefined behavior "
+				   "because arguments will be promoted to '%s'", tname(p, t, NULL), tname(p, promoted, NULL));
+		*out = imm_value(t, 0, name.offset, end, 0);
+		if (live(p->ctrl)) {
+			ir_ref tuple = ir_va_arg(&p->ir, p->ctrl, p->mem, ap, irt(p, t));
+			set_mem(p, ir_proj(&p->ir, tuple, 0, IR_MEM));
+			*out = from_node(p, ir_proj(&p->ir, tuple, 1, irt(p, t)), t, name.offset, end, 0);
+		}
+		break;
+	}
+	case VA_END:
+		break;
+	case VA_COPY: {
+		if (!expect(p, TOKEN_COMMA, "','")) {
+			ok = false;
+			break;
+		}
+		ir_ref src;
+		if (!va_list_arg(p, name, &src)) {
+			ok = false;
+			break;
+		}
+		if (live(p->ctrl))
+			set_mem(p, ir_copy(&p->ir, p->ctrl, p->mem, ap, src, type_get(ts, ts->va_list_tag)->size));
+		else
+			ir_kill_if_unused(&p->ir, src);
+		break;
+	}
+	}
+	unpin(p, ap);
+	ir_kill_if_unused(&p->ir, ap);
+	if (!ok) {
+		parser_sync(p);
+		return false;
+	}
+	if (!expect_closing(p, TOKEN_RPAREN, "')'", open)) {
+		discard(p, *out);
+		return false;
+	}
+	out->begin = name.offset;
+	out->end = prev_end(p);
+	if (which != VA_ARG)
+		out->flags = V_EFFECT;
+	return true;
+}
+
+/* `__func__`: `static const char __func__[] = "name";` in every function (C11 6.4.2.2). */
+static bool func_name(struct parser *p, struct token tok, struct value *out)
+{
+	struct types *ts = &p->types;
+	u32 end = tok.offset + tok.length;
+	if (!p->in_function) {
+		warning_at(p, tok.offset, tok.length, "predefined identifier is only valid inside function");
+		*out = lvalue_at(IR_NONE, type_array(ts, type_qualified(ts, TY_CHAR, Q_CONST), 1, true), tok.offset, end);
+		if (p->func_global < 0) {
+			/* An empty string, like clang. */
+			u32 g = new_global(p, "__func__", 8, out->type, tok.offset, tok.length);
+			p->globals[g].is_static = p->globals[g].defined = p->globals[g].initialized = true;
+			p->globals[g].is_string = true;
+			p->globals[g].data = xcalloc(1, 1);
+			p->func_global = (i32)g;
+		}
+		out->addr = ir_global(&p->ir, (u32)p->func_global);
+		return true;
+	}
+	u32 n = p->fn_name.length;
+	type_id t = type_array(ts, type_qualified(ts, TY_CHAR, Q_CONST), n + 1, true);
+	if (p->func_global < 0) {
+		char buf[256];
+		int len = snprintf(buf, sizeof(buf), "__func__.%.*s", TOK(p, p->fn_name));
+		if (len < 0 || len >= (int)sizeof(buf))
+			len = (int)sizeof(buf) - 1;
+		u32 g = new_global(p, keep_name(p, buf, (u32)len), (u32)len, t, tok.offset, tok.length);
+		struct global *gl = &p->globals[g];
+		gl->is_static = gl->defined = gl->initialized = gl->is_string = true;
+		gl->data = xcalloc(n + 1, 1);
+		memcpy(gl->data, p->lex.source + p->fn_name.offset, n);
+		p->func_global = (i32)g;
+	}
+	*out = lvalue_at(ir_global(&p->ir, (u32)p->func_global), t, tok.offset, end);
+	return true;
+}
+
 static bool parse_identifier(struct parser *p, struct value *out)
 {
 	struct token name = p->tok;
 	advance(p);
 
 	i32 index = lookup(p, name);
+	if (index < 0 && name.length == 8 && !memcmp(p->lex.source + name.offset, "__func__", 8))
+		return func_name(p, name, out);
+	if (index < 0 && name.length > 13 && !memcmp(p->lex.source + name.offset, "__builtin_va_", 13)
+			&& match_peek(p, TOKEN_LPAREN))
+		return parse_va_builtin(p, name, out);
 	if (index < 0) {
 		if (match_peek(p, TOKEN_LPAREN))
 			error_tok(p, name, "call to undeclared function '%.*s'; ISO C99 and later do not support implicit function declarations",
@@ -2272,6 +2995,179 @@ static bool parse_identifier(struct parser *p, struct value *out)
 	return true;
 }
 
+static bool parse_type_name(struct parser *p, type_id *out);
+static bool parse_assignment(struct parser *p, struct value *out);
+
+/* An expression whose type is wanted as written (typeof): not evaluated, no lvalue conversion. */
+static bool parse_unevaluated_operand(struct parser *p, struct value *v)
+{
+	struct uneval u;
+	begin_unevaluated(p, &u);
+	bool ok = parse_expression(p, v);
+	if (ok)
+		discard(p, *v);
+	end_unevaluated(p, &u);
+	return ok;
+}
+
+/* Parse an expression without evaluating it (only its type matters, or it is not selected). */
+static bool parse_unevaluated(struct parser *p, struct value *v)
+{
+	struct uneval u;
+	begin_unevaluated(p, &u);
+	bool ok = parse_assignment(p, v);
+	if (ok) {
+		rvalue(p, v);
+		discard(p, *v);
+	}
+	end_unevaluated(p, &u);
+	return ok;
+}
+
+/*
+ * `_Generic(controlling, type: expr, ..., default: expr)` (C11 6.5.1.1):
+ * the association whose type is compatible with the (lvalue-converted,
+ * unqualified) type of the controlling expression is the result; the
+ * others are checked but not evaluated. `default` may come before the
+ * match, so it is first parsed silently and parsed again if selected.
+ */
+static bool parse_generic(struct parser *p, struct token kw, struct value *out)
+{
+	struct types *ts = &p->types;
+	struct token open = p->tok;
+	if (!expect(p, TOKEN_LPAREN, "'(' after '_Generic'"))
+		return false;
+
+	struct value c;
+	if (!parse_unevaluated(p, &c)) {
+		parser_sync(p);
+		return false;
+	}
+	type_id ctype = type_unqualified(ts, c.type);
+
+	struct assoc { type_id type; struct token tok; } seen[16], *types = seen;
+	u32 ntypes = 0, cap = 16;
+	bool have_default = false, selected = false, ok = true;
+	struct token default_tok = { 0 };
+	struct lex_state default_at = { 0 };
+	u32 default_silenced = 0;
+
+	while (match(p, TOKEN_COMMA)) {
+		struct token at = p->tok;
+		bool is_default = match(p, TOKEN_DEFAULT);
+		type_id t = 0;
+		if (is_default) {
+			if (have_default) {
+				error_tok(p, at, "duplicate default generic association");
+				note_at(p, default_tok.offset, default_tok.length, "previous default generic association is here");
+				ok = false;
+			}
+			have_default = true;
+			default_tok = at;
+		} else {
+			if (!parse_type_name(p, &t)) {
+				ok = false;
+				break;
+			}
+			u32 end = prev_end(p);
+			if (type_kind(ts, t) == TY_FUNCTION || !type_is_complete(ts, t)) {
+				error_at(p, at.offset, end - at.offset, "type '%s' in generic association %s", tname(p, t, NULL),
+					 type_kind(ts, t) == TY_FUNCTION ? "not an object type" : "incomplete");
+				ok = false;
+			}
+			for (u32 i = 0; i < ntypes; i++) {
+				if (type_compatible(ts, types[i].type, t)) {
+					error_at(p, at.offset, end - at.offset,
+						 "type '%s' in generic association compatible with previously specified type '%s'",
+						 tname(p, t, NULL), tname(p, types[i].type, NULL));
+					note_at(p, types[i].tok.offset, types[i].tok.length, "compatible type '%s' specified here",
+						tname(p, types[i].type, NULL));
+					ok = false;
+					break;
+				}
+			}
+			if (ntypes == cap) {
+				cap *= 2;
+				types = types == seen ? memcpy(xmalloc(cap * sizeof(*types)), seen, sizeof(seen))
+						      : xrealloc(types, cap * sizeof(*types));
+			}
+			types[ntypes++] = (struct assoc) { t, { at.offset, end - at.offset, TOKEN_IDENTIFIER } };
+		}
+		if (!expect(p, TOKEN_COLON, "':'")) {
+			ok = false;
+			break;
+		}
+		struct value v;
+		if (!is_default && !selected && type_compatible(ts, ctype, t)) {
+			selected = true;
+			if (!parse_assignment(p, &v)) {
+				ok = false;
+				break;
+			}
+			*out = v;
+			continue;
+		}
+		if (is_default) {
+			default_at = save_lex(p);
+			p->silent += 1;
+			u32 before = p->silenced;
+			bool parsed = parse_unevaluated(p, &v);
+			p->silent -= 1;
+			default_silenced = p->silenced - before;
+			p->silenced = before;
+			if (!parsed) {
+				/* Report the errors now. */
+				restore_lex(p, default_at);
+				parse_unevaluated(p, &v);
+				ok = false;
+				break;
+			}
+			continue;
+		}
+		if (!parse_unevaluated(p, &v)) {
+			ok = false;
+			break;
+		}
+	}
+	if (types != seen)
+		free(types);
+	if (!ok) {
+		if (selected)
+			discard(p, *out);
+		parser_sync(p);
+		return false;
+	}
+	if (!expect_closing(p, TOKEN_RPAREN, "')'", open)) {
+		if (selected)
+			discard(p, *out);
+		return false;
+	}
+	if (!selected && have_default) {
+		/* The default is the result: parse it again, evaluated (and reporting). */
+		struct lex_state after = save_lex(p);
+		restore_lex(p, default_at);
+		if (!parse_assignment(p, out))
+			return false;
+		restore_lex(p, after);
+		selected = true;
+	} else if (default_silenced) {
+		/* Not selected, but its problems must still be reported. */
+		struct lex_state after = save_lex(p);
+		struct value v;
+		restore_lex(p, default_at);
+		parse_unevaluated(p, &v);
+		restore_lex(p, after);
+	}
+	if (!selected) {
+		error_value(p, c, "controlling expression type '%s' not compatible with any generic association type",
+			    tname(p, ctype, NULL));
+		return false;
+	}
+	out->begin = kw.offset;
+	out->end = prev_end(p);
+	return true;
+}
+
 static bool parse_primary(struct parser *p, struct value *out)
 {
 	struct token t = p->tok;
@@ -2308,9 +3204,8 @@ static bool parse_primary(struct parser *p, struct value *out)
 		out->flags &= (u8)~V_ASSIGN; /* parenthesized: no -Wparentheses */
 		return true;
 	case TOKEN_GENERIC:
-		error_tok(p, t, "'_Generic' is not supported yet");
-		parser_sync(p);
-		return false;
+		advance(p);
+		return parse_generic(p, t, out);
 	default:
 		error_expected(p, "expression");
 		return false;
@@ -2322,15 +3217,15 @@ static bool parse_primary(struct parser *p, struct value *out)
 struct target {
 	i32 var;       /* entity, or -1 */
 	ir_ref addr;   /* memory address, or IR_NONE */
-	type_id type;  /* unqualified: what values are converted to */
-	type_id qtype; /* qualified: how the store is done (volatile) */
+	type_id type;  /* unqualified: what values are converted to (a bit-field: the type it reads as) */
+	type_id qtype; /* qualified: how the store is done (volatile); a bit-field: its declared type */
+	u8 bit_offset, bit_width;
 };
 
 /* Check `v` is a modifiable lvalue (C11 6.3.2.1p1). */
 static bool require_modifiable(struct parser *p, struct value v, struct target *t)
 {
 	struct types *ts = &p->types;
-	char a[128];
 	const struct entity *e = v.var ? &p->ents[v.var - 1] : NULL;
 
 	if (!(v.flags & V_LVAL) && !(e && e->kind == ENT_VAR && !e->in_memory)) {
@@ -2338,38 +3233,60 @@ static bool require_modifiable(struct parser *p, struct value v, struct target *
 		return false;
 	}
 	if (type_is_array(ts, v.type)) {
-		error_value(p, v, "array type '%s' is not assignable", tname(p, v.type, a));
+		error_value(p, v, "array type '%s' is not assignable", tname(p, v.type, NULL));
 		return false;
 	}
 	if (type_kind(ts, v.type) == TY_FUNCTION) {
-		error_value(p, v, "non-object type '%s' is not assignable", tname(p, v.type, a));
+		error_value(p, v, "non-object type '%s' is not assignable", tname(p, v.type, NULL));
 		return false;
 	}
 	if (type_get(ts, v.type)->quals & Q_CONST) {
 		if (e && e->kind == ENT_VAR) {
 			error_value(p, v, "cannot assign to variable '%.*s' with const-qualified type '%s'",
-				    (int)e->decl_length, p->lex.source + e->decl_offset, tname(p, v.type, a));
+				    (int)e->decl_length, p->lex.source + e->decl_offset, tname(p, v.type, NULL));
 			note_at(p, e->decl_offset, e->decl_length, "variable '%.*s' declared const here",
 				(int)e->decl_length, p->lex.source + e->decl_offset);
 		} else {
-			error_value(p, v, "cannot assign to lvalue with const-qualified type '%s'", tname(p, v.type, a));
+			error_value(p, v, "cannot assign to lvalue with const-qualified type '%s'", tname(p, v.type, NULL));
 		}
 		return false;
 	}
 	t->var = (v.flags & V_LVAL) ? -1 : (i32)(v.var - 1);
 	t->addr = (v.flags & V_LVAL) ? v.addr : IR_NONE;
-	t->type = type_unqualified(ts, v.type);
+	t->type = v.bit_width ? bitfield_type(p, v.type, v.bit_width) : type_unqualified(ts, v.type);
 	t->qtype = v.type;
+	t->bit_offset = v.bit_offset;
+	t->bit_width = v.bit_width;
 	return true;
 }
 
-/* Write `value` (converted to the target type) to the target. */
-static void assign_to(struct parser *p, struct target *t, struct value value)
+/*
+ * Write `value` (converted to the target type) to the target. Returns the
+ * value of the assignment: `value`, or for a bit-field the truncated bits.
+ */
+static struct value assign_to(struct parser *p, struct target *t, struct value value)
 {
+	if (t->bit_width) {
+		char x[48], y[48];
+		type_id decl = type_unqualified(&p->types, t->qtype);
+		struct value c = convert(p, value, decl);
+		pin(p, c.node);
+		store_bitfield(p, t->addr, t->qtype, t->bit_offset, t->bit_width, c);
+		unpin(p, c.node);
+		struct value r = bitfield_truncate(p, c, decl, t->bit_width);
+		if (is_imm(c) && is_imm(value) && convert(p, r, decl).imm != c.imm)
+			warning_at(p, value.begin, value.end - value.begin,
+				   "implicit truncation from '%s' to bit-field changes value from %s to %s",
+				   tname(p, value.type, NULL), imm_text(p, value.type, value.imm, x), imm_text(p, r.type, r.imm, y));
+		r.begin = value.begin;
+		r.end = value.end;
+		return r;
+	}
 	if (t->var >= 0)
 		bind(p, (u32)t->var, value.node, value.imm, true);
 	else
 		store_to(p, t->addr, t->qtype, value);
+	return value;
 }
 
 /* The current value of a target. */
@@ -2389,10 +3306,9 @@ static struct value pointer_add(struct parser *p, struct value ptr, struct value
 static bool increment(struct parser *p, struct value *v, struct token op_tok, bool postfix)
 {
 	struct types *ts = &p->types;
-	char a[128];
 	bool is_inc = op_tok.type == TOKEN_PLUS_PLUS;
 	if (!type_is_arith(ts, v->type) && !type_is_pointer(ts, v->type)) {
-		error_value(p, *v, "cannot %s value of type '%s'", is_inc ? "increment" : "decrement", tname(p, v->type, a));
+		error_value(p, *v, "cannot %s value of type '%s'", is_inc ? "increment" : "decrement", tname(p, v->type, NULL));
 		return false;
 	}
 	struct target t;
@@ -2416,8 +3332,14 @@ static bool increment(struct parser *p, struct value *v, struct token op_tok, bo
 		next = convert(p, next, t.type);
 	}
 	pin(p, next.node);
-	assign_to(p, &t, next);
+	struct value stored = assign_to(p, &t, next);
 	unpin(p, next.node);
+	if (stored.node != next.node) {
+		pin(p, stored.node);
+		discard(p, next);
+		unpin(p, stored.node);
+	}
+	next = stored;
 	unpin(p, old.node);
 	unpin(p, t.addr);
 
@@ -2437,30 +3359,88 @@ static bool increment(struct parser *p, struct value *v, struct token op_tok, bo
 	return true;
 }
 
+/* A new VLA length; `count` (TY_ULONG) is pinned by the table. */
+static u32 new_vla(struct parser *p, struct value count, bool known)
+{
+	if (p->nvlas == p->capvlas) {
+		p->capvlas = p->capvlas ? p->capvlas * 2 : 8;
+		p->vlas = xrealloc(p->vlas, p->capvlas * sizeof(*p->vlas));
+	}
+	pin(p, count.node);
+	p->vlas[p->nvlas] = (struct vla_length) { .count = count, .known = known, .proto_depth = p->proto_depth };
+	return p->nvlas++;
+}
+
+/* The number of elements of VLA type `t`. */
+static struct value vla_count(struct parser *p, type_id t)
+{
+	const struct type *ty = type_get(&p->types, t);
+	if (ty->nparams != p->vla_serial || ty->count >= p->nvlas || !p->vlas[ty->count].known)
+		return imm_value(TY_ULONG, 1, 0, 0, 0); /* a prototype's `[*]` or `[n]`: never needed */
+	struct value v = p->vlas[ty->count].count;
+	v.flags = 0;
+	return v;
+}
+
+/* sizeof(t) as a value: a constant, or computed at run time for a VLA (C11 6.5.3.4p2). */
+static struct value size_value(struct parser *p, type_id t, u32 begin, u32 end)
+{
+	struct types *ts = &p->types;
+	const struct type *ty = type_get(ts, t);
+	if (!(ty->flags & TF_VLA))
+		return imm_value(TY_ULONG, ty->size, begin, end, V_ICE);
+	struct value elem = size_value(p, type_base(ts, t), begin, end);
+	struct value n = vla_count(p, t);
+	pin(p, elem.node);
+	struct token op = { begin, end - begin, TOKEN_STAR };
+	combine(p, TOKEN_STAR, &n, elem, op);
+	unpin(p, elem.node);
+	n.begin = begin;
+	n.end = end;
+	n.flags = 0;
+	return n;
+}
+
+static bool is_vla(struct parser *p, type_id t)
+{
+	return type_get(&p->types, t)->flags & TF_VLA;
+}
+
 /* ptr +/- idx, scaled by the size of the pointee (C11 6.5.6). */
 static struct value pointer_add(struct parser *p, struct value ptr, struct value idx, bool negate, struct token op_tok)
 {
 	struct types *ts = &p->types;
-	char a[128];
 	type_id pointee = type_base(ts, ptr.type);
 	u32 size = type_get(ts, pointee)->size;
 	u32 begin = ptr.begin < idx.begin ? ptr.begin : idx.begin, end = ptr.end > idx.end ? ptr.end : idx.end;
 
 	if (type_kind(ts, pointee) == TY_FUNCTION) {
-		error_at(p, begin, end - begin, "arithmetic on a pointer to the function type '%s'", tname(p, pointee, a));
+		error_at(p, begin, end - begin, "arithmetic on a pointer to the function type '%s'", tname(p, pointee, NULL));
 		size = 1;
 	} else if (type_is_void(ts, pointee)) {
 		warning_at(p, op_tok.offset, op_tok.length, "arithmetic on a pointer to void is a GNU extension");
 		size = 1;
 	} else if (!type_is_complete(ts, pointee)) {
-		error_at(p, begin, end - begin, "arithmetic on a pointer to an incomplete type '%s'", tname(p, pointee, a));
+		error_at(p, begin, end - begin, "arithmetic on a pointer to an incomplete type '%s'", tname(p, pointee, NULL));
 		size = 1;
 	}
 
 	pin(p, ptr.node);
 	struct value off = convert(p, idx, type_is_signed(ts, idx.type) ? TY_LONG : TY_ULONG);
 	struct value r;
-	if (is_imm(off)) {
+	if (is_vla(p, pointee)) {
+		/* The element size is only known at run time. */
+		pin(p, off.node);
+		struct value sz = size_value(p, pointee, begin, end);
+		unpin(p, off.node);
+		off.type = TY_ULONG;
+		combine(p, TOKEN_STAR, &off, sz, op_tok);
+		pin(p, off.node);
+		ir_ref base = materialize(p, ptr);
+		unpin(p, off.node);
+		ir_ref n = ir_binary(&p->ir, negate ? NODE_SUB : NODE_ADD, base, materialize(p, off));
+		r = from_node(p, n, ptr.type, begin, end, 0);
+	} else if (is_imm(off)) {
 		i64 bytes = (i64)((u64)off.imm * size);
 		if (negate)
 			bytes = (i64)(0 - (u64)bytes);
@@ -2494,7 +3474,7 @@ static const struct member *similar_member(struct parser *p, type_id rec, struct
 		limit = 3;
 	for (u32 i = 0; limit && i < t->nmembers; i++) {
 		const struct member *m = &ts->members[t->members + i];
-		if (m->symbol == UINT32_MAX)
+		if (m->symbol == MEMBER_ANONYMOUS || m->symbol == MEMBER_UNNAMED)
 			continue;
 		u32 d = diag_edit_distance(p->lex.source + name.offset, name.length, p->lex.source + m->name_offset,
 					   m->name_length, limit);
@@ -2511,7 +3491,6 @@ static bool parse_member(struct parser *p, struct value *out, bool arrow)
 {
 	struct types *ts = &p->types;
 	struct token op = p->tok;
-	char a[128];
 	advance(p);
 	if (!match_peek(p, TOKEN_IDENTIFIER)) {
 		error_expected(p, "member name after '.' or '->'");
@@ -2526,9 +3505,9 @@ static bool parse_member(struct parser *p, struct value *out, bool arrow)
 		rvalue(p, out);
 		if (!type_is_pointer(ts, out->type) || !type_is_record(ts, type_base(ts, out->type))) {
 			if (type_is_record(ts, out->type))
-				error_tok(p, op, "member reference type '%s' is not a pointer; did you mean to use '.'?", tname(p, out->type, a));
+				error_tok(p, op, "member reference type '%s' is not a pointer; did you mean to use '.'?", tname(p, out->type, NULL));
 			else
-				error_value(p, *out, "member reference type '%s' is not a pointer to a structure or union", tname(p, out->type, a));
+				error_value(p, *out, "member reference type '%s' is not a pointer to a structure or union", tname(p, out->type, NULL));
 			return false;
 		}
 		rec = type_base(ts, out->type);
@@ -2536,16 +3515,16 @@ static bool parse_member(struct parser *p, struct value *out, bool arrow)
 	} else {
 		if (!type_is_record(ts, out->type)) {
 			if (type_is_pointer(ts, out->type) && type_is_record(ts, type_base(ts, out->type)))
-				error_tok(p, op, "member reference type '%s' is a pointer; did you mean to use '->'?", tname(p, out->type, a));
+				error_tok(p, op, "member reference type '%s' is a pointer; did you mean to use '->'?", tname(p, out->type, NULL));
 			else
-				error_value(p, *out, "member reference base type '%s' is not a structure or union", tname(p, out->type, a));
+				error_value(p, *out, "member reference base type '%s' is not a structure or union", tname(p, out->type, NULL));
 			return false;
 		}
 		rec = out->type;
 		addr = (out->flags & V_LVAL) ? out->addr : out->node;
 	}
 	if (!type_is_complete(ts, rec)) {
-		error_value(p, *out, "incomplete definition of type '%s'", tname(p, rec, a));
+		error_value(p, *out, "incomplete definition of type '%s'", tname(p, rec, NULL));
 		return false;
 	}
 
@@ -2554,12 +3533,12 @@ static bool parse_member(struct parser *p, struct value *out, bool arrow)
 	if (!m) {
 		const struct member *s = similar_member(p, rec, name);
 		if (s) {
-			error_tok(p, name, "no member named '%.*s' in '%s'; did you mean '%.*s'?", TOK(p, name), tname(p, rec, a),
+			error_tok(p, name, "no member named '%.*s' in '%s'; did you mean '%.*s'?", TOK(p, name), tname(p, rec, NULL),
 				  (int)s->name_length, p->lex.source + s->name_offset);
 			note_at(p, s->name_offset, s->name_length, "'%.*s' declared here", (int)s->name_length,
 				p->lex.source + s->name_offset);
 		} else {
-			error_tok(p, name, "no member named '%.*s' in '%s'", TOK(p, name), tname(p, rec, a));
+			error_tok(p, name, "no member named '%.*s' in '%s'", TOK(p, name), tname(p, rec, NULL));
 		}
 		return false;
 	}
@@ -2567,6 +3546,10 @@ static bool parse_member(struct parser *p, struct value *out, bool arrow)
 	type_id mt = type_qualified(ts, m->type, type_get(ts, rec)->quals);
 	u32 begin = out->begin;
 	*out = lvalue_at(offset_addr(p, addr, offset), mt, begin, name.offset + name.length);
+	if (m->flags & MF_BITFIELD) {
+		out->bit_offset = m->bit_offset;
+		out->bit_width = m->bit_width;
+	}
 	return true;
 }
 
@@ -2575,7 +3558,6 @@ static bool parse_subscript(struct parser *p, struct value *out)
 {
 	struct types *ts = &p->types;
 	struct token open = p->tok;
-	char a[128];
 	advance(p);
 	rvalue(p, out);
 	struct value idx;
@@ -2599,7 +3581,7 @@ static bool parse_subscript(struct parser *p, struct value *out)
 		idx = tmp;
 	}
 	if (!type_is_pointer(ts, base.type)) {
-		error_value(p, base, "subscripted value is not an array or pointer ('%s' invalid)", tname(p, base.type, a));
+		error_value(p, base, "subscripted value is not an array or pointer ('%s' invalid)", tname(p, base.type, NULL));
 		return false;
 	}
 	if (!type_is_integer(ts, idx.type)) {
@@ -2608,7 +3590,7 @@ static bool parse_subscript(struct parser *p, struct value *out)
 	}
 	type_id elem = type_base(ts, base.type);
 	if (type_is_void(ts, elem) || !type_is_complete(ts, elem)) {
-		error_value(p, base, "subscript of pointer to incomplete type '%s'", tname(p, elem, a));
+		error_value(p, base, "subscript of pointer to incomplete type '%s'", tname(p, elem, NULL));
 		return false;
 	}
 	u32 begin = out->begin;
@@ -2622,13 +3604,12 @@ static bool parse_call(struct parser *p, struct value *out)
 {
 	struct types *ts = &p->types;
 	struct token open = p->tok;
-	char a[128];
 	i32 callee_ent = out->var ? (i32)out->var - 1 : -1;
 	advance(p);
 	rvalue(p, out);
 
 	if (!type_is_pointer(ts, out->type) || type_kind(ts, type_base(ts, out->type)) != TY_FUNCTION) {
-		error_value(p, *out, "called object type '%s' is not a function or function pointer", tname(p, out->type, a));
+		error_value(p, *out, "called object type '%s' is not a function or function pointer", tname(p, out->type, NULL));
 		skip_to_rparen(p);
 		match(p, TOKEN_RPAREN);
 		return false;
@@ -2640,7 +3621,7 @@ static bool parse_call(struct parser *p, struct value *out)
 	bool prototyped = f->flags & TF_PROTOTYPED, variadic = f->flags & TF_VARIADIC;
 
 	if (type_is_record(ts, ret) && !type_is_complete(ts, ret)) {
-		error_value(p, *out, "calling function with incomplete return type '%s'", tname(p, ret, a));
+		error_value(p, *out, "calling function with incomplete return type '%s'", tname(p, ret, NULL));
 		return false;
 	}
 
@@ -2745,11 +3726,8 @@ static bool parse_call(struct parser *p, struct value *out)
 	return ok;
 }
 
-static bool parse_postfix(struct parser *p, struct value *out)
+static bool parse_postfix_tail(struct parser *p, struct value *out)
 {
-	if (!parse_primary(p, out))
-		return false;
-
 	for (;;) {
 		struct token t = p->tok;
 		switch (t.type) {
@@ -2778,12 +3756,16 @@ static bool parse_postfix(struct parser *p, struct value *out)
 	}
 }
 
+static bool parse_postfix(struct parser *p, struct value *out)
+{
+	return parse_primary(p, out) && parse_postfix_tail(p, out);
+}
+
 /* sizeof expr, sizeof(type), _Alignof(type). */
 static bool parse_sizeof(struct parser *p, struct value *out, struct token kw)
 {
 	bool is_align = kw.type == TOKEN_ALIGNOF;
 	type_id t;
-	char a[128];
 	bool have = false;
 
 	if (match_peek(p, TOKEN_LPAREN)) {
@@ -2795,6 +3777,11 @@ static bool parse_sizeof(struct parser *p, struct value *out, struct token kw)
 			if (!parse_type_name(p, &t) || !expect_closing(p, TOKEN_RPAREN, "')'", open))
 				return false;
 			have = true;
+			if (match_peek(p, TOKEN_LCURLY)) {
+				/* sizeof (type){ ... }: the operand is a compound literal. */
+				restore_lex(p, s);
+				have = false;
+			}
 		} else {
 			restore_lex(p, s);
 		}
@@ -2814,6 +3801,10 @@ static bool parse_sizeof(struct parser *p, struct value *out, struct token kw)
 		end_unevaluated(p, &u);
 		if (!ok)
 			return false;
+		if (v.bit_width) {
+			error_at(p, kw.offset, prev_end(p) - kw.offset, "invalid application of '%.*s' to bit-field", TOK(p, kw));
+			return false;
+		}
 		t = v.type;
 	}
 
@@ -2824,10 +3815,14 @@ static bool parse_sizeof(struct parser *p, struct value *out, struct token kw)
 	}
 	if (!type_is_complete(&p->types, t)) {
 		error_at(p, kw.offset, len, "invalid application of '%.*s' to an incomplete type '%s'",
-			 TOK(p, kw), tname(p, t, a));
+			 TOK(p, kw), tname(p, t, NULL));
 		return false;
 	}
 	const struct type *ty = type_get(&p->types, t);
+	if (!is_align && is_vla(p, t)) {
+		*out = size_value(p, t, kw.offset, prev_end(p));
+		return true;
+	}
 	*out = imm_value(TY_ULONG, is_align ? ty->align : ty->size, kw.offset, prev_end(p), V_ICE);
 	return true;
 }
@@ -2835,7 +3830,6 @@ static bool parse_sizeof(struct parser *p, struct value *out, struct token kw)
 static bool parse_unary(struct parser *p, struct value *out)
 {
 	struct token t = p->tok;
-	char a[128];
 
 	switch (t.type) {
 	case TOKEN_PLUS_PLUS:
@@ -2859,7 +3853,7 @@ static bool parse_unary(struct parser *p, struct value *out)
 			: t.type == TOKEN_BANG ? type_is_scalar(&p->types, v.type)
 			: type_is_arith(&p->types, v.type);
 		if (!ok) {
-			error_at(p, begin, end - begin, "invalid argument type '%s' to unary expression", tname(p, v.type, a));
+			error_at(p, begin, end - begin, "invalid argument type '%s' to unary expression", tname(p, v.type, NULL));
 			discard(p, v);
 			return false;
 		}
@@ -2889,7 +3883,7 @@ static bool parse_unary(struct parser *p, struct value *out)
 			if (op == NODE_NEG && type_is_signed(&p->types, pt) && v.imm != 0 && r == v.imm) {
 				char x[48];
 				warning_at(p, begin, end - begin, "overflow in expression; result is %s with type '%s'",
-					   imm_text(p, pt, r, x), tname(p, pt, a));
+					   imm_text(p, pt, r, x), tname(p, pt, NULL));
 			}
 			*out = imm_value(pt, r, begin, end, flags);
 			return true;
@@ -2918,7 +3912,12 @@ static bool parse_unary(struct parser *p, struct value *out)
 		}
 		if (!(v.flags & V_LVAL)) {
 			error_at(p, t.offset, v.end - t.offset, "cannot take the address of an rvalue of type '%s'",
-				 tname(p, v.type, a));
+				 tname(p, v.type, NULL));
+			discard(p, v);
+			return false;
+		}
+		if (v.bit_width) {
+			error_at(p, t.offset, v.end - t.offset, "address of bit-field requested");
 			discard(p, v);
 			return false;
 		}
@@ -2935,14 +3934,14 @@ static bool parse_unary(struct parser *p, struct value *out)
 		rvalue(p, &v);
 		if (!type_is_pointer(&p->types, v.type)) {
 			error_at(p, t.offset, v.end - t.offset, "indirection requires pointer operand ('%s' invalid)",
-				 tname(p, v.type, a));
+				 tname(p, v.type, NULL));
 			discard(p, v);
 			return false;
 		}
 		type_id pointee = type_base(&p->types, v.type);
 		if (type_is_void(&p->types, pointee)) {
 			warning_at(p, t.offset, v.end - t.offset, "ISO C does not allow indirection on operand of type '%s'",
-				   tname(p, v.type, a));
+				   tname(p, v.type, NULL));
 			discard(p, v);
 			*out = imm_value(TY_VOID, 0, t.offset, v.end, 0);
 			return true;
@@ -2957,6 +3956,37 @@ static bool parse_unary(struct parser *p, struct value *out)
 }
 
 /* Cast expression: `(type-name) cast-expression`, or a unary expression. */
+struct init_list;
+static bool parse_initializer(struct parser *p, type_id *t, struct init_list *l);
+static void emit_compound_literal(struct parser *p, type_id *t, struct token open, struct value *out, bool *ok);
+
+/*
+ * `(type){ initializers }`: an unnamed object, automatic in a function
+ * (a stack slot), static at file scope (C11 6.5.2.5).
+ */
+static bool parse_compound_literal(struct parser *p, type_id t, struct token open, struct value *out)
+{
+	struct types *ts = &p->types;
+	if (type_kind(ts, t) == TY_FUNCTION) {
+		error_at(p, open.offset, prev_end(p) - open.offset, "compound literal has function type '%s'", tname(p, t, NULL));
+		skip_group(p);
+		return false;
+	}
+	if (!type_is_complete(ts, t) && !type_is_array(ts, t)) {
+		error_at(p, open.offset, prev_end(p) - open.offset, "variable has incomplete type '%s'", tname(p, t, NULL));
+		skip_group(p);
+		return false;
+	}
+	if (is_vla(p, t)) {
+		error_at(p, open.offset, prev_end(p) - open.offset, "compound literal cannot be of variable-length array type");
+		skip_group(p);
+		return false;
+	}
+	bool ok = true;
+	emit_compound_literal(p, &t, open, out, &ok);
+	return ok;
+}
+
 static bool parse_cast_inner(struct parser *p, struct value *out)
 {
 	if (!match_peek(p, TOKEN_LPAREN))
@@ -2971,14 +4001,10 @@ static bool parse_cast_inner(struct parser *p, struct value *out)
 	}
 
 	type_id t;
-	char a[128];
 	if (!parse_type_name(p, &t) || !expect_closing(p, TOKEN_RPAREN, "')'", open))
 		return false;
-	if (match_peek(p, TOKEN_LCURLY)) {
-		error_tok(p, p->tok, "compound literals are not supported yet");
-		parser_sync(p);
-		return false;
-	}
+	if (match_peek(p, TOKEN_LCURLY))
+		return parse_compound_literal(p, t, open, out) && parse_postfix_tail(p, out);
 	struct value v;
 	if (!parse_cast(p, &v))
 		return false;
@@ -2987,13 +4013,13 @@ static bool parse_cast_inner(struct parser *p, struct value *out)
 	bool to_void = type_kind(&p->types, t) == TY_VOID;
 	if (!to_void && !type_is_scalar(&p->types, t)) {
 		error_at(p, open.offset, v.end - open.offset, "used type '%s' where arithmetic or pointer type is required",
-			 tname(p, t, a));
+			 tname(p, t, NULL));
 		discard(p, v);
 		return false;
 	}
 	if (!to_void && !type_is_scalar(&p->types, v.type)) {
 		error_at(p, open.offset, v.end - open.offset, "operand of type '%s' where arithmetic or pointer type is required",
-			 tname(p, v.type, a));
+			 tname(p, v.type, NULL));
 		discard(p, v);
 		return false;
 	}
@@ -3055,7 +4081,6 @@ static bool signed_overflow(enum ir_op op, u32 bits, i64 x, i64 y)
 static void combine(struct parser *p, enum token_type op, struct value *lhs, struct value rhs, struct token op_tok)
 {
 	struct types *ts = &p->types;
-	char a[128], b[128];
 	u32 begin = lhs->begin, end = rhs.end;
 	bool integer_only = op == TOKEN_PERC || op == TOKEN_LSHIFT || op == TOKEN_RSHIFT
 		|| op == TOKEN_AND || op == TOKEN_HAT || op == TOKEN_PIPE;
@@ -3071,7 +4096,7 @@ static void combine(struct parser *p, enum token_type op, struct value *lhs, str
 			       : type_is_arith(ts, lhs->type) && type_is_arith(ts, rhs.type);
 	if (!ok) {
 		error_at(p, begin, end - begin, "invalid operands to binary expression ('%s' and '%s')",
-			 tname(p, lhs->type, a), tname(p, rhs.type, b));
+			 tname(p, lhs->type, NULL), tname(p, rhs.type, NULL));
 		discard(p, *lhs);
 		discard(p, rhs);
 		*lhs = imm_value(TY_INT, 0, begin, end, 0);
@@ -3093,7 +4118,7 @@ static void combine(struct parser *p, enum token_type op, struct value *lhs, str
 				|| (!sr && type_get(ts, pr)->size < type_get(ts, pl)->size);
 			if (sl != sr && !safe)
 				warning_at(p, begin, end - begin, "comparison of integers of different signs: '%s' and '%s'",
-					   tname(p, lhs->type, a), tname(p, rhs.type, b));
+					   tname(p, lhs->type, NULL), tname(p, rhs.type, NULL));
 		}
 		t = rt = type_usual_arith(ts, lhs->type, rhs.type);
 	}
@@ -3150,7 +4175,7 @@ static void combine(struct parser *p, enum token_type op, struct value *lhs, str
 					&& signed_overflow(iop, it.bits, x.imm, y.imm)) {
 				char v[48];
 				warning_at(p, begin, end - begin, "overflow in expression; result is %s with type '%s'",
-					   imm_text(p, t, r, v), tname(p, t, a));
+					   imm_text(p, t, r, v), tname(p, t, NULL));
 			}
 			*lhs = imm_value(result, r, begin, end, flags);
 			return;
@@ -3170,7 +4195,6 @@ static void combine_pointers(struct parser *p, enum token_type op, struct value 
 			     struct token op_tok, bool compare)
 {
 	struct types *ts = &p->types;
-	char a[128], b[128];
 	bool lp = type_is_pointer(ts, lhs->type), rp = type_is_pointer(ts, rhs.type);
 	u32 begin = lhs->begin, end = rhs.end;
 
@@ -3186,7 +4210,7 @@ static void combine_pointers(struct parser *p, enum token_type op, struct value 
 		type_id pl = type_unqualified(ts, type_base(ts, lhs->type)), pr = type_unqualified(ts, type_base(ts, rhs.type));
 		if (!type_compatible(ts, pl, pr)) {
 			error_at(p, begin, end - begin, "'%s' and '%s' are not pointers to compatible types",
-				 tname(p, lhs->type, a), tname(p, rhs.type, b));
+				 tname(p, lhs->type, NULL), tname(p, rhs.type, NULL));
 			discard(p, *lhs);
 			discard(p, rhs);
 			*lhs = imm_value(TY_LONG, 0, begin, end, 0);
@@ -3198,8 +4222,14 @@ static void combine_pointers(struct parser *p, enum token_type op, struct value 
 		ir_ref y = materialize(p, rhs);
 		unpin(p, x);
 		ir_ref diff = ir_binary(&p->ir, NODE_SUB, x, y);
-		if (size > 1)
+		if (is_vla(p, pl)) {
+			pin(p, diff);
+			struct value sz = size_value(p, pl, begin, end);
+			unpin(p, diff);
+			diff = ir_binary(&p->ir, NODE_SDIV, diff, materialize(p, sz));
+		} else if (size > 1) {
 			diff = ir_binary(&p->ir, NODE_SDIV, diff, ir_const(&p->ir, IR_I64, size)); /* exact */
+		}
 		*lhs = from_node(p, diff, TY_LONG, begin, end, 0);
 		return;
 	}
@@ -3209,12 +4239,12 @@ static void combine_pointers(struct parser *p, enum token_type op, struct value 
 			type_id pl = type_unqualified(ts, type_base(ts, lhs->type)), pr = type_unqualified(ts, type_base(ts, rhs.type));
 			if (!type_compatible(ts, pl, pr) && !type_is_void(ts, pl) && !type_is_void(ts, pr))
 				warning_at(p, begin, end - begin, "comparison of distinct pointer types ('%s' and '%s')",
-					   tname(p, lhs->type, a), tname(p, rhs.type, b));
+					   tname(p, lhs->type, NULL), tname(p, rhs.type, NULL));
 		} else {
 			struct value *ptr = lp ? lhs : &rhs, *num = lp ? &rhs : lhs;
 			if (!type_is_integer(ts, num->type)) {
 				error_at(p, begin, end - begin, "invalid operands to binary expression ('%s' and '%s')",
-					 tname(p, lhs->type, a), tname(p, rhs.type, b));
+					 tname(p, lhs->type, NULL), tname(p, rhs.type, NULL));
 				discard(p, *lhs);
 				discard(p, rhs);
 				*lhs = imm_value(TY_INT, 0, begin, end, 0);
@@ -3222,10 +4252,10 @@ static void combine_pointers(struct parser *p, enum token_type op, struct value 
 			}
 			if (!is_null_constant(p, *num))
 				warning_at(p, begin, end - begin, "comparison between pointer and integer ('%s' and '%s')",
-					   tname(p, lhs->type, a), tname(p, rhs.type, b));
+					   tname(p, lhs->type, NULL), tname(p, rhs.type, NULL));
 			else if (!eq)
 				warning_at(p, begin, end - begin, "ordered comparison between pointer and zero ('%s' and '%s') is an extension",
-					   tname(p, lhs->type, a), tname(p, rhs.type, b));
+					   tname(p, lhs->type, NULL), tname(p, rhs.type, NULL));
 			pin(p, ptr->node);
 			*num = convert(p, *num, ptr->type);
 			unpin(p, ptr->node);
@@ -3239,7 +4269,7 @@ static void combine_pointers(struct parser *p, enum token_type op, struct value 
 		return;
 	}
 	error_at(p, begin, end - begin, "invalid operands to binary expression ('%s' and '%s')",
-		 tname(p, lhs->type, a), tname(p, rhs.type, b));
+		 tname(p, lhs->type, NULL), tname(p, rhs.type, NULL));
 	discard(p, *lhs);
 	discard(p, rhs);
 	*lhs = imm_value(TY_INT, 0, begin, end, 0);
@@ -3277,10 +4307,9 @@ static bool parse_logical(struct parser *p, struct value *lhs, struct token op_t
 {
 	bool is_and = op_tok.type == TOKEN_DOUBLE_AND;
 	const char *name = is_and ? "&&" : "||";
-	char a[128];
 
 	if (!type_is_scalar(&p->types, lhs->type)) {
-		error_value(p, *lhs, "invalid operand to '%s' of type '%s'", name, tname(p, lhs->type, a));
+		error_value(p, *lhs, "invalid operand to '%s' of type '%s'", name, tname(p, lhs->type, NULL));
 		discard(p, *lhs);
 		return false;
 	}
@@ -3308,7 +4337,7 @@ static bool parse_logical(struct parser *p, struct value *lhs, struct token op_t
 		if (!ok)
 			return false;
 		if (!type_is_scalar(&p->types, r.type)) {
-			error_value(p, r, "invalid operand to '%s' of type '%s'", name, tname(p, r.type, a));
+			error_value(p, r, "invalid operand to '%s' of type '%s'", name, tname(p, r.type, NULL));
 			if (!short_circuit)
 				discard(p, r);
 			return false;
@@ -3334,7 +4363,7 @@ static bool parse_logical(struct parser *p, struct value *lhs, struct token op_t
 	if (ok)
 		rvalue(p, &r);
 	if (ok && !type_is_scalar(&p->types, r.type)) {
-		error_value(p, r, "invalid operand to '%s' of type '%s'", name, tname(p, r.type, a));
+		error_value(p, r, "invalid operand to '%s' of type '%s'", name, tname(p, r.type, NULL));
 		discard(p, r);
 		ok = false;
 	}
@@ -3406,13 +4435,12 @@ static bool parse_binary(struct parser *p, int min_prec, struct value *lhs)
 static type_id conditional_pointer_type(struct parser *p, struct value x, struct value y)
 {
 	struct types *ts = &p->types;
-	char a[128], b[128];
 	bool xp = type_is_pointer(ts, x.type), yp = type_is_pointer(ts, y.type);
 	if (!xp || !yp) {
 		struct value num = xp ? y : x;
 		if (!is_null_constant(p, num))
 			warning_at(p, x.begin, y.end - x.begin, "pointer/integer type mismatch in conditional expression ('%s' and '%s')",
-				   tname(p, x.type, a), tname(p, y.type, b));
+				   tname(p, x.type, NULL), tname(p, y.type, NULL));
 		return xp ? x.type : y.type;
 	}
 	if (is_null_constant(p, x))
@@ -3424,8 +4452,8 @@ static type_id conditional_pointer_type(struct parser *p, struct value x, struct
 	if (type_is_void(ts, px) || type_is_void(ts, py))
 		return type_pointer(ts, type_qualified(ts, TY_VOID, quals));
 	if (!type_compatible(ts, type_unqualified(ts, px), type_unqualified(ts, py))) {
-		warning_at(p, x.begin, y.end - x.begin, "pointer type mismatch ('%s' and '%s')", tname(p, x.type, a),
-			   tname(p, y.type, b));
+		warning_at(p, x.begin, y.end - x.begin, "pointer type mismatch ('%s' and '%s')", tname(p, x.type, NULL),
+			   tname(p, y.type, NULL));
 		return type_pointer(ts, type_qualified(ts, TY_VOID, quals));
 	}
 	return type_pointer(ts, type_qualified(ts, px, quals));
@@ -3449,7 +4477,6 @@ static bool parse_conditional_inner(struct parser *p, struct value *out)
 		return true;
 
 	struct token q = p->tok;
-	char a[128], b[128];
 	advance(p);
 	rvalue(p, out);
 	if (!require_scalar(p, *out, "condition of '?:'")) {
@@ -3523,7 +4550,7 @@ static bool parse_conditional_inner(struct parser *p, struct value *out)
 		t = conditional_pointer_type(p, x, y);
 	} else {
 		error_at(p, x.begin, y.end - x.begin, "incompatible operand types ('%s' and '%s')",
-			 tname(p, x.type, a), tname(p, y.type, b));
+			 tname(p, x.type, NULL), tname(p, y.type, NULL));
 		discard(p, x);
 		discard(p, y);
 		conditional_cleanup(p, &then, &entry, mark);
@@ -3667,10 +4694,15 @@ static bool parse_assignment_inner(struct parser *p, struct value *out)
 	}
 
 	pin(p, rhs.node);
-	assign_to(p, &t, rhs);
+	struct value stored = assign_to(p, &t, rhs);
 	unpin(p, rhs.node);
+	if (stored.node != rhs.node) {
+		pin(p, stored.node);
+		discard(p, rhs);
+		unpin(p, stored.node);
+	}
 	unpin(p, t.addr);
-	*out = rhs;
+	*out = stored;
 	out->type = t.type;
 	out->var = 0;
 	out->addr = IR_NONE;
@@ -3771,7 +4803,6 @@ static void parse_if(struct parser *p)
 	struct snapshot entry = snapshot_take(p, cf);
 
 	p->ctrl = ct;
-	p->cf_depth += 1;
 	warn_empty_body(p, close, "if statement");
 	parse_statement(p);
 	struct snapshot then = snapshot_take(p, p->ctrl);
@@ -3780,7 +4811,6 @@ static void parse_if(struct parser *p)
 	p->ctrl = entry.ctrl;
 	if (match(p, TOKEN_ELSE))
 		parse_statement(p);
-	p->cf_depth -= 1;
 
 	u32 order[2];
 	merge2(p, &then, order);
@@ -3798,18 +4828,52 @@ struct loop {
 	struct jump_ctx ctx;
 };
 
+static struct jump_ctx *innermost_switch(struct parser *p);
+
+/*
+ * In unreachable code: can a jump enter the code ahead, up to the end of
+ * the enclosing block? (A case label of the current switch, or a label
+ * some goto targets.) Over-approximates; only used to decide whether an
+ * unreachable loop still needs its header.
+ */
+static bool label_ahead(struct parser *p)
+{
+	if (!p->nlabels && !innermost_switch(p))
+		return false;
+	struct lexer lx = p->lex;
+	struct token t = p->tok, prev = { 0 };
+	u32 depth = 0;
+	bool in_switch = innermost_switch(p) != NULL;
+	for (; t.type != TOKEN_END; prev = t, t = lexer_next(&lx)) {
+		if (t.type == TOKEN_LCURLY) {
+			depth++;
+		} else if (t.type == TOKEN_RCURLY) {
+			if (depth-- == 0)
+				return false;
+		} else if ((t.type == TOKEN_CASE || t.type == TOKEN_DEFAULT) && in_switch) {
+			return true;
+		} else if (t.type == TOKEN_COLON && prev.type == TOKEN_IDENTIFIER) {
+			u32 sym = symbols_intern(&p->syms, prev.offset, prev.length);
+			if (sym < p->label_of_cap && p->label_of[sym])
+				return true;
+		}
+	}
+	return false;
+}
+
 static void loop_begin(struct parser *p, struct loop *l)
 {
 	memset(l, 0, sizeof(*l));
 	l->ctx.kind = JUMP_LOOP;
+	l->ctx.scope_depth = p->scope_depth;
 	l->ctx.outer = p->jumps;
 	p->jumps = &l->ctx;
-	p->cf_depth += 1;
 
 	l->base = p->fn_base;
 	l->nphis = p->nents - l->base;
 	l->phis = xcalloc(l->nphis ? l->nphis : 1, sizeof(*l->phis));
-	if (!live(p->ctrl))
+	/* Unreachable, unless a label inside can be jumped to (goto, case). */
+	if (!live(p->ctrl) && !label_ahead(p))
 		return;
 
 	l->node = ir_loop(&p->ir, p->ctrl);
@@ -3891,7 +4955,6 @@ static void loop_end(struct parser *p, struct loop *l)
 	free(l->phis);
 
 	p->jumps = l->ctx.outer;
-	p->cf_depth -= 1;
 }
 
 /* The loop condition: the false path leaves the loop. */
@@ -4036,6 +5099,7 @@ static void parse_break_continue(struct parser *p, struct token kw)
 		parser_sync(p);
 		return;
 	}
+	vla_restore(p, j->scope_depth);
 	snaplist_add(p, is_break ? &j->breaks : &j->continues, p->ctrl);
 	p->ctrl = IR_NONE;
 	expect_semicolon(p, is_break ? "after 'break'" : "after 'continue'");
@@ -4044,11 +5108,10 @@ static void parse_break_continue(struct parser *p, struct token kw)
 static void parse_switch(struct parser *p)
 {
 	struct value sel;
-	char a[128];
 	if (!parse_condition(p, &sel, "switch"))
 		return;
 	if (!type_is_integer(&p->types, sel.type)) {
-		error_value(p, sel, "statement requires expression of integer type ('%s' invalid)", tname(p, sel.type, a));
+		error_value(p, sel, "statement requires expression of integer type ('%s' invalid)", tname(p, sel.type, NULL));
 		discard(p, sel);
 		parser_sync(p);
 		return;
@@ -4057,6 +5120,8 @@ static void parse_switch(struct parser *p)
 	struct jump_ctx ctx;
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.kind = JUMP_SWITCH;
+	ctx.scope_depth = p->scope_depth;
+	ctx.vla_seq = p->vla_seq;
 	ctx.outer = p->jumps;
 	ctx.sel_type = type_promote(&p->types, sel.type);
 	sel = convert(p, sel, ctx.sel_type);
@@ -4065,8 +5130,6 @@ static void parse_switch(struct parser *p)
 	pin(p, ctx.sel);
 	ctx.entry = take(p, p->ctrl, true);
 	ctx.dispatch = p->ctrl;
-	p->cf_depth += 1;
-	ctx.cf_depth = p->cf_depth;
 	p->jumps = &ctx;
 
 	if (!match_peek(p, TOKEN_LCURLY))
@@ -4088,7 +5151,6 @@ static void parse_switch(struct parser *p)
 	merge_list(p, &ctx.breaks);
 
 	p->jumps = ctx.outer;
-	p->cf_depth -= 1;
 	snaplist_release(p, &ctx.breaks);
 	snapshot_release(p, &ctx.entry);
 	unpin(p, ctx.sel);
@@ -4165,10 +5227,7 @@ static void parse_case(struct parser *p, struct token kw)
 		sw->cases = xrealloc(sw->cases, sw->capcases * sizeof(*sw->cases));
 	}
 	sw->cases[sw->ncases++] = (struct case_label) { v.imm, orig.begin, orig.end - orig.begin };
-	if (p->cf_depth != sw->cf_depth) {
-		error_tok(p, kw, "'case' label inside a nested statement of the switch is not supported yet");
-		return;
-	}
+	vla_jump_ok(p, sw->vla_seq, kw.offset, kw.length, "cannot jump from switch statement to this case label");
 
 	/* Dispatch: test this value on the "nothing matched yet" path. */
 	ir_ref taken = IR_NONE;
@@ -4205,14 +5264,341 @@ static void parse_default(struct parser *p, struct token kw)
 		note_at(p, sw->default_offset, 7, "previous case defined here");
 		return;
 	}
-	if (p->cf_depth != sw->cf_depth) {
-		error_tok(p, kw, "'default' label inside a nested statement of the switch is not supported yet");
-		return;
-	}
 	sw->has_default = true;
 	sw->default_offset = kw.offset;
+	vla_jump_ok(p, sw->vla_seq, kw.offset, kw.length, "cannot jump from switch statement to this case label");
 	/* "Nothing matched" reaches the label once all the cases are known. */
 	enter_label(p, sw, CTRL_PLACEHOLDER);
+}
+
+/* ---------------------------------------------------------------- */
+/* Variable length arrays: allocation and scopes                    */
+/* ---------------------------------------------------------------- */
+
+/* End of a function: forget its VLA lengths (types made so far become stale). */
+static void release_vlas(struct parser *p)
+{
+	for (u32 i = 0; i < p->nvlas; i++)
+		unpin(p, p->vlas[i].count.node);
+	p->nvlas = 0;
+	p->vla_serial += 1;
+	p->nvscopes = 0;
+	p->nvobjs = 0;
+	p->vla_seq = 0;
+}
+
+/* Before the first VLA of a block: remember the stack position to restore at its end. */
+static void vla_scope_enter(struct parser *p)
+{
+	if (p->nvscopes && p->vscopes[p->nvscopes - 1].depth == p->scope_depth)
+		return;
+	if (p->nvscopes == p->capvscopes) {
+		p->capvscopes = p->capvscopes ? p->capvscopes * 2 : 8;
+		p->vscopes = xrealloc(p->vscopes, p->capvscopes * sizeof(*p->vscopes));
+	}
+	ir_ref save = IR_NONE;
+	if (live(p->ctrl)) {
+		ir_ref tuple = ir_stack_save(&p->ir, p->ctrl, p->mem);
+		set_mem(p, ir_proj(&p->ir, tuple, 0, IR_MEM));
+		save = ir_proj(&p->ir, tuple, 1, IR_I64);
+		pin(p, save);
+	}
+	p->vscopes[p->nvscopes++] = (struct vla_scope) { p->scope_depth, save };
+}
+
+/* Free the VLAs of the blocks deeper than `depth` (leaving them by a jump or at their end). */
+static void vla_restore(struct parser *p, u32 depth)
+{
+	for (u32 i = 0; i < p->nvscopes; i++) {
+		if (p->vscopes[i].depth > depth) {
+			if (live(p->ctrl) && p->vscopes[i].save)
+				set_mem(p, ir_stack_restore(&p->ir, p->ctrl, p->mem, p->vscopes[i].save));
+			return;
+		}
+	}
+}
+
+/* Leaving a block: its VLA scope (and objects) end. */
+static void vla_scope_exit(struct parser *p)
+{
+	while (p->nvobjs && p->vobjs[p->nvobjs - 1].depth >= p->scope_depth)
+		p->nvobjs -= 1;
+	if (!p->nvscopes || p->vscopes[p->nvscopes - 1].depth != p->scope_depth)
+		return;
+	struct vla_scope *vs = &p->vscopes[--p->nvscopes];
+	if (live(p->ctrl) && vs->save)
+		set_mem(p, ir_stack_restore(&p->ir, p->ctrl, p->mem, vs->save));
+	unpin(p, vs->save);
+}
+
+/* A VLA object: allocated on the stack when its declaration is reached. */
+static ir_ref vla_allocate(struct parser *p, type_id t, struct token name)
+{
+	vla_scope_enter(p);
+	if (p->nvobjs == p->capvobjs) {
+		p->capvobjs = p->capvobjs ? p->capvobjs * 2 : 8;
+		p->vobjs = xrealloc(p->vobjs, p->capvobjs * sizeof(*p->vobjs));
+	}
+	p->vobjs[p->nvobjs++] = (struct vla_object) { p->vla_seq++, p->scope_depth, name };
+	struct value size = size_value(p, t, name.offset, name.offset + name.length);
+	if (!live(p->ctrl)) {
+		discard(p, size);
+		return ir_const(&p->ir, IR_I64, 0); /* unreachable: any address */
+	}
+	u32 align = type_get(&p->types, t)->align;
+	ir_ref tuple = ir_alloca(&p->ir, p->ctrl, p->mem, materialize(p, size), align < 16 ? 16 : align);
+	set_mem(p, ir_proj(&p->ir, tuple, 0, IR_MEM));
+	return ir_proj(&p->ir, tuple, 1, IR_I64);
+}
+
+/* A jump to a label must not enter the scope of a VLA declared since `seq` (C11 6.8.6.1p1). */
+static bool vla_jump_ok(struct parser *p, u32 seq, u32 at, u32 at_len, const char *what)
+{
+	for (u32 i = 0; i < p->nvobjs; i++) {
+		if (p->vobjs[i].seq >= seq) {
+			error_at(p, at, at_len, "%s", what);
+			note_at(p, p->vobjs[i].name.offset, p->vobjs[i].name.length, "jump bypasses initialization of variable length array");
+			return false;
+		}
+	}
+	return true;
+}
+
+/* ---------------------------------------------------------------- */
+/* Labels and goto                                                  */
+/* ---------------------------------------------------------------- */
+
+static u32 label_index(struct parser *p, u32 sym, struct token name)
+{
+	if (sym >= p->label_of_cap) {
+		u32 cap = p->label_of_cap ? p->label_of_cap : 256;
+		while (cap <= sym)
+			cap *= 2;
+		p->label_of = xrealloc(p->label_of, cap * sizeof(*p->label_of));
+		memset(p->label_of + p->label_of_cap, 0, (cap - p->label_of_cap) * sizeof(*p->label_of));
+		p->label_of_cap = cap;
+	}
+	if (!p->label_of[sym]) {
+		if (p->nlabels == p->caplabels) {
+			p->caplabels = p->caplabels ? p->caplabels * 2 : 8;
+			p->labels = xrealloc(p->labels, p->caplabels * sizeof(*p->labels));
+		}
+		p->labels[p->nlabels] = (struct label) { .name = name, .symbol = sym };
+		p->label_of[sym] = ++p->nlabels;
+	}
+	return p->label_of[sym] - 1;
+}
+
+/* The entity of each variable binding, to tell which ones are still in scope at the label. */
+static u32 *entity_decls(struct parser *p, u32 n)
+{
+	u32 *d = xmalloc((n ? n : 1) * sizeof(*d));
+	for (u32 i = 0; i < n; i++)
+		d[i] = p->ents[p->fn_base + i].decl_offset;
+	return d;
+}
+
+static bool same_entity(struct parser *p, u32 index, u32 decl)
+{
+	return index < p->nents && p->ents[index].kind == ENT_VAR && p->ents[index].decl_offset == decl;
+}
+
+/* Gotos are expected after the definition: a merge with a Phi per variable. */
+static void label_open(struct parser *p, struct label *l)
+{
+	ir_ref ins[2];
+	u32 n = 0;
+	bool reachable = live(p->ctrl);
+	if (reachable)
+		ins[n++] = p->ctrl;
+	ins[n++] = IR_NONE; /* the next goto */
+	l->region = ir_region(&p->ir, n, ins);
+
+	ins[0] = p->mem;
+	ins[1] = IR_NONE;
+	ins[n - 1] = IR_NONE;
+	l->mem_phi = ir_phi(&p->ir, l->region, IR_MEM, n, ins);
+	set_mem(p, l->mem_phi);
+	pin(p, l->mem_phi);
+
+	l->nphis = p->nents - p->fn_base;
+	l->phis = xcalloc(l->nphis ? l->nphis : 1, sizeof(*l->phis));
+	l->decls = entity_decls(p, l->nphis);
+	for (u32 i = 0; i < l->nphis; i++) {
+		struct entity *e = &p->ents[p->fn_base + i];
+		if (e->kind != ENT_VAR || e->in_memory || (type_get(&p->types, e->type)->quals & Q_CONST))
+			continue;
+		ir_ref vals[2] = { IR_NONE, IR_NONE };
+		if (reachable)
+			vals[0] = materialize(p, e->v);
+		ir_ref phi = ir_phi(&p->ir, l->region, irt(p, e->type), n, vals);
+		bind(p, p->fn_base + i, phi, 0, p->ents[p->fn_base + i].init);
+		pin(p, phi); /* held until the last goto */
+		l->phis[i] = phi;
+	}
+	p->ctrl = l->region;
+}
+
+/*
+ * End of the function: release the Phis. The placeholder input stays:
+ * ir_prune_unreachable() removes it (simplifying the Phis) only if the
+ * label is reachable. Simplifying first would be wrong for a label that
+ * only its own gotos reach: `x = Phi(x + 1)` would become `x = x + 1`.
+ */
+static void label_close(struct parser *p, struct label *l)
+{
+	ir_ref region = l->region;
+	if (!region)
+		return;
+	l->region = IR_NONE;
+	unpin(p, l->mem_phi);
+	for (u32 i = 0; i < l->nphis; i++)
+		unpin(p, l->phis[i]);
+	for (u32 i = 0; i <= l->nphis; i++) {
+		ir_ref phi = i < l->nphis ? l->phis[i] : l->mem_phi;
+		if (phi && ir_node(&p->ir, phi)->op == NODE_PHI && ir_in(&p->ir, phi, 0) == region)
+			ir_kill_if_unused(&p->ir, phi);
+	}
+	free(l->phis);
+	free(l->decls);
+	l->phis = NULL;
+	l->decls = NULL;
+}
+
+static void define_label(struct parser *p, struct token name)
+{
+	u32 sym = symbols_intern(&p->syms, name.offset, name.length);
+	u32 li = label_index(p, sym, name);
+	struct label *l = &p->labels[li];
+	if (l->defined) {
+		error_tok(p, name, "redefinition of label '%.*s'", TOK(p, name));
+		note_at(p, l->name.offset, l->name.length, "previous definition is here");
+		return;
+	}
+	l->defined = true;
+	l->name = name;
+
+	if (l->pending.n) {
+		/* Variables whose scope the gotos were not in are indeterminate here. */
+		bool reported = false;
+		for (u32 k = 0; k < l->pending.n; k++) {
+			struct snapshot *sn = &l->pending.v[k];
+			if (!reported)
+				reported = !vla_jump_ok(p, sn->vla_seq, sn->at, name.length, "cannot jump from this goto statement to its label");
+			for (u32 i = 0; i < sn->n; i++) {
+				if (same_entity(p, sn->base + i, sn->decls[i]))
+					continue;
+				if (sn->vals[i].node) {
+					unpin(p, sn->vals[i].node);
+					ir_kill_if_unused(&p->ir, sn->vals[i].node);
+				}
+				sn->vals[i] = (struct var_state) { IR_NONE, 0, 0 };
+			}
+		}
+		snaplist_add(p, &l->pending, p->ctrl); /* falling through */
+		merge_list(p, &l->pending);
+		snaplist_release(p, &l->pending);
+	}
+	if (l->total > l->seen)
+		label_open(p, l);
+}
+
+static void parse_goto(struct parser *p, struct token kw)
+{
+	if (!match_peek(p, TOKEN_IDENTIFIER)) {
+		if (match_peek(p, TOKEN_STAR))
+			error_tok(p, p->tok, "indirect goto (a GNU extension) is not supported");
+		else
+			error_expected(p, "identifier");
+		parser_sync(p);
+		return;
+	}
+	(void)kw;
+	struct token name = p->tok;
+	advance(p);
+	u32 sym = symbols_intern(&p->syms, name.offset, name.length);
+	u32 li = label_index(p, sym, name);
+	struct label *l = &p->labels[li];
+	if (!l->used && !l->defined)
+		l->name = name; /* for "undeclared label" */
+	l->used = true;
+	l->seen += 1;
+
+	if (!l->defined) {
+		/* Forward: merged where the label is defined. */
+		if (live(p->ctrl)) {
+			snaplist_add(p, &l->pending, p->ctrl);
+			struct snapshot *sn = &l->pending.v[l->pending.n - 1];
+			sn->decls = entity_decls(p, sn->n);
+			sn->vla_seq = p->vla_seq;
+			sn->at = name.offset;
+		} else {
+			/* Still checked for jumps into VLA scopes. */
+			snaplist_add(p, &l->pending, IR_NONE);
+			struct snapshot *sn = &l->pending.v[l->pending.n - 1];
+			sn->decls = entity_decls(p, sn->n);
+			sn->vla_seq = p->vla_seq;
+			sn->at = name.offset;
+		}
+	} else if (l->region) {
+		/*
+		 * Backward: fill the placeholder input and add one for the next
+		 * goto. The Phis stay incomplete (never simplified) until the end
+		 * of the function: statement snapshots may hold them.
+		 */
+		ir_ref region = l->region;
+		if (live(p->ctrl)) {
+			u32 k = ir_node(&p->ir, region)->nin - 1;
+			ir_set_input(&p->ir, region, k, p->ctrl);
+			ir_set_input(&p->ir, l->mem_phi, k + 1, p->mem);
+			for (u32 i = 0; i < l->nphis; i++) {
+				ir_ref phi = l->phis[i];
+				if (!phi)
+					continue;
+				u32 e = p->fn_base + i;
+				ir_set_input(&p->ir, phi, k + 1,
+					     same_entity(p, e, l->decls[i]) ? materialize(p, p->ents[e].v) : phi);
+			}
+			ir_add_input(&p->ir, region, IR_NONE);
+			ir_add_input(&p->ir, l->mem_phi, IR_NONE);
+			for (u32 i = 0; i < l->nphis; i++)
+				if (l->phis[i])
+					ir_add_input(&p->ir, l->phis[i], IR_NONE);
+		}
+	}
+	p->ctrl = IR_NONE;
+	expect_semicolon(p, "after goto statement");
+}
+
+/* The statement after a label (C23 also allows a declaration, or nothing). */
+static void parse_labeled(struct parser *p)
+{
+	if (match_peek(p, TOKEN_RCURLY)) {
+		warning_at(p, p->tok.offset, 1, "label at end of compound statement is a C23 extension");
+		return;
+	}
+	if (starts_declaration(p)) {
+		warning_at(p, p->tok.offset, p->tok.length, "label followed by a declaration is a C23 extension");
+		parse_declaration(p, false);
+		return;
+	}
+	parse_statement(p);
+}
+
+/* End of the function: close the labels, report the undeclared and unused ones. */
+static void finish_labels(struct parser *p)
+{
+	for (u32 i = 0; i < p->nlabels; i++) {
+		struct label *l = &p->labels[i];
+		label_close(p, l);
+		if (!l->defined && l->used)
+			error_tok(p, l->name, "use of undeclared label '%.*s'", TOK(p, l->name));
+		else if (l->defined && !l->used && p->opt->wall)
+			warning_at(p, l->name.offset, l->name.length, "unused label '%.*s'", TOK(p, l->name));
+		snaplist_release(p, &l->pending);
+		p->label_of[l->symbol] = 0;
+	}
+	p->nlabels = 0;
 }
 
 static void emit_return(struct parser *p, ir_ref value)
@@ -4275,7 +5661,9 @@ static void parse_return(struct parser *p, struct token kw)
 	}
 	if (type_is_pointer(ts, p->ret_type) && !is_imm(v)) {
 		i32 slot = ir_slot_of(&p->ir, v.node);
-		if (slot >= 0 && (u32)slot < p->capslotnames && p->slot_names[slot].length)
+		if (slot >= 0 && (u32)slot < p->capslotnames && p->slot_names[slot].type == TOKEN_LPAREN)
+			warning_at(p, v.begin, v.end - v.begin, "address of stack memory associated with a compound literal returned");
+		else if (slot >= 0 && (u32)slot < p->capslotnames && p->slot_names[slot].length)
 			warning_at(p, v.begin, v.end - v.begin, "address of stack memory associated with local variable '%.*s' returned",
 				   TOK(p, p->slot_names[slot]));
 		ir_escape(&p->ir, v.node);
@@ -4370,12 +5758,12 @@ static void parse_statement_inner(struct parser *p)
 	case TOKEN_CASE:
 		advance(p);
 		parse_case(p, t);
-		parse_statement(p);
+		parse_labeled(p);
 		return;
 	case TOKEN_DEFAULT:
 		advance(p);
 		parse_default(p, t);
-		parse_statement(p);
+		parse_labeled(p);
 		return;
 	case TOKEN_BREAK:
 	case TOKEN_CONTINUE:
@@ -4387,8 +5775,8 @@ static void parse_statement_inner(struct parser *p)
 		parse_return(p, t);
 		return;
 	case TOKEN_GOTO:
-		error_tok(p, t, "'goto' is not supported yet");
-		parser_sync(p);
+		advance(p);
+		parse_goto(p, t);
 		return;
 	case TOKEN_RCURLY:
 		error_tok(p, t, "expected statement");
@@ -4415,8 +5803,10 @@ static void parse_statement_inner(struct parser *p)
 		enum token_type next = p->tok.type;
 		restore_lex(p, s);
 		if (next == TOKEN_COLON) {
-			error_tok(p, t, "labels are not supported yet");
-			parser_sync(p);
+			advance(p);
+			advance(p);
+			define_label(p, t);
+			parse_labeled(p);
 			return;
 		}
 		if (next == TOKEN_IDENTIFIER && recover_unknown_type(p, false))
@@ -4463,6 +5853,7 @@ struct declarator {
 	u32 nparams;
 	bool variadic, prototyped;
 	bool error;
+	u32 vla_mark;         /* VLA lengths from here on were created by this declarator */
 };
 
 enum name_mode { NAME_REQUIRED, NAME_OPTIONAL, NAME_FORBIDDEN };
@@ -4502,32 +5893,96 @@ static bool nested_declarator(struct parser *p, enum name_mode mode)
 	return nested;
 }
 
+/* Skip to the `]` closing the current bracket (not consumed). */
+static void skip_to_rsquare(struct parser *p)
+{
+	u32 depth = 0;
+	while (!match_peek(p, TOKEN_END)) {
+		enum token_type t = p->tok.type;
+		if (t == TOKEN_LSQUARE || t == TOKEN_LPAREN || t == TOKEN_LCURLY)
+			depth += 1;
+		else if (t == TOKEN_RSQUARE || t == TOKEN_RPAREN || t == TOKEN_RCURLY) {
+			if (!depth)
+				return;
+			depth -= 1;
+		}
+		advance(p);
+	}
+}
+
 /* Array and function suffixes, applied right to left: `a[2][3]` is an array of 2 arrays of 3. */
 static type_id parse_suffixes(struct parser *p, type_id base, struct declarator *d, bool record)
 {
 	struct types *ts = &p->types;
-	char a[128];
 
 	if (match_peek(p, TOKEN_LSQUARE)) {
 		struct token open = p->tok;
 		advance(p);
 		u32 count = 0;
 		bool complete = false;
+		i32 vla = -1; /* a variable length: its index */
 		while (match(p, TOKEN_STATIC) || match(p, TOKEN_CONST) || match(p, TOKEN_VOLATILE) || match(p, TOKEN_RESTRICT))
 			;
-		if (!match_peek(p, TOKEN_RSQUARE)) {
+		if (match_peek(p, TOKEN_STAR)) {
+			/* `[*]`: a VLA of unspecified length, only in prototypes. */
+			struct lex_state s = save_lex(p);
+			advance(p);
+			if (match_peek(p, TOKEN_RSQUARE)) {
+				if (!p->proto_depth)
+					error_tok(p, p->prev, "star modifier used outside of function prototype");
+				vla = (i32)new_vla(p, imm_value(TY_ULONG, 1, 0, 0, 0), false);
+			} else {
+				restore_lex(p, s);
+			}
+		}
+		if (vla < 0 && !match_peek(p, TOKEN_RSQUARE)) {
 			struct value v;
-			if (!parse_conditional(p, &v)) {
+			struct lex_state at = save_lex(p);
+			bool trial_ok = true;
+			if (p->proto_depth) {
+				/*
+				 * In a parameter list, the length may use earlier parameters,
+				 * which only exist in the function body: try it as a constant
+				 * (silently, unevaluated); otherwise it is evaluated on entry.
+				 */
+				struct uneval u;
+				u32 before = p->silenced;
+				p->silent += 1;
+				begin_unevaluated(p, &u);
+				trial_ok = parse_conditional(p, &v);
+				if (trial_ok)
+					rvalue(p, &v);
+				end_unevaluated(p, &u);
+				p->silent -= 1;
+				trial_ok = trial_ok && p->silenced == before && type_is_integer(ts, v.type) && (v.flags & V_ICE) && is_imm(v);
+				p->silenced = before;
+				if (!trial_ok) {
+					restore_lex(p, at);
+					skip_to_rsquare(p);
+					vla = (i32)new_vla(p, imm_value(TY_ULONG, 1, 0, 0, 0), false);
+					p->vlas[vla].deferred = true;
+					p->vlas[vla].expr = at;
+				}
+			} else if (!parse_conditional(p, &v)) {
 				d->error = true;
 				return base;
+			} else {
+				rvalue(p, &v);
 			}
-			rvalue(p, &v);
-			if (!type_is_integer(ts, v.type)) {
-				error_value(p, v, "size of array has non-integer type '%s'", tname(p, v.type, a));
+			if (vla >= 0) {
+				/* deferred */
+			} else if (!type_is_integer(ts, v.type)) {
+				error_value(p, v, "size of array has non-integer type '%s'", tname(p, v.type, NULL));
 				d->error = true;
 			} else if (!(v.flags & V_ICE) || !is_imm(v)) {
-				error_value(p, v, "variable length arrays are not supported yet");
-				d->error = true;
+				if (!p->in_function || p->member_depth) {
+					error_value(p, v, p->member_depth ? "fields must have a constant size: 'variable length array in structure' extension will never be supported"
+									  : "variable length array declaration not allowed at file scope");
+					d->error = true;
+				} else {
+					vla = (i32)new_vla(p, convert(p, v, TY_ULONG), true);
+					v.node = IR_NONE;
+				}
 			} else if (type_is_signed(ts, v.type) && v.imm < 0) {
 				error_value(p, v, "array has negative size");
 				d->error = true;
@@ -4538,7 +5993,8 @@ static type_id parse_suffixes(struct parser *p, type_id base, struct declarator 
 				count = (u32)v.imm;
 				complete = true;
 			}
-			discard(p, v);
+			if (vla < 0 || !p->proto_depth)
+				discard(p, v);
 		}
 		if (!expect_closing(p, TOKEN_RSQUARE, "']'", open)) {
 			d->error = true;
@@ -4552,10 +6008,14 @@ static type_id parse_suffixes(struct parser *p, type_id base, struct declarator 
 			return elem;
 		}
 		if (!type_is_complete(ts, elem)) {
-			error_tok(p, open, "array has incomplete element type '%s'", tname(p, elem, a));
+			error_tok(p, open, "array has incomplete element type '%s'", tname(p, elem, NULL));
 			d->error = true;
 			return elem;
 		}
+		if (vla < 0 && complete && is_vla(p, elem)) /* an array of VLAs is a VLA */
+			vla = (i32)new_vla(p, imm_value(TY_ULONG, count, 0, 0, 0), true);
+		if (vla >= 0)
+			return type_vla(ts, elem, (u32)vla, p->vla_serial);
 		if (complete && (u64)count * type_get(ts, elem)->size > UINT32_MAX) {
 			error_tok(p, open, "array is too large");
 			d->error = true;
@@ -4577,7 +6037,7 @@ static type_id parse_suffixes(struct parser *p, type_id base, struct declarator 
 		type_id ret = parse_suffixes(p, base, d, false);
 		if (type_kind(ts, ret) == TY_FUNCTION || type_kind(ts, ret) == TY_ARRAY) {
 			error_tok(p, open, "function cannot return %s type '%s'",
-				  type_kind(ts, ret) == TY_FUNCTION ? "function" : "array", tname(p, ret, a));
+				  type_kind(ts, ret) == TY_FUNCTION ? "function" : "array", tname(p, ret, NULL));
 			d->error = true;
 			ret = TY_INT;
 		}
@@ -4673,6 +6133,7 @@ static bool parse_declarator_for_member(struct parser *p, type_id base, struct t
 static bool parse_declarator(struct parser *p, const struct declspec *ds, struct declarator *d, enum name_mode mode)
 {
 	memset(d, 0, sizeof(*d));
+	d->vla_mark = p->nvlas;
 	d->type = parse_declarator_rec(p, ds->type, d, mode);
 	if (d->error) {
 		free(d->params);
@@ -4699,7 +6160,17 @@ static bool parse_type_name(struct parser *p, type_id *out)
 }
 
 /* Parameter list after the `(` (C11 6.7.6.3). */
+static bool parse_params_inner(struct parser *p, struct declarator *d, struct token open);
+
 static bool parse_params(struct parser *p, struct declarator *d, struct token open)
+{
+	p->proto_depth += 1;
+	bool ok = parse_params_inner(p, d, open);
+	p->proto_depth -= 1;
+	return ok;
+}
+
+static bool parse_params_inner(struct parser *p, struct declarator *d, struct token open)
 {
 	u32 cap = 8;
 	d->nparams = 0;
@@ -4779,14 +6250,13 @@ static i32 declare_function(struct parser *p, struct declarator *d, bool definit
 {
 	i32 prev = lookup(p, d->name);
 	i32 linked = prev >= 0 && p->ents[prev].kind == ENT_FUNCTION ? prev : file_scope_entity(p, d->name);
-	char a[128], b[128];
 
 	if (linked >= 0 && p->ents[linked].kind == ENT_FUNCTION) {
 		struct entity *e = &p->ents[linked];
 		if (!type_compatible(&p->types, e->type, d->type)) {
 			error_tok(p, d->name, "conflicting types for '%.*s'", TOK(p, d->name));
 			note_at(p, e->decl_offset, e->decl_length, "previous declaration is here (type '%s', now '%s')",
-				tname(p, e->type, a), tname(p, d->type, b));
+				tname(p, e->type, NULL), tname(p, d->type, NULL));
 			return -1;
 		}
 		struct global *g = &p->globals[e->global];
@@ -4852,87 +6322,135 @@ static bool address_taken(struct parser *p, u32 sym)
  * in memory; all others stay values in the graph. Over-approximates
  * (by name, regardless of scope), which is safe.
  */
+/* Character classes for scan_address_taken(). */
+enum { SC_OTHER, SC_IDENT, SC_SPACE, SC_QUOTE, SC_SLASH, SC_LBRACE, SC_RBRACE, SC_AMP, SC_CLOSE, SC_END };
+
+static const u8 scan_class[256] = {
+	['a'] = SC_IDENT, ['b'] = SC_IDENT, ['c'] = SC_IDENT, ['d'] = SC_IDENT, ['e'] = SC_IDENT, ['f'] = SC_IDENT,
+	['g'] = SC_IDENT, ['h'] = SC_IDENT, ['i'] = SC_IDENT, ['j'] = SC_IDENT, ['k'] = SC_IDENT, ['l'] = SC_IDENT,
+	['m'] = SC_IDENT, ['n'] = SC_IDENT, ['o'] = SC_IDENT, ['p'] = SC_IDENT, ['q'] = SC_IDENT, ['r'] = SC_IDENT,
+	['s'] = SC_IDENT, ['t'] = SC_IDENT, ['u'] = SC_IDENT, ['v'] = SC_IDENT, ['w'] = SC_IDENT, ['x'] = SC_IDENT,
+	['y'] = SC_IDENT, ['z'] = SC_IDENT, ['A'] = SC_IDENT, ['B'] = SC_IDENT, ['C'] = SC_IDENT, ['D'] = SC_IDENT,
+	['E'] = SC_IDENT, ['F'] = SC_IDENT, ['G'] = SC_IDENT, ['H'] = SC_IDENT, ['I'] = SC_IDENT, ['J'] = SC_IDENT,
+	['K'] = SC_IDENT, ['L'] = SC_IDENT, ['M'] = SC_IDENT, ['N'] = SC_IDENT, ['O'] = SC_IDENT, ['P'] = SC_IDENT,
+	['Q'] = SC_IDENT, ['R'] = SC_IDENT, ['S'] = SC_IDENT, ['T'] = SC_IDENT, ['U'] = SC_IDENT, ['V'] = SC_IDENT,
+	['W'] = SC_IDENT, ['X'] = SC_IDENT, ['Y'] = SC_IDENT, ['Z'] = SC_IDENT, ['0'] = SC_IDENT, ['1'] = SC_IDENT,
+	['2'] = SC_IDENT, ['3'] = SC_IDENT, ['4'] = SC_IDENT, ['5'] = SC_IDENT, ['6'] = SC_IDENT, ['7'] = SC_IDENT,
+	['8'] = SC_IDENT, ['9'] = SC_IDENT, ['_'] = SC_IDENT,
+	[' '] = SC_SPACE, ['\t'] = SC_SPACE, ['\n'] = SC_SPACE, ['\r'] = SC_SPACE, ['\v'] = SC_SPACE, ['\f'] = SC_SPACE,
+	['"'] = SC_QUOTE, ['\''] = SC_QUOTE, ['/'] = SC_SLASH, ['{'] = SC_LBRACE, ['}'] = SC_RBRACE, ['&'] = SC_AMP,
+	[')'] = SC_CLOSE, [']'] = SC_CLOSE, ['\0'] = SC_END,
+};
+
+/* After `word`, is a `&` the unary address-of? (After an identifier or literal it is binary.) */
+static bool unary_after(const char *word, u32 len)
+{
+	static const char *const keywords[] = { "return", "sizeof", "case", "else", "do", "_Alignof" };
+	if (len < 2 || len > 8 || !strchr("rsced_", word[0]))
+		return false;
+	for (u32 k = 0; k < sizeof(keywords) / sizeof(*keywords); k++)
+		if (strlen(keywords[k]) == len && !memcmp(word, keywords[k], len))
+			return true;
+	return false;
+}
+
 static void scan_address_taken(struct parser *p)
 {
 	/*
 	 * A character scan, much cheaper than lexing the body twice: skip
 	 * comments and literals, track braces, and decide unary vs. binary `&`
-	 * from the previous significant character. Ambiguous cases count as
-	 * unary, which only over-approximates.
+	 * from what precedes it. Ambiguous cases count as unary, which only
+	 * over-approximates. The source is NUL-terminated (SC_END). Also counts
+	 * the gotos to each label.
 	 */
 	const char *src = p->lex.source;
-	u32 i = p->tok.offset, size = p->lex.size, depth = 1;
-	char prev = '{';
+	u32 i = p->tok.offset, depth = 1;
+	bool binary = false; /* would a `&` here be the binary operator? */
 
-	while (i < size) {
-		char c = src[i];
-		if (c == '/' && src[i + 1] == '/') {
-			while (i < size && src[i] != '\n')
-				i++;
-			continue;
-		}
-		if (c == '/' && src[i + 1] == '*') {
-			i += 2;
-			while (i < size && !(src[i] == '*' && src[i + 1] == '/'))
-				i++;
-			i += 2;
-			continue;
-		}
-		if (c == '"' || c == '\'') {
-			for (i++; i < size && src[i] != c && src[i] != '\n'; i++)
-				if (src[i] == '\\')
-					i++;
-			i++;
-			prev = c;
-			continue;
-		}
-		if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
-			i++;
-			continue;
-		}
-		if (c == '{')
-			depth++;
-		if (c == '}' && --depth == 0)
+	for (;;) {
+		u8 c = (u8)src[i];
+		switch (scan_class[c]) {
+		case SC_END:
 			return;
-		if (c == '&' && src[i + 1] != '&' && src[i + 1] != '=') {
-			bool binary = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9')
-				|| prev == '_' || prev == ')' || prev == ']' || prev == '"' || prev == '\'';
+		case SC_SPACE:
+			i++;
+			continue;
+		case SC_SLASH:
+			if (src[i + 1] == '/') {
+				while (src[i] && src[i] != '\n')
+					i++;
+				continue;
+			}
+			if (src[i + 1] == '*') {
+				for (i += 2; src[i] && !(src[i] == '*' && src[i + 1] == '/'); i++)
+					;
+				if (src[i])
+					i += 2;
+				continue;
+			}
+			break;
+		case SC_QUOTE:
+			for (i++; src[i] && src[i] != (char)c && src[i] != '\n'; i++)
+				if (src[i] == '\\' && src[i + 1])
+					i++;
+			if (src[i])
+				i++;
+			binary = true;
+			continue;
+		case SC_LBRACE:
+			depth++;
+			break;
+		case SC_RBRACE:
+			if (--depth == 0)
+				return;
+			break;
+		case SC_CLOSE:
+			i++;
+			binary = true;
+			continue;
+		case SC_AMP:
+			if (src[i + 1] == '&' || src[i + 1] == '=') {
+				i += 2;
+				binary = false;
+				continue;
+			}
 			i++;
 			if (!binary) {
-				while (i < size && (src[i] == '(' || src[i] == ' ' || src[i] == '\t' || src[i] == '\n'))
+				while (src[i] == '(' || scan_class[(u8)src[i]] == SC_SPACE)
 					i++;
 				u32 start = i;
-				while (i < size && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z')
-						|| (src[i] >= '0' && src[i] <= '9') || src[i] == '_'))
+				while (scan_class[(u8)src[i]] == SC_IDENT)
 					i++;
 				if (i > start && !(src[start] >= '0' && src[start] <= '9'))
 					mark_address_taken(p, symbols_intern(&p->syms, start, i - start));
 			}
-			prev = '&';
+			binary = false;
 			continue;
-		}
-		if (c == '&' && src[i + 1] == '&') {
-			i += 2;
-			prev = '&';
-			continue;
-		}
-		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
-			/* A word: after a keyword like `return`, an `&` is unary. */
+		case SC_IDENT: {
 			u32 start = i;
-			while (i < size && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z')
-					|| (src[i] >= '0' && src[i] <= '9') || src[i] == '_'))
+			while (scan_class[(u8)src[i]] == SC_IDENT)
 				i++;
-			static const char *const unary_before[] = { "return", "sizeof", "case", "else", "do", "_Alignof" };
 			u32 len = i - start;
-			prev = 'a';
-			if (len >= 2 && len <= 8 && strchr("rsced_", src[start])) {
-				for (u32 k = 0; k < sizeof(unary_before) / sizeof(*unary_before); k++)
-					if (strlen(unary_before[k]) == len && !memcmp(src + start, unary_before[k], len))
-						prev = '(';
+			binary = !unary_after(src + start, len);
+			if (len == 4 && !memcmp(src + start, "goto", 4)) {
+				/* Count the gotos per label: the ones after its definition jump back. */
+				while (scan_class[(u8)src[i]] == SC_SPACE)
+					i++;
+				u32 name = i;
+				while (scan_class[(u8)src[i]] == SC_IDENT)
+					i++;
+				if (i > name) {
+					struct token t = { .offset = name, .length = i - name, .type = TOKEN_IDENTIFIER };
+					u32 li = label_index(p, symbols_intern(&p->syms, name, i - name), t);
+					p->labels[li].total += 1;
+				}
 			}
 			continue;
 		}
-		prev = c;
+		default:
+			break;
+		}
+		binary = false;
 		i++;
 	}
 }
@@ -4951,20 +6469,62 @@ static bool needs_memory(struct parser *p, type_id t, u32 sym)
 	return address_taken(p, sym) || type_is_array(ts, t) || type_is_record(ts, t) || is_volatile_type(p, t);
 }
 
-/* A stack slot for a local variable (remembered for diagnostics). */
-static ir_ref local_slot(struct parser *p, type_id t, struct token name)
+/* A stack slot for a local variable (remembered for diagnostics); `align` 0: the type's. */
+static ir_ref local_slot_aligned(struct parser *p, type_id t, struct token name, u32 align)
 {
 	const struct type *ty = type_get(&p->types, t);
-	ir_ref slot = ir_slot(&p->ir, ty->size ? ty->size : 1, ty->align);
+	ir_ref slot = ir_slot(&p->ir, ty->size ? ty->size : 1, align > ty->align ? align : ty->align);
 	u32 index = (u32)ir_node(&p->ir, slot)->u.value;
 	if (index >= p->capslotnames) {
+		u32 old = p->capslotnames;
 		p->capslotnames = p->capslotnames ? p->capslotnames * 2 : 16;
 		while (p->capslotnames <= index)
 			p->capslotnames *= 2;
 		p->slot_names = xrealloc(p->slot_names, p->capslotnames * sizeof(*p->slot_names));
+		memset(p->slot_names + old, 0, (p->capslotnames - old) * sizeof(*p->slot_names));
 	}
 	p->slot_names[index] = name;
 	return slot;
+}
+
+static ir_ref local_slot(struct parser *p, type_id t, struct token name)
+{
+	return local_slot_aligned(p, t, name, 0);
+}
+
+/*
+ * The parameters' VLA lengths (`int a[n][m]`) are evaluated when the
+ * function is entered, now that the parameters exist (C11 6.9.1p10).
+ */
+static void eval_param_vlas(struct parser *p, struct declarator *d)
+{
+	struct types *ts = &p->types;
+	bool any = false;
+	for (u32 i = d->vla_mark; i < p->nvlas; i++)
+		any |= p->vlas[i].deferred && p->vlas[i].proto_depth == 1;
+	if (!any)
+		return;
+	struct lex_state body = save_lex(p);
+	for (u32 i = d->vla_mark; i < p->nvlas; i++) {
+		struct vla_length *vl = &p->vlas[i];
+		if (!vl->deferred || vl->proto_depth != 1)
+			continue;
+		restore_lex(p, vl->expr);
+		struct value v;
+		if (!parse_conditional(p, &v))
+			continue;
+		rvalue(p, &v);
+		if (!type_is_integer(ts, v.type)) {
+			error_value(p, v, "size of array has non-integer type '%s'", tname(p, v.type, NULL));
+			discard(p, v);
+			continue;
+		}
+		v = convert(p, v, TY_ULONG);
+		pin(p, v.node);
+		p->vlas[i].count = v;
+		p->vlas[i].known = true;
+	}
+	restore_lex(p, body);
 }
 
 static void parse_function_body(struct parser *p, struct declarator *d, struct token open)
@@ -4972,7 +6532,6 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 	struct ir *ir = &p->ir;
 	struct types *ts = &p->types;
 	u32 errors_before = p->d->errors;
-	char a[128];
 
 	ir_reset(ir);
 	p->ctrl = ir_start(ir);
@@ -4982,14 +6541,17 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 	p->ret_type = type_get(ts, d->type)->base;
 	p->fn_name = d->name;
 	p->nreturns = 0;
-	p->cf_depth = 0;
+	p->in_function = true;
+	p->func_global = -1;
+	if (p->capslotnames) /* temporaries have no name: clear the previous function's */
+		memset(p->slot_names, 0, p->capslotnames * sizeof(*p->slot_names));
 	p->jumps = NULL;
 	p->sret = IR_NONE;
 
-	if (d->variadic)
-		error_tok(p, d->name, "variadic function definitions are not supported yet");
+	ir->is_variadic = d->variadic;
+	p->last_param = -1;
 	if (type_is_record(ts, p->ret_type) && !type_is_complete(ts, p->ret_type))
-		error_tok(p, d->name, "incomplete result type '%s' in function definition", tname(p, p->ret_type, a));
+		error_tok(p, d->name, "incomplete result type '%s' in function definition", tname(p, p->ret_type, NULL));
 
 	scan_address_taken(p);
 
@@ -5004,7 +6566,7 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 		struct param *pm = &d->params[i];
 		if (type_is_record(ts, pm->type) && !type_is_complete(ts, pm->type)) {
 			error_tok(p, pm->name.length ? pm->name : d->name, "variable has incomplete type '%s'",
-				  tname(p, pm->type, a));
+				  tname(p, pm->type, NULL));
 			continue;
 		}
 		if (!pm->name.length)
@@ -5012,6 +6574,8 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 		i32 idx = declare(p, pm->name, ENT_VAR, pm->type);
 		if (idx < 0)
 			continue;
+		if (i == d->nparams - 1)
+			p->last_param = idx;
 		struct entity *e = &p->ents[idx];
 		e->is_param = true;
 		e->init = true;
@@ -5033,7 +6597,10 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 		}
 	}
 
+	p->nparams_ir = index;
+	eval_param_vlas(p, d);
 	parse_compound(p, open, false);
+	finish_labels(p);
 
 	if (live(p->ctrl)) {
 		/* Control reaches the closing brace. */
@@ -5051,9 +6618,13 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 	set_mem(p, IR_NONE);
 	p->fn_base = p->nents;
 	clear_address_taken(p);
+	p->in_function = false;
+	p->func_global = -1;
+	release_vlas(p);
 	ir_prune_unreachable(ir);
 	ir_simplify_control(ir);
 	ir_optimize_memory(ir);
+	ir_remove_dead(ir);
 
 	if (p->d->errors == errors_before && p->d->errors == 0)
 		p->emit(p->emit_ctx, ir, p->lex.source + d->name.offset, d->name.length);
@@ -5069,6 +6640,7 @@ struct init_item {
 	type_id type;     /* of the initialized subobject */
 	struct value v;   /* converted value; strings: the string lvalue; structs: the source address */
 	u32 length;       /* strings: bytes to copy */
+	u8 bit_offset, bit_width; /* a bit-field (in the unit at `offset`) */
 };
 
 struct init_list {
@@ -5077,6 +6649,7 @@ struct init_list {
 	bool is_static;
 	struct value pending; /* an expression parsed ahead (brace elision), used by the next leaf */
 	bool has_pending;
+	u8 bf_offset, bf_width; /* the next leaf is this bit-field */
 };
 
 static void init_add(struct parser *p, struct init_list *l, struct init_item it)
@@ -5111,6 +6684,42 @@ static bool is_char_array(struct parser *p, type_id t)
 	return k == TY_CHAR || k == TY_SCHAR || k == TY_UCHAR;
 }
 
+/* An array of wchar_t, char16_t or char32_t (int, unsigned short, unsigned int on Linux). */
+static bool is_wide_array(struct parser *p, type_id t)
+{
+	struct types *ts = &p->types;
+	if (!type_is_array(ts, t))
+		return false;
+	enum type_kind k = type_kind(ts, type_unqualified(ts, type_base(ts, t)));
+	return k == TY_INT || k == TY_USHORT || k == TY_UINT;
+}
+
+/* An array a string literal can initialize (C11 6.7.9p14-15). */
+static bool is_string_array(struct parser *p, type_id t)
+{
+	return is_char_array(p, t) || is_wide_array(p, t);
+}
+
+/* Can string literal `v` initialize array `t`? Reports why not. */
+static bool string_fits(struct parser *p, type_id t, struct value v)
+{
+	struct types *ts = &p->types;
+	type_id se = type_unqualified(ts, type_base(ts, v.type));
+	type_id ae = type_unqualified(ts, type_base(ts, t));
+	bool wide = se != TY_CHAR;
+	if (!wide && is_char_array(p, t))
+		return true;
+	if (wide && ae == se)
+		return true;
+	if (wide && is_char_array(p, t))
+		error_value(p, v, "initializing char array with wide string literal");
+	else if (!wide)
+		error_value(p, v, "initializing wide char array with non-wide string literal");
+	else
+		error_value(p, v, "initializing wide char array with incompatible wide string literal");
+	return false;
+}
+
 static bool init_braced(struct parser *p, type_id *t, u32 offset, struct init_list *l);
 static bool init_fill(struct parser *p, type_id *t, u32 offset, struct init_list *l, bool braced);
 
@@ -5130,19 +6739,26 @@ static bool init_expr(struct parser *p, type_id *t, u32 offset, struct init_list
 {
 	struct types *ts = &p->types;
 	struct value v;
-	char a[128], b[128];
 
 	if (!next_init_expr(p, l, &v))
 		return false;
 
-	if (is_char_array(p, *t) && (v.flags & V_STRING)) {
+	if (is_string_array(p, *t) && (v.flags & V_STRING)) {
 		u32 length = type_get(ts, v.type)->count; /* including the NUL */
+		if (!string_fits(p, *t, v)) {
+			if (!type_is_complete(ts, *t)) /* no follow-up "incomplete type" errors */
+				*t = type_array(ts, type_base(ts, *t), length, true);
+			discard(p, v);
+			return true;
+		}
 		if (!type_is_complete(ts, *t))
 			*t = type_array(ts, type_base(ts, *t), length, true);
 		u32 size = type_get(ts, *t)->count;
+		u32 unit = type_get(ts, type_base(ts, *t))->size;
 		if (length > size + 1)
 			warning_at(p, v.begin, v.end - v.begin, "initializer-string for char array is too long");
-		init_add(p, l, (struct init_item) { offset, *t, v, length < size ? length : size });
+		init_add(p, l, (struct init_item) { .offset = offset, .type = *t, .v = v,
+						    .length = (length < size ? length : size) * unit });
 		return true;
 	}
 	if (type_is_array(ts, *t)) {
@@ -5155,18 +6771,27 @@ static bool init_expr(struct parser *p, type_id *t, u32 offset, struct init_list
 	if (type_is_record(ts, *t)) {
 		if (type_unqualified(ts, v.type) != type_unqualified(ts, *t)) {
 			error_value(p, v, "initializing '%s' with an expression of incompatible type '%s'",
-				    tname(p, *t, a), tname(p, v.type, b));
+				    tname(p, *t, NULL), tname(p, v.type, NULL));
 			discard(p, v);
 			return true;
 		}
-		init_add(p, l, (struct init_item) { offset, *t, v, 0 });
+		init_add(p, l, (struct init_item) { .offset = offset, .type = *t, .v = v });
 		return true;
 	}
+	u8 bf_offset = l->bf_offset, bf_width = l->bf_width;
+	l->bf_offset = l->bf_width = 0;
 	if (!convert_implicit(p, &v, *t, CONV_INIT)) {
 		discard(p, v);
 		return true;
 	}
-	init_add(p, l, (struct init_item) { offset, *t, v, 0 });
+	if (bf_width && is_imm(v)) {
+		char x[48], y[48];
+		struct value r = bitfield_truncate(p, v, *t, bf_width);
+		if (convert(p, r, *t).imm != v.imm)
+			warning_at(p, v.begin, v.end - v.begin, "implicit truncation from '%s' to bit-field changes value from %s to %s",
+				   tname(p, v.type, NULL), imm_text(p, v.type, v.imm, x), imm_text(p, r.type, r.imm, y));
+	}
+	init_add(p, l, (struct init_item) { offset, *t, v, 0, bf_offset, bf_width });
 	return true;
 }
 
@@ -5182,7 +6807,7 @@ static bool init_sub(struct parser *p, type_id t, u32 offset, struct init_list *
 	/* An aggregate without braces: a string or a struct value initializes it
 	 * whole; anything else starts the initializers of its first member. */
 	if (!l->has_pending) {
-		if (is_char_array(p, t) && match_peek(p, TOKEN_STRING))
+		if (is_string_array(p, t) && match_peek(p, TOKEN_STRING))
 			return init_expr(p, &t, offset, l);
 		struct value v;
 		if (!parse_assignment(p, &v))
@@ -5191,7 +6816,7 @@ static bool init_sub(struct parser *p, type_id t, u32 offset, struct init_list *
 		l->has_pending = true;
 	}
 	struct value *v = &l->pending;
-	if ((is_char_array(p, t) && (v->flags & V_STRING))
+	if ((is_string_array(p, t) && (v->flags & V_STRING))
 			|| (type_is_record(ts, t) && type_unqualified(ts, v->type) == type_unqualified(ts, t)))
 		return init_expr(p, &t, offset, l);
 	return init_fill(p, &t, offset, l, false);
@@ -5224,7 +6849,6 @@ static void skip_excess(struct parser *p, struct init_list *l)
 static bool init_designated(struct parser *p, type_id t, u32 offset, struct init_list *l)
 {
 	struct types *ts = &p->types;
-	char a[128];
 
 	if (match_peek(p, TOKEN_EQ)) {
 		advance(p);
@@ -5238,7 +6862,7 @@ static bool init_designated(struct parser *p, type_id t, u32 offset, struct init
 		if (!expect_closing(p, TOKEN_RSQUARE, "']'", open))
 			return false;
 		if (!type_is_array(ts, t)) {
-			error_value(p, v, "array designator cannot initialize non-array type '%s'", tname(p, t, a));
+			error_value(p, v, "array designator cannot initialize non-array type '%s'", tname(p, t, NULL));
 			return false;
 		}
 		const struct type *at = type_get(ts, t);
@@ -5257,17 +6881,23 @@ static bool init_designated(struct parser *p, type_id t, u32 offset, struct init
 		struct token name = p->tok;
 		advance(p);
 		if (!type_is_record(ts, t)) {
-			error_tok(p, name, "field designator cannot initialize a non-struct, non-union type '%s'", tname(p, t, a));
+			error_tok(p, name, "field designator cannot initialize a non-struct, non-union type '%s'", tname(p, t, NULL));
 			return false;
 		}
 		u32 off;
 		const struct member *m = type_member(ts, t, symbols_intern(&p->syms, name.offset, name.length), &off);
 		if (!m) {
 			error_tok(p, name, "field designator '%.*s' does not refer to any field in type '%s'", TOK(p, name),
-				  tname(p, t, a));
+				  tname(p, t, NULL));
 			return false;
 		}
-		return init_designated(p, m->type, offset + off, l);
+		if (m->flags & MF_BITFIELD) {
+			l->bf_offset = m->bit_offset;
+			l->bf_width = m->bit_width;
+		}
+		bool ok = init_designated(p, m->type, offset + off, l);
+		l->bf_offset = l->bf_width = 0;
+		return ok;
 	}
 	error_expected(p, "'=' after designator");
 	return false;
@@ -5318,6 +6948,9 @@ static bool init_fill(struct parser *p, type_id *tp, u32 offset, struct init_lis
 			if (ty->kind == TY_UNION)
 				index = capacity;
 		} else {
+			/* Unnamed bit-fields are padding: not initialized (C11 6.7.9p9). */
+			while (!is_array && index < capacity && ts->members[ty->members + index].symbol == MEMBER_UNNAMED)
+				index += 1;
 			if (index >= capacity) {
 				if (!braced)
 					break;
@@ -5335,8 +6968,14 @@ static bool init_fill(struct parser *p, type_id *tp, u32 offset, struct init_lis
 				const struct member *m = &ts->members[ty->members + index];
 				sub = type_qualified(ts, m->type, type_get(ts, t)->quals);
 				off = offset + m->offset;
+				if (m->flags & MF_BITFIELD) {
+					l->bf_offset = m->bit_offset;
+					l->bf_width = m->bit_width;
+				}
 			}
-			if (!init_sub(p, sub, off, l))
+			bool sub_ok = init_sub(p, sub, off, l);
+			l->bf_offset = l->bf_width = 0;
+			if (!sub_ok)
 				return false;
 			index += 1;
 		}
@@ -5370,7 +7009,7 @@ static bool init_braced(struct parser *p, type_id *t, u32 offset, struct init_li
 				skip_excess(p, l);
 			}
 		} else {
-			init_add(p, l, (struct init_item) { offset, *t, imm_value(type_unqualified(ts, *t), 0, open.offset, open.offset, V_ICE), 0 });
+			init_add(p, l, (struct init_item) { .offset = offset, .type = *t, .v = imm_value(type_unqualified(ts, *t), 0, open.offset, open.offset, V_ICE) });
 		}
 		return expect_closing(p, TOKEN_RCURLY, "'}'", open);
 	}
@@ -5411,11 +7050,12 @@ static void emit_static_init(struct parser *p, u32 g, struct init_list *l)
 		struct init_item *it = &l->v[i];
 		u8 *data = p->globals[g].data + it->offset;
 		if (it->length) {
-			u32 sg, dummy;
+			u32 sg;
 			i64 off;
-			(void)dummy;
-			if (address_constant(p, it->v.addr, &sg, &off))
+			if (address_constant(p, it->v.addr, &sg, &off)) {
 				memcpy(data, p->globals[sg].data + off, it->length);
+				p->globals[sg].dropped = true;
+			}
 			continue;
 		}
 		if (type_is_record(ts, it->type)) {
@@ -5423,6 +7063,15 @@ static void emit_static_init(struct parser *p, u32 g, struct init_list *l)
 			continue;
 		}
 		u32 size = type_get(ts, it->type)->size;
+		if (it->bit_width && is_imm(it->v)) {
+			u64 unit = 0, field = it->bit_width >= 64 ? ~0ull : (1ull << it->bit_width) - 1;
+			for (u32 b = 0; b < size && b < 8; b++)
+				unit |= (u64)data[b] << (8 * b);
+			unit = (unit & ~(field << it->bit_offset)) | (((u64)it->v.imm & field) << it->bit_offset);
+			for (u32 b = 0; b < size && b < 8; b++)
+				data[b] = (u8)(unit >> (8 * b));
+			continue;
+		}
 		if (is_imm(it->v)) {
 			i64 bits = it->v.imm;
 			if (irt(p, it->type).kind == IRT_FLOAT && irt(p, it->type).bits == 32) {
@@ -5455,14 +7104,63 @@ static void emit_local_init(struct parser *p, ir_ref base, type_id t, struct ini
 		set_mem(p, ir_clear(&p->ir, p->ctrl, p->mem, base, type_get(ts, t)->size));
 	for (u32 i = 0; i < l->n; i++) {
 		struct init_item *it = &l->v[i];
+		u32 sg;
+		i64 off;
+		if (it->length && it->length <= 64 && address_constant(p, it->v.addr, &sg, &off)) {
+			/* A short string: store its bytes (8 at a time; the zeros are already there). */
+			const u8 *bytes = p->globals[sg].data + off;
+			p->globals[sg].dropped = true;
+			for (u32 at = 0; at < it->length;) {
+				u32 n = it->length - at >= 8 ? 8 : it->length - at >= 4 ? 4 : it->length - at >= 2 ? 2 : 1;
+				u64 word = 0;
+				for (u32 b = 0; b < n; b++)
+					word |= (u64)bytes[at + b] << (8 * b);
+				if (word) {
+					struct ctype ct = { IRT_INT, (u8)(8 * n) };
+					ir_ref addr = offset_addr(p, base, it->offset + at);
+					set_mem(p, ir_store(&p->ir, p->ctrl, p->mem, addr, ir_const(&p->ir, ct, (i64)word), false));
+				}
+				at += n;
+			}
+			continue;
+		}
 		ir_ref addr = offset_addr(p, base, it->offset);
 		pin(p, addr);
 		if (it->length)
 			set_mem(p, ir_copy(&p->ir, p->ctrl, p->mem, addr, it->v.addr, it->length));
+		else if (it->bit_width)
+			store_bitfield(p, addr, it->type, it->bit_offset, it->bit_width, it->v);
 		else
 			store_to(p, addr, it->type, it->v);
 		unpin(p, addr);
 	}
+}
+
+static void emit_compound_literal(struct parser *p, type_id *t, struct token open, struct value *out, bool *ok)
+{
+	struct init_list l = { .is_static = !p->in_function };
+	*ok = parse_initializer(p, t, &l);
+	u32 end = prev_end(p);
+	if (!p->in_function) {
+		char name[32];
+		int len = snprintf(name, sizeof(name), ".compoundliteral.%u", p->ncompound++);
+		u32 g = new_global(p, keep_name(p, name, (u32)len), (u32)len, *t, open.offset, end - open.offset);
+		struct global *gl = &p->globals[g];
+		gl->is_static = gl->defined = gl->initialized = true;
+		if (*ok)
+			emit_static_init(p, g, &l);
+		init_release(p, &l);
+		*out = lvalue_at(ir_global(&p->ir, g), *t, open.offset, end);
+		return;
+	}
+	struct token mark = open; /* names the slot in diagnostics: a compound literal */
+	ir_ref slot = local_slot(p, *t, mark);
+	pin(p, slot);
+	if (*ok)
+		emit_local_init(p, slot, *t, &l);
+	init_release(p, &l);
+	unpin(p, slot);
+	*out = lvalue_at(slot, *t, open.offset, end);
 }
 
 static void skip_initializer(struct parser *p)
@@ -5486,7 +7184,14 @@ static void skip_initializer(struct parser *p)
 static void declare_static_object(struct parser *p, struct declspec *ds, struct declarator *d, bool file_scope)
 {
 	struct types *ts = &p->types;
-	char a[128], b[128];
+	if (type_is_vm(ts, d->type)) {
+		error_tok(p, d->name, file_scope ? "variably modified type '%s' not allowed at file scope"
+				      : ds->storage == SC_EXTERN ? "variably modified type '%s' cannot have linkage"
+					: "variable length array declaration cannot have 'static' storage duration",
+			  tname(p, d->type, NULL));
+		skip_initializer(p);
+		return;
+	}
 	bool is_extern = ds->storage == SC_EXTERN;
 	bool internal = ds->storage == SC_STATIC;
 	i32 idx = -1;
@@ -5502,7 +7207,7 @@ static void declare_static_object(struct parser *p, struct declspec *ds, struct 
 		if (!type_compatible(ts, type_unqualified(ts, e->type), type_unqualified(ts, d->type))
 				|| type_get(ts, e->type)->quals != type_get(ts, d->type)->quals) {
 			error_tok(p, d->name, "redefinition of '%.*s' with a different type: '%s' vs '%s'", TOK(p, d->name),
-				  tname(p, d->type, a), tname(p, e->type, b));
+				  tname(p, d->type, NULL), tname(p, e->type, NULL));
 			note_at(p, e->decl_offset, e->decl_length, "previous definition is here");
 			skip_initializer(p);
 			return;
@@ -5538,6 +7243,8 @@ static void declare_static_object(struct parser *p, struct declspec *ds, struct 
 		}
 		u32 g = new_global(p, name, length, d->type, d->name.offset, d->name.length);
 		p->globals[g].is_static = internal;
+		p->globals[g].is_thread_local = ds->is_thread_local;
+		p->symbols[g].is_thread_local = ds->is_thread_local;
 		struct entity *e = &p->ents[idx];
 		e->in_memory = true;
 		e->global = (i32)g;
@@ -5548,6 +7255,14 @@ static void declare_static_object(struct parser *p, struct declspec *ds, struct 
 	struct global *gl = &p->globals[e->global];
 	if (!is_extern || match_peek(p, TOKEN_EQ))
 		gl->defined = true;
+	if (ds->align > gl->align)
+		gl->align = ds->align;
+	if (gl->is_thread_local != ds->is_thread_local && prev >= 0) {
+		error_tok(p, d->name, ds->is_thread_local ? "thread-local declaration of '%.*s' follows non-thread-local declaration"
+							  : "non-thread-local declaration of '%.*s' follows thread-local declaration",
+			  TOK(p, d->name));
+		note_at(p, e->decl_offset, e->decl_length, "previous declaration is here");
+	}
 
 	if (!match(p, TOKEN_EQ))
 		return;
@@ -5592,12 +7307,11 @@ static void declare_static_object(struct parser *p, struct declspec *ds, struct 
 static bool declare_auto_object(struct parser *p, struct declspec *ds, struct declarator *d)
 {
 	struct types *ts = &p->types;
-	char a[128];
 	bool has_init = match_peek(p, TOKEN_EQ);
 	type_id t = d->type;
 
 	if (!type_is_complete(ts, t) && !(type_is_array(ts, t) && has_init)) {
-		error_tok(p, d->name, "variable has incomplete type '%s'", tname(p, t, a));
+		error_tok(p, d->name, "variable has incomplete type '%s'", tname(p, t, NULL));
 		skip_initializer(p);
 		return true;
 	}
@@ -5612,6 +7326,19 @@ static bool declare_auto_object(struct parser *p, struct declspec *ds, struct de
 	struct entity *e = &p->ents[idx];
 	e->is_register = ds->storage == SC_REGISTER;
 
+	if (is_vla(p, t)) {
+		if (has_init) {
+			error_tok(p, p->tok, "variable-sized object may not be initialized");
+			skip_initializer(p);
+		}
+		ir_ref addr = vla_allocate(p, t, d->name);
+		e = &p->ents[idx];
+		e->in_memory = true;
+		e->init = true;
+		e->addr = addr;
+		pin(p, addr);
+		return true;
+	}
 	if (!needs_memory(p, t, e->symbol)) {
 		if (!match(p, TOKEN_EQ))
 			return true;
@@ -5631,7 +7358,7 @@ static bool declare_auto_object(struct parser *p, struct declspec *ds, struct de
 	e->in_memory = true;
 	e->init = true;
 	if (type_is_complete(ts, t)) {
-		e->addr = local_slot(p, t, d->name);
+		e->addr = local_slot_aligned(p, t, d->name, ds->align);
 		pin(p, e->addr);
 	}
 	if (!match(p, TOKEN_EQ))
@@ -5642,7 +7369,7 @@ static bool declare_auto_object(struct parser *p, struct declspec *ds, struct de
 	if (!e->addr) {
 		/* `int a[] = {...}`: the size comes from the initializer. */
 		e->type = t;
-		e->addr = local_slot(p, t, d->name);
+		e->addr = local_slot_aligned(p, t, d->name, ds->align);
 		pin(p, e->addr);
 	}
 	if (ok)
@@ -5714,6 +7441,46 @@ static void parse_declaration(struct parser *p, bool file_scope)
 	parse_init_declarators(p, &ds, file_scope, start);
 }
 
+/* _Alignas and _Thread_local only apply to (some) objects (C11 6.7.1p3, 6.7.5p2); dropped after an error. */
+static bool check_object_specifiers(struct parser *p, struct declspec *ds, struct declarator *d, bool file_scope)
+{
+	struct types *ts = &p->types;
+	bool ok = true;
+	bool object = type_kind(ts, d->type) != TY_FUNCTION && ds->storage != SC_TYPEDEF;
+	if (ds->is_thread_local) {
+		if (!object) {
+			error_tok(p, ds->thread_tok, "'_Thread_local' is only allowed on variable declarations");
+			ok = false;
+		}
+		if (!file_scope && ds->storage != SC_STATIC && ds->storage != SC_EXTERN) {
+			error_tok(p, ds->thread_tok, "'_Thread_local' variables must have global storage");
+			ok = false;
+		}
+	}
+	if (ds->align) {
+		if (!object) {
+			error_tok(p, ds->align_tok, "'_Alignas' attribute only applies to variables and fields");
+			ok = false;
+		}
+		if (ds->storage == SC_REGISTER) {
+			error_tok(p, ds->align_tok, "'_Alignas' attribute cannot be applied to a variable with 'register' storage class");
+			ok = false;
+		}
+		u32 natural = type_get(ts, d->type)->align;
+		if (type_is_complete(ts, d->type) && ds->align < natural) {
+			error_tok(p, ds->align_tok, "requested alignment is less than minimum alignment of %u for type '%s'",
+				  natural, tname(p, d->type, NULL));
+			ok = false;
+		}
+	}
+	if (!ok) {
+		/* Declare it all the same, without the specifiers: no follow-up errors. */
+		ds->is_thread_local = false;
+		ds->align = 0;
+	}
+	return ok;
+}
+
 static void parse_init_declarators(struct parser *p, struct declspec *ds_in, bool file_scope, struct token start)
 {
 	struct declspec ds = *ds_in;
@@ -5733,6 +7500,7 @@ static void parse_init_declarators(struct parser *p, struct declspec *ds_in, boo
 				sync_top(p);
 			return;
 		}
+		check_object_specifiers(p, &ds, &d, file_scope);
 
 		if (type_kind(ts, d.type) == TY_FUNCTION) {
 			if (ds.storage == SC_TYPEDEF) {
@@ -5799,7 +7567,7 @@ static void emit_globals(struct parser *p)
 	struct types *ts = &p->types;
 	for (u32 g = 0; g < p->nglobals; g++) {
 		struct global *gl = &p->globals[g];
-		if (gl->is_function || !gl->defined)
+		if (gl->is_function || !gl->defined || gl->dropped)
 			continue;
 		const struct type *t = type_get(ts, gl->type);
 		u32 size = t->size;
@@ -5817,9 +7585,20 @@ static void emit_globals(struct parser *p)
 		for (u32 i = 0; i < gl->nrelocs; i++)
 			relocs[i] = (struct global_reloc) { gl->relocs[i].offset, p->symbols[gl->relocs[i].symbol].name,
 							    p->symbols[gl->relocs[i].symbol].length, gl->relocs[i].addend };
+		u32 align = t->align ? t->align : 1;
+		if (gl->align > align)
+			align = gl->align;
+		type_id elem = gl->type;
+		while (type_is_array(ts, elem))
+			elem = type_base(ts, elem);
+		struct global_info info = {
+			.name = p->symbols[g].name, .name_length = p->symbols[g].length,
+			.size = size, .align = align, .data = gl->data, .relocs = relocs, .nrelocs = gl->nrelocs,
+			.is_static = gl->is_static, .is_thread_local = gl->is_thread_local,
+			.is_readonly = gl->is_string || (type_get(ts, elem)->quals & Q_CONST),
+		};
 		if (p->d->errors == 0 && p->emit_global)
-			p->emit_global(p->emit_ctx, p->symbols[g].name, p->symbols[g].length, size, t->align ? t->align : 1,
-				       gl->data, relocs, gl->nrelocs, gl->is_static);
+			p->emit_global(p->emit_ctx, &info);
 		if (relocs != rs)
 			free(relocs);
 	}
@@ -5830,6 +7609,7 @@ bool parse_translation_unit(const char *source, u32 size, struct diag *d, const 
 {
 	struct parser p;
 	memset(&p, 0, sizeof(p));
+	p.func_global = -1;
 	p.d = d;
 	p.opt = opt;
 	p.emit = emit;
@@ -5872,6 +7652,12 @@ bool parse_translation_unit(const char *source, u32 size, struct diag *d, const 
 	free(p.globals);
 	free(p.symbols);
 	free(p.addr_taken);
+	free(p.labels);
+	free(p.label_of);
+	free(p.vlas);
+	free(p.litbuf);
+	free(p.vscopes);
+	free(p.vobjs);
 	free(p.taken);
 	free(p.slot_names);
 	return d->errors == 0;

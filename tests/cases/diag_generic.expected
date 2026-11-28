@@ -1,0 +1,22 @@
+tests/cases/diag_generic.c:3:19: error: controlling expression type 'int' not compatible with any generic association type
+    3 | 	int a = _Generic(x, long: 1, short: 2);
+      | 	                 ^
+tests/cases/diag_generic.c:4:30: error: type 'int' in generic association compatible with previously specified type 'int'
+    4 | 	int b = _Generic(x, int: 1, signed int: 2, default: 0, default: 4);
+      | 	                            ^~~~~~~~~~
+tests/cases/diag_generic.c:4:22: note: compatible type 'int' specified here
+    4 | 	int b = _Generic(x, int: 1, signed int: 2, default: 0, default: 4);
+      | 	                    ^~~
+tests/cases/diag_generic.c:4:57: error: duplicate default generic association
+    4 | 	int b = _Generic(x, int: 1, signed int: 2, default: 0, default: 4);
+      | 	                                                       ^~~~~~~
+tests/cases/diag_generic.c:4:45: note: previous default generic association is here
+    4 | 	int b = _Generic(x, int: 1, signed int: 2, default: 0, default: 4);
+      | 	                                           ^~~~~~~
+tests/cases/diag_generic.c:5:22: error: type 'void' in generic association incomplete
+    5 | 	int c = _Generic(x, void: 1, int: 2);
+      | 	                    ^~~~
+tests/cases/diag_generic.c:6:39: error: use of undeclared identifier 'undeclared_thing'
+    6 | 	int d = _Generic(x, int: 1, default: undeclared_thing);
+      | 	                                     ^~~~~~~~~~~~~~~~
+exit: 1

@@ -79,6 +79,11 @@ static const struct {
 	[NODE_COPY] = { "Copy", 0 },
 	[NODE_CLEAR] = { "Clear", 0 },
 	[NODE_CALL] = { "Call", 0 },
+	[NODE_VASTART] = { "VaStart", 0 },
+	[NODE_VAARG] = { "VaArg", 0 },
+	[NODE_ALLOCA] = { "Alloca", 0 },
+	[NODE_STACKSAVE] = { "StackSave", 0 },
+	[NODE_STACKRESTORE] = { "StackRestore", 0 },
 };
 
 const char *ir_op_name(enum ir_op op)
@@ -107,6 +112,8 @@ void ir_init(struct ir *ir)
 	ir->marks = NULL;
 	ir->markcap = 0;
 	ir->epoch = 0;
+	ir->work = NULL;
+	ir->workcap = 0;
 	ir_reset(ir);
 }
 
@@ -124,6 +131,7 @@ void ir_reset(struct ir *ir)
 	ir->ngarbage = 0;
 	ir->idealizing = IR_NONE;
 	ir->nslots = 0;
+	ir->is_variadic = false;
 }
 
 void ir_free(struct ir *ir)
@@ -135,6 +143,9 @@ void ir_free(struct ir *ir)
 	free(ir->garbage);
 	free(ir->slots);
 	free(ir->marks);
+	free(ir->work);
+	ir->work = NULL;
+	ir->workcap = 0;
 	ir->nodes = NULL;
 	ir->uses = NULL;
 	ir->ins = NULL;
@@ -554,6 +565,11 @@ static void add_input(struct ir *ir, ir_ref r, ir_ref def)
 void ir_set_input(struct ir *ir, ir_ref r, u32 i, ir_ref def)
 {
 	set_input(ir, r, i, def);
+}
+
+void ir_add_input(struct ir *ir, ir_ref r, ir_ref def)
+{
+	add_input(ir, r, def);
 }
 
 void ir_keep(struct ir *ir, ir_ref r)
@@ -1204,8 +1220,11 @@ ir_ref ir_load(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, struct ctype
 		} else if (m->op == NODE_PROJ && ir->nodes[ir_in(ir, mem, 0)].op == NODE_CALL
 				&& is_private(ir, decompose(ir, addr).base)) {
 			mem = ir_in(ir, ir_in(ir, mem, 0), 1); /* calls can't touch private stack objects */
-		} else if (m->op == NODE_PROJ && ir->nodes[ir_in(ir, mem, 0)].op == NODE_VLOAD) {
-			mem = ir_in(ir, ir_in(ir, mem, 0), 1); /* a volatile load writes nothing */
+		} else if (m->op == NODE_PROJ && (ir->nodes[ir_in(ir, mem, 0)].op == NODE_VLOAD
+				|| ir->nodes[ir_in(ir, mem, 0)].op == NODE_ALLOCA || ir->nodes[ir_in(ir, mem, 0)].op == NODE_STACKSAVE)) {
+			mem = ir_in(ir, ir_in(ir, mem, 0), 1); /* a volatile load or an allocation writes nothing */
+		} else if (m->op == NODE_STACKRESTORE) {
+			mem = ir_in(ir, mem, 1); /* freeing writes nothing (what lived there is dead) */
 		} else {
 			break;
 		}
@@ -1263,7 +1282,38 @@ ir_ref ir_call(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref callee, u32 nargs,
 	return r;
 }
 
-void ir_escape(struct ir *ir, ir_ref addr)
+ir_ref ir_va_start(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref ap, u32 named)
+{
+	ir_ref ins[4] = { ctrl, mem, ap, ir_const(ir, IR_I32, named) };
+	return ext_node(ir, NODE_VASTART, IR_MEM, 4, ins);
+}
+
+ir_ref ir_va_arg(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref ap, struct ctype t)
+{
+	ir_ref ins[4] = { ctrl, mem, ap, ir_const(ir, IR_I32, t.kind << 8 | t.bits) };
+	return ext_node(ir, NODE_VAARG, type_tuple, 4, ins);
+}
+
+ir_ref ir_alloca(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref size, u32 align)
+{
+	ir_ref ins[4] = { ctrl, mem, size, ir_const(ir, IR_I64, align) };
+	return ext_node(ir, NODE_ALLOCA, type_tuple, 4, ins);
+}
+
+ir_ref ir_stack_save(struct ir *ir, ir_ref ctrl, ir_ref mem)
+{
+	ir_ref ins[2] = { ctrl, mem };
+	return ext_node(ir, NODE_STACKSAVE, type_tuple, 2, ins);
+}
+
+ir_ref ir_stack_restore(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref position)
+{
+	ir_ref ins[3] = { ctrl, mem, position };
+	return ext_node(ir, NODE_STACKRESTORE, IR_MEM, 3, ins);
+}
+
+/* A fresh mark epoch covering the current nodes: `marks[r] == epoch` means marked. */
+static u32 new_epoch(struct ir *ir)
 {
 	if (ir->markcap < ir->count) {
 		free(ir->marks);
@@ -1271,7 +1321,26 @@ void ir_escape(struct ir *ir, ir_ref addr)
 		ir->marks = xcalloc(ir->markcap, sizeof(*ir->marks));
 		ir->epoch = 0;
 	}
-	ir->epoch += 1;
+	if (++ir->epoch == 0) {
+		memset(ir->marks, 0, ir->markcap * sizeof(*ir->marks));
+		ir->epoch = 1;
+	}
+	return ir->epoch;
+}
+
+/* The shared work stack, with room for `n` entries. */
+static ir_ref *work_stack(struct ir *ir, u32 n)
+{
+	if (ir->workcap < n) {
+		ir->workcap = n > 2 * ir->workcap ? n : 2 * ir->workcap;
+		ir->work = xrealloc(ir->work, ir->workcap * sizeof(*ir->work));
+	}
+	return ir->work;
+}
+
+void ir_escape(struct ir *ir, ir_ref addr)
+{
+	new_epoch(ir);
 
 	ir_ref stack[64];
 	ir_ref *st = stack;
@@ -1547,20 +1616,22 @@ void ir_prune_unreachable(struct ir *ir)
 	/* Simplifying Phis below may create nodes (values, never control): only
 	 * the nodes that exist now are considered, and `reached` covers them. */
 	u32 count = ir->count;
-	u8 *reached = xcalloc(count, 1);
-	ir_ref *stack = xmalloc(count * sizeof(*stack));
+	u32 epoch = new_epoch(ir);
+	const u32 *marks = ir->marks;
+	ir_ref *stack = work_stack(ir, count);
 	u32 sp = 0;
+#define reached_(r) (marks[r] == epoch)
 
 	/* Control reachable from Start (forward along control uses). */
-	reached[ir->start] = 1;
+	ir->marks[ir->start] = epoch;
 	stack[sp++] = ir->start;
 	while (sp) {
 		ir_ref n = stack[--sp];
 		const struct ir_node *nd = &ir->nodes[n];
 		for (u32 k = 0; k < nd->nout; k++) {
 			ir_ref u = ir->uses[nd->outoff + k];
-			if (u && u < count && !reached[u] && is_control(ir, u) && ir->nodes[u].op != NODE_STOP) {
-				reached[u] = 1;
+			if (u && u < count && !reached_(u) && is_control(ir, u) && ir->nodes[u].op != NODE_STOP) {
+				ir->marks[u] = epoch;
 				stack[sp++] = u;
 			}
 		}
@@ -1569,12 +1640,18 @@ void ir_prune_unreachable(struct ir *ir)
 	/* Live merges lose their inputs from unreachable control. */
 	for (ir_ref r = 1; r < count; r++) {
 		u8 op = ir->nodes[r].op;
-		if (!reached[r] || (op != NODE_REGION && op != NODE_LOOP))
+		if (!reached_(r) || (op != NODE_REGION && op != NODE_LOOP))
 			continue;
 		for (u32 i = ir->nodes[r].nin; i-- > 0;) {
 			ir_ref in = ir_in(ir, r, i);
-			if (in && !reached[in] && !(op == NODE_LOOP && i == 0))
-				ir_region_remove_input(ir, r, i);
+			if (in && in < count && reached_(in))
+				continue;
+			if (op == NODE_LOOP && i == 0) {
+				/* Entered only through a label inside its body (goto, case):
+				 * no longer a natural loop, just a merge. */
+				ir->nodes[r].op = NODE_REGION;
+			}
+			ir_region_remove_input(ir, r, i);
 		}
 	}
 
@@ -1582,7 +1659,7 @@ void ir_prune_unreachable(struct ir *ir)
 	u32 mark = ir->ngarbage;
 	for (ir_ref r = 1; r < count; r++) {
 		struct ir_node *n = &ir->nodes[r];
-		if (n->op == NODE_DEAD || reached[r] || !is_control(ir, r) || n->op == NODE_STOP)
+		if (n->op == NODE_DEAD || reached_(r) || !is_control(ir, r) || n->op == NODE_STOP)
 			continue;
 		if (n->op == NODE_RETURN) {
 			const struct ir_node *stop = &ir->nodes[ir->stop];
@@ -1601,7 +1678,7 @@ void ir_prune_unreachable(struct ir *ir)
 	}
 	for (ir_ref r = 1; r < count; r++) {
 		u8 op = ir->nodes[r].op;
-		if (op != NODE_DEAD && !reached[r] && is_control(ir, r) && op != NODE_STOP)
+		if (op != NODE_DEAD && !reached_(r) && is_control(ir, r) && op != NODE_STOP)
 			destroy(ir, r);
 	}
 	/* Phis of deleted merges, then anything left without uses. */
@@ -1613,9 +1690,53 @@ void ir_prune_unreachable(struct ir *ir)
 	for (u32 i = mark; i < ir->ngarbage; i++)
 		kill(ir, ir->garbage[i], IR_NONE);
 	ir->ngarbage = mark;
+#undef reached_
+}
 
-	free(reached);
-	free(stack);
+/*
+ * Dead node elimination: keep what control, effects (stores, copies,
+ * clears, volatile loads) and pins depend on; delete the rest, which
+ * includes cycles of values feeding only each other (a loop variable
+ * nothing reads).
+ */
+void ir_remove_dead(struct ir *ir)
+{
+	u32 count = ir->count;
+	u32 epoch = new_epoch(ir);
+	u32 *keep = ir->marks; /* keep[r] == epoch: kept */
+	ir_ref *stack = work_stack(ir, count);
+	u32 sp = 0;
+
+	for (ir_ref r = 1; r < count; r++) {
+		const struct ir_node *n = &ir->nodes[r];
+		if (n->op == NODE_DEAD)
+			continue;
+		bool root = is_control(ir, r) || n->op == NODE_STORE || n->op == NODE_COPY || n->op == NODE_CLEAR
+			    || n->op == NODE_VASTART || n->op == NODE_STACKRESTORE;
+		for (u32 k = 0; !root && k < n->nout; k++)
+			root = ir->uses[n->outoff + k] == IR_NONE; /* pinned */
+		if (root) {
+			keep[r] = epoch;
+			stack[sp++] = r;
+		}
+	}
+	while (sp) {
+		ir_ref r = stack[--sp];
+		const struct ir_node *n = &ir->nodes[r];
+		u32 nin = n->op == NODE_PARAM || n->op == NODE_CPROJ || n->op == NODE_PROJ ? 1 : n->nin;
+		for (u32 i = 0; i < nin; i++) {
+			ir_ref in = ir_in(ir, r, i);
+			if (in && keep[in] != epoch) {
+				keep[in] = epoch;
+				stack[sp++] = in;
+			}
+		}
+	}
+	u32 mark = ir->ngarbage;
+	for (ir_ref r = 1; r < count; r++)
+		if (keep[r] != epoch && ir->nodes[r].op != NODE_DEAD)
+			destroy(ir, r);
+	ir->ngarbage = mark; /* everything dropped was either destroyed or is kept */
 }
 
 static bool has_phis(const struct ir *ir, ir_ref region)
@@ -1652,7 +1773,7 @@ void ir_simplify_control(struct ir *ir)
 			const struct ir_node *n = &ir->nodes[r];
 			if (n->op != NODE_REGION || has_phis(ir, r))
 				continue;
-			if (n->nin == 1 && ir_in(ir, r, 0)) {
+			if (n->nin == 1 && ir_in(ir, r, 0) && ir_in(ir, r, 0) != r) {
 				/* A merge of a single path. */
 				replace_control(ir, r, ir_in(ir, r, 0));
 				changed = true;
@@ -1919,6 +2040,11 @@ void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
 		case NODE_COPY:
 		case NODE_CLEAR:
 		case NODE_CALL:
+		case NODE_VASTART:
+		case NODE_VAARG:
+		case NODE_ALLOCA:
+		case NODE_STACKSAVE:
+		case NODE_STACKRESTORE:
 			w_lit(&w, " [shape=rect style=filled fillcolor=lightblue label=\"");
 			w_str(&w, ops[n->op].name);
 			if (n->flags & IRF_VOLATILE)

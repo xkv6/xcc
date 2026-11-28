@@ -1,0 +1,28 @@
+tests/cases/diag_bitfield.c:2:8: error: bit-field 'f' has non-integral type 'float'
+    2 | 	float f : 3;
+      | 	      ^
+tests/cases/diag_bitfield.c:3:10: error: width of bit-field 'w' (33 bits) exceeds the width of its type (32 bits)
+    3 | 	int w : 33;
+      | 	        ^~
+tests/cases/diag_bitfield.c:4:10: error: bit-field 'n' has negative width (-1)
+    4 | 	int n : -1;
+      | 	        ^~
+tests/cases/diag_bitfield.c:5:6: error: named bit-field 'z' has zero width
+    5 | 	int z : 0;
+      | 	    ^
+tests/cases/diag_bitfield.c:6:12: error: width of bit-field 'b' (2 bits) exceeds the width of its type (1 bit)
+    6 | 	_Bool b : 2;
+      | 	          ^
+tests/cases/diag_bitfield.c:12:11: error: address of bit-field requested
+   12 | 	int *q = &p->ok;
+      | 	         ^~~~~~
+tests/cases/diag_bitfield.c:13:10: warning: implicit truncation from 'int' to bit-field changes value from 9 to -7
+   13 | 	p->ok = 9;
+      | 	        ^
+tests/cases/diag_bitfield.c:14:9: error: invalid application of 'sizeof' to bit-field
+   14 | 	return sizeof(p->ok) + *q;
+      | 	       ^~~~~~~~~~~~~
+tests/cases/diag_bitfield.c:16:48: warning: implicit truncation from 'unsigned int' to bit-field changes value from 9 to 1
+   16 | int g(void) { struct { unsigned x : 3; } s = { 9 }; return s.x; }
+      |                                                ^
+exit: 1

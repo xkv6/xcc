@@ -52,6 +52,7 @@ enum {
 	TF_COMPLETE = 1,
 	TF_VARIADIC = 2,
 	TF_PROTOTYPED = 4,
+	TF_VLA = 8,        /* variable length array: size known at run time (`count` indexes the parser's sizes) */
 };
 
 /* Classification bits, precomputed per type so that queries are a load. */
@@ -64,10 +65,23 @@ enum {
 
 /* A struct or union member. */
 struct member {
-	u32 symbol;       /* interned name, or UINT32_MAX for an anonymous struct/union member */
+	u32 symbol;       /* interned name, MEMBER_ANONYMOUS or MEMBER_UNNAMED */
 	u32 name_offset, name_length;
 	type_id type;
-	u32 offset;
+	u32 offset;       /* bit-fields: of the storage unit (a `type`-sized object holding the bits) */
+	u16 align;        /* _Alignas: requested alignment (0: natural) */
+	u8 bit_offset;    /* bit-fields: first bit in the unit (from the least significant) */
+	u8 bit_width;     /* bit-fields: width (MEMBER_BITFIELD set) */
+	u8 flags;
+};
+
+/* `struct member.symbol` of an anonymous struct/union member (whose members are found through it). */
+#define MEMBER_ANONYMOUS UINT32_MAX
+/* `struct member.symbol` of an unnamed bit-field (padding: never found, never initialized). */
+#define MEMBER_UNNAMED (UINT32_MAX - 1)
+
+enum {
+	MF_BITFIELD = 1,
 };
 
 struct type {
@@ -78,7 +92,7 @@ struct type {
 	u32 align;
 	type_id unqual;   /* the unqualified version (itself if unqualified) */
 	type_id base;     /* function: return type; enum: underlying type; pointer: pointee; array: element */
-	u32 nparams;      /* function */
+	u32 nparams;      /* function; VLA: serial of its length */
 	u32 params;       /* function: index of the parameter types in `types.params` */
 	u32 count;        /* array: number of elements (0 and !TF_COMPLETE if unknown) */
 	u32 members;      /* struct/union: index of the first member in `types.members` */
@@ -101,6 +115,7 @@ struct types {
 	struct member *members;
 	u32 nmembers, membercap;
 	const char *source; /* for enum tag names */
+	type_id va_list_tag; /* struct __va_list_tag, once created (0: not yet) */
 };
 
 void types_init(struct types *ts, const char *source);
@@ -127,6 +142,10 @@ void type_enum_complete(struct types *ts, type_id e, type_id underlying);
 type_id type_pointer(struct types *ts, type_id pointee);
 /* `count` is ignored when !complete (`int a[]`). */
 type_id type_array(struct types *ts, type_id element, u32 count, bool complete);
+/* A variable length array of `element` (always a new type); `index`/`serial` identify its run-time length. */
+type_id type_vla(struct types *ts, type_id element, u32 index, u32 serial);
+/* Variably modified: a VLA, or derived from one (C11 6.7.6p3). */
+bool type_is_vm(const struct types *ts, type_id id);
 type_id type_struct(struct types *ts, bool is_union, u32 name_offset, u32 name_length);
 /* Lay out the members (offsets are computed here). False if the type is too large. */
 bool type_struct_complete(struct types *ts, type_id s, const struct member *members, u32 n);
@@ -135,6 +154,8 @@ bool type_struct_complete(struct types *ts, type_id s, const struct member *memb
  * Returns the member, with its total byte offset in *offset, or NULL.
  */
 const struct member *type_member(const struct types *ts, type_id s, u32 symbol, u32 *offset);
+/* __builtin_va_list: an array of one target-specific `struct __va_list_tag`. */
+type_id type_va_list(struct types *ts);
 
 static inline bool type_is_integer(const struct types *ts, type_id id)
 {

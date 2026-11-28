@@ -481,6 +481,50 @@ static void test_memory(void)
 	ir_free(&ir);
 }
 
+static void test_dead_and_irreducible(void)
+{
+	/* A loop variable nothing reads: Phi <-> Add cycle, deleted. */
+	setup();
+	ir_ref loop = ir_loop(&ir, start);
+	ir_ref ins[2] = { ir_const(&ir, IR_I64, 0), IR_NONE };
+	ir_ref phi = ir_phi(&ir, loop, IR_I64, 2, ins);
+	ir_ref inc = ir_binary(&ir, NODE_ADD, phi, ir_const(&ir, IR_I64, 1));
+	ir_set_input(&ir, phi, 2, inc);
+	ir_ref iff = ir_if(&ir, loop, x);
+	ir_set_input(&ir, loop, 1, ir_cproj(&ir, iff, 0));
+	ir_return(&ir, ir_cproj(&ir, iff, 1), ir_initial_memory(&ir), y);
+	ir_remove_dead(&ir);
+	CHECK(op(phi) == NODE_DEAD && op(inc) == NODE_DEAD);
+	CHECK(op(loop) == NODE_LOOP && op(iff) == NODE_IF);
+	ir_free(&ir);
+
+	/* A loop entered only through its back edge (a label in its body) becomes a Region. */
+	setup();
+	loop = ir_loop(&ir, IR_NONE);
+	ir_ref ins2[2] = { ir_const(&ir, IR_I64, 7), IR_NONE };
+	phi = ir_phi(&ir, loop, IR_I64, 2, ins2);
+	ir_keep(&ir, phi);
+	iff = ir_if(&ir, start, x);
+	ir_ref body[2] = { ir_cproj(&ir, iff, 0), loop };
+	ir_ref label = ir_region(&ir, 2, body);
+	ir_ref vals[2] = { y, phi };
+	ir_ref lphi = ir_phi(&ir, label, IR_I64, 2, vals);
+	ir_unkeep(&ir, phi);
+	ir_set_input(&ir, loop, 1, label);
+	ir_set_input(&ir, phi, 2, lphi);
+	ir_keep(&ir, lphi);
+	ir_return(&ir, ir_cproj(&ir, iff, 1), ir_initial_memory(&ir), y);
+	ir_prune_unreachable(&ir);
+	CHECK(op(loop) == NODE_REGION && ir_node(&ir, loop)->nin == 1 && ir_in(&ir, loop, 0) == label);
+	/* The header Phi merged only the label's Phi, which then merged y and itself: both are y. */
+	u32 phis = 0;
+	for (ir_ref r = 1; r < ir.count; r++)
+		phis += op(r) == NODE_PHI;
+	CHECK(phis == 0);
+	ir_unkeep(&ir, y); /* the pin moved to the replacement */
+	ir_free(&ir);
+}
+
 int main(void)
 {
 	test_gvn();
@@ -490,6 +534,7 @@ int main(void)
 	test_sharing_and_keep();
 	test_gvn_table_growth();
 	test_memory();
+	test_dead_and_irreducible();
 	test_fuzz();
 
 	printf("ir_test: %d/%d checks passed\n", checks - failures, checks);

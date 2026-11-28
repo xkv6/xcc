@@ -69,25 +69,25 @@ static void emit_function(void *ctx, const struct ir *ir, const char *name, u32 
 }
 
 /* Static data: one node per object, with its bytes and relocations. */
-static void emit_global(void *ctx, const char *name, u32 name_length, u32 size, u32 align,
-			const u8 *data, const struct global_reloc *relocs, u32 nrelocs, bool is_static)
+static void emit_global(void *ctx, const struct global_info *g)
 {
 	struct dot_output *d = ctx;
 	dot_start(d);
-	fprintf(d->out, "g%" PRIu32 " [shape=note label=\"%s%.*s: %" PRIu32 " bytes, align %" PRIu32,
-		d->globals, is_static ? "static " : "", (int)name_length, name, size, align);
-	if (data) {
+	fprintf(d->out, "g%" PRIu32 " [shape=note label=\"%s%s%s%.*s: %" PRIu32 " bytes, align %" PRIu32,
+		d->globals, g->is_static ? "static " : "", g->is_thread_local ? "thread_local " : "",
+		g->is_readonly ? "const " : "", (int)g->name_length, g->name, g->size, g->align);
+	if (g->data) {
 		fputs("\\n", d->out);
-		for (u32 i = 0; i < size && i < 64; i++)
-			fprintf(d->out, "%02x%s", data[i], i + 1 < size ? " " : "");
-		if (size > 64)
+		for (u32 i = 0; i < g->size && i < 64; i++)
+			fprintf(d->out, "%02x%s", g->data[i], i + 1 < g->size ? " " : "");
+		if (g->size > 64)
 			fputs("...", d->out);
 	} else {
 		fputs("\\nzero", d->out);
 	}
-	for (u32 i = 0; i < nrelocs; i++)
-		fprintf(d->out, "\\n+%" PRIu32 ": &%.*s%+" PRId64, relocs[i].offset, (int)relocs[i].symbol_length,
-			relocs[i].symbol, relocs[i].addend);
+	for (u32 i = 0; i < g->nrelocs; i++)
+		fprintf(d->out, "\\n+%" PRIu32 ": &%.*s%+" PRId64, g->relocs[i].offset, (int)g->relocs[i].symbol_length,
+			g->relocs[i].symbol, g->relocs[i].addend);
 	fputs("\"]\n", d->out);
 	d->globals += 1;
 }

@@ -83,6 +83,7 @@ void types_init(struct types *ts, const char *source)
 	ts->nmembers = 0;
 	ts->members = xmalloc(ts->membercap * sizeof(*ts->members));
 	ts->source = source;
+	ts->va_list_tag = 0;
 
 	for (u32 k = 0; k < TY_BUILTIN_COUNT; k++) {
 		u32 size = builtins[k].size;
@@ -193,6 +194,8 @@ type_id type_qualified(struct types *ts, type_id id, u8 quals)
 	if (base->kind == TY_ARRAY) {
 		/* Qualifying an array type qualifies its elements (C11 6.7.3p9). */
 		type_id elem = type_qualified(ts, base->base, quals);
+		if (ts->t[id].flags & TF_VLA)
+			return type_vla(ts, elem, ts->t[id].count, ts->t[id].nparams);
 		return type_array(ts, elem, base->count, base->flags & TF_COMPLETE);
 	}
 
@@ -282,6 +285,35 @@ type_id type_array(struct types *ts, type_id element, u32 count, bool complete)
 	return intern(ts, t, NULL);
 }
 
+type_id type_vla(struct types *ts, type_id element, u32 index, u32 serial)
+{
+	/* Each variable length array type is distinct: never interned. */
+	type_id id = push(ts, (struct type) {
+		.kind = TY_ARRAY,
+		.flags = TF_COMPLETE | TF_VLA,
+		.align = ts->t[element].align,
+		.base = element,
+		.count = index,
+		.nparams = serial,
+	});
+	ts->t[id].unqual = id;
+	classify(ts, id);
+	return id;
+}
+
+bool type_is_vm(const struct types *ts, type_id id)
+{
+	for (;;) {
+		const struct type *t = &ts->t[id];
+		if (t->flags & TF_VLA)
+			return true;
+		if (t->kind == TY_POINTER || t->kind == TY_ARRAY || t->kind == TY_FUNCTION)
+			id = t->base;
+		else
+			return false;
+	}
+}
+
 type_id type_struct(struct types *ts, bool is_union, u32 name_offset, u32 name_length)
 {
 	/* Nominal, like enums: never interned; incomplete until completed. */
@@ -300,7 +332,7 @@ type_id type_struct(struct types *ts, bool is_union, u32 name_offset, u32 name_l
 bool type_struct_complete(struct types *ts, type_id s, const struct member *members, u32 n)
 {
 	bool is_union = ts->t[s].kind == TY_UNION;
-	u64 offset = 0, size = 0;
+	u64 bitpos = 0, size = 0; /* struct: next free bit */
 	u32 align = 1;
 
 	while (ts->nmembers + n > ts->membercap) {
@@ -311,17 +343,38 @@ bool type_struct_complete(struct types *ts, type_id s, const struct member *memb
 	for (u32 i = 0; i < n; i++) {
 		const struct type *m = &ts->t[members[i].type];
 		u32 a = m->align ? m->align : 1;
+		if (members[i].align > a)
+			a = members[i].align;
 		struct member mb = members[i];
-		if (is_union) {
-			mb.offset = 0;
-			if (m->size > size)
-				size = m->size;
-		} else {
-			offset = (offset + a - 1) / a * a;
-			mb.offset = (u32)offset;
-			offset += m->size; /* a flexible array member adds nothing */
-			size = offset;
+		if (mb.flags & MF_BITFIELD) {
+			/*
+			 * The System V rules (as GCC lays them out): a bit-field goes at the
+			 * next free bit unless it would straddle a boundary of its type's
+			 * size; a zero-width one skips to such a boundary; unnamed ones do
+			 * not affect the alignment of the structure.
+			 */
+			u64 unit = (u64)(m->size ? m->size : 1) * 8;
+			u64 at = is_union ? 0 : bitpos;
+			if (mb.bit_width == 0 || at / unit != (at + mb.bit_width - 1) / unit)
+				at = (at + unit - 1) / unit * unit;
+			mb.offset = (u32)(at / unit * unit / 8);
+			mb.bit_offset = (u8)(at % unit);
+			at += mb.bit_width;
+			if (!is_union)
+				bitpos = at;
+			if ((at + 7) / 8 > size)
+				size = (at + 7) / 8;
+			if (mb.symbol != MEMBER_UNNAMED && a > align)
+				align = a;
+			ts->members[ts->nmembers++] = mb;
+			continue;
 		}
+		u64 offset = is_union ? 0 : ((bitpos + 7) / 8 + a - 1) / a * a;
+		mb.offset = (u32)offset;
+		if (!is_union)
+			bitpos = (offset + m->size) * 8; /* a flexible array member adds nothing */
+		if (offset + m->size > size)
+			size = offset + m->size;
 		if (a > align)
 			align = a;
 		ts->members[ts->nmembers++] = mb;
@@ -356,7 +409,7 @@ const struct member *type_member(const struct types *ts, type_id s, u32 symbol, 
 			*offset = m->offset;
 			return m;
 		}
-		if (m->symbol == UINT32_MAX) {
+		if (m->symbol == MEMBER_ANONYMOUS) {
 			/* An anonymous struct/union: its members belong to the enclosing one. */
 			u32 inner;
 			const struct member *found = type_member(ts, m->type, symbol, &inner);
@@ -458,7 +511,8 @@ bool type_compatible(const struct types *ts, type_id a, type_id b)
 		return type_compatible(ts, ta->base, tb->base);
 	if (ta->kind == TY_ARRAY)
 		return type_compatible(ts, ta->base, tb->base)
-			&& (!(ta->flags & TF_COMPLETE) || !(tb->flags & TF_COMPLETE) || ta->count == tb->count);
+			&& (!(ta->flags & TF_COMPLETE) || !(tb->flags & TF_COMPLETE) || (ta->flags & TF_VLA)
+			    || (tb->flags & TF_VLA) || ta->count == tb->count);
 	if (ta->kind != TY_FUNCTION)
 		return false; /* distinct nominal types (enum, struct, union) */
 	if (!type_compatible(ts, ta->base, tb->base))
@@ -528,7 +582,9 @@ static void spell(const struct types *ts, type_id id, const char *inner, struct 
 		return;
 	}
 	case TY_ARRAY:
-		if (t->flags & TF_COMPLETE)
+		if (t->flags & TF_VLA)
+			snprintf(buf, sizeof(buf), "%s[*]", inner);
+		else if (t->flags & TF_COMPLETE)
 			snprintf(buf, sizeof(buf), "%s[%u]", inner, t->count);
 		else
 			snprintf(buf, sizeof(buf), "%s[]", inner);
@@ -569,7 +625,9 @@ static void spell(const struct types *ts, type_id id, const char *inner, struct 
 	case TY_STRUCT:
 	case TY_UNION:
 		puts_(s, t->kind == TY_ENUM ? "enum " : t->kind == TY_STRUCT ? "struct " : "union ");
-		if (t->name_length)
+		if (t->unqual == ts->va_list_tag && ts->va_list_tag)
+			puts_(s, "__va_list_tag");
+		else if (t->name_length)
 			put(s, ts->source + t->name_offset, t->name_length);
 		else
 			puts_(s, "(anonymous)");
@@ -589,4 +647,25 @@ const char *type_name(const struct types *ts, type_id id, char *buf, usize size)
 	buf[0] = '\0';
 	spell(ts, id, "", &s);
 	return buf;
+}
+
+/*
+ * __builtin_va_list, as on x86-64 System V: `struct __va_list_tag {
+ * unsigned gp_offset, fp_offset; void *overflow_arg_area, *reg_save_area; }[1]`.
+ */
+type_id type_va_list(struct types *ts)
+{
+	if (!ts->va_list_tag) {
+		type_id tag = type_struct(ts, false, 0, 0);
+		type_id vp = type_pointer(ts, TY_VOID);
+		struct member m[4] = {
+			{ .symbol = MEMBER_UNNAMED, .type = TY_UINT },
+			{ .symbol = MEMBER_UNNAMED, .type = TY_UINT },
+			{ .symbol = MEMBER_UNNAMED, .type = vp },
+			{ .symbol = MEMBER_UNNAMED, .type = vp },
+		};
+		type_struct_complete(ts, tag, m, 4);
+		ts->va_list_tag = tag;
+	}
+	return type_array(ts, ts->va_list_tag, 1, true);
 }

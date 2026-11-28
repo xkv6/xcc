@@ -1,0 +1,34 @@
+tests/cases/diag_alignas_tls.c:1:1: error: requested alignment is less than minimum alignment of 4 for type 'int'
+    1 | _Alignas(2) int bad1;
+      | ^~~~~~~~
+tests/cases/diag_alignas_tls.c:2:10: error: requested alignment is not a power of 2
+    2 | _Alignas(3) int bad2;
+      |          ^
+tests/cases/diag_alignas_tls.c:3:1: error: '_Alignas' attribute only applies to variables and fields
+    3 | _Alignas(16) int fn(void);
+      | ^~~~~~~~
+tests/cases/diag_alignas_tls.c:4:1: error: '_Alignas' attribute only applies to variables and fields
+    4 | _Alignas(8) typedef int T;
+      | ^~~~~~~~
+tests/cases/diag_alignas_tls.c:5:26: error: '_Alignas' attribute cannot be applied to a bit-field
+    5 | struct { _Alignas(8) int b : 3; } bb;
+      |                          ^
+tests/cases/diag_alignas_tls.c:7:5: error: non-thread-local declaration of 'g1' follows thread-local declaration
+    7 | int g1;
+      |     ^~
+tests/cases/diag_alignas_tls.c:6:19: note: previous declaration is here
+    6 | _Thread_local int g1;
+      |                   ^~
+tests/cases/diag_alignas_tls.c:10:2: error: '_Thread_local' variables must have global storage
+   10 | 	_Thread_local int t;
+      | 	^~~~~~~~~~~~~
+tests/cases/diag_alignas_tls.c:11:11: error: '_Alignas' attribute cannot be applied to a variable with 'register' storage class
+   11 | 	register _Alignas(8) int r = 0;
+      | 	         ^~~~~~~~
+tests/cases/diag_alignas_tls.c:12:9: warning: variable 't' is uninitialized when used here
+   12 | 	return t + r;
+      | 	       ^
+tests/cases/diag_alignas_tls.c:10:20: note: variable 't' is declared here
+   10 | 	_Thread_local int t;
+      | 	                  ^
+exit: 1

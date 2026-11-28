@@ -1,0 +1,57 @@
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+subgraph cluster_0 {
+label="f";
+f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_19 [color=red]
+f0_3 [shape=rect style=rounded label="Proj 0:mem"]
+f0_3 -> f0_1 [color=red]
+f0_4 [shape=rect style=rounded label="Param 0:i32"]
+f0_4 -> f0_1 [color=red]
+f0_9 [shape=rect style=rounded label="&f.counter:i64"]
+f0_11 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
+f0_11 -> f0_1 [color=red]
+f0_11 -> f0_3 [color=blue]
+f0_11 -> f0_9
+f0_12 [shape=rect style=rounded label="+:i32"]
+f0_12 -> f0_4
+f0_12 -> f0_11
+f0_13 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
+f0_13 -> f0_1 [color=red]
+f0_13 -> f0_3 [color=blue]
+f0_13 -> f0_9
+f0_13 -> f0_12
+f0_14 [shape=rect style=rounded label="+:i32"]
+f0_14 -> f0_4
+f0_14 -> f0_4
+f0_15 [shape=rect style=rounded label="+:i32"]
+f0_15 -> f0_12
+f0_15 -> f0_14
+f0_16 [shape=rect style=rounded label="&tls:i64"]
+f0_17 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
+f0_17 -> f0_1 [color=red]
+f0_17 -> f0_3 [color=blue]
+f0_17 -> f0_16
+f0_18 [shape=rect style=rounded label="+:i32"]
+f0_18 -> f0_15
+f0_18 -> f0_17
+f0_19 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_19 -> f0_1 [color=red]
+f0_19 -> f0_13 [color=blue]
+f0_19 -> f0_18
+}
+g0 [shape=note label="a16: 4 bytes, align 16\nzero"]
+g1 [shape=note label="cd: 3 bytes, align 8\nzero"]
+g2 [shape=note label="thread_local tls: 4 bytes, align 4\n05 00 00 00"]
+g3 [shape=note label="static thread_local stls: 8 bytes, align 8\nzero"]
+g4 [shape=note label="const ro: 8 bytes, align 4\n01 00 00 00 02 00 00 00"]
+g5 [shape=note label="const ro2: 8 bytes, align 4\n03 00 00 00 04 00 00 00"]
+g6 [shape=note label="mut: 4 bytes, align 4\n07 00 00 00"]
+g7 [shape=note label="static thread_local f.counter: 4 bytes, align 4\nzero"]
+}
+exit: 0

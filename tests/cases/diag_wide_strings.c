@@ -1,0 +1,11 @@
+char a[] = L"x";
+int b[] = "x";
+unsigned short c[] = U"x";
+const int *d = L"a" u"b";
+int e = u'\U0001F600';
+int f = u8'\xff' + u8'é';
+int g = L'ab';
+char h[] = "\u0041\u0007";
+char i[] = "\xfff";
+int j = u'\x12345';
+char k[] = "\u12";

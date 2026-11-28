@@ -57,12 +57,11 @@ f0_20 -> f0_19
 g0 [shape=note label="counter: 4 bytes, align 4\n03 00 00 00"]
 g1 [shape=note label="table: 16 bytes, align 4\n01 00 00 00 02 00 00 00 00 00 00 00 09 00 00 00"]
 g2 [shape=note label="greeting: 8 bytes, align 8\n00 00 00 00 00 00 00 00\n+0: &.str.0+0"]
-g3 [shape=note label="static .str.0: 3 bytes, align 1\n68 69 00"]
+g3 [shape=note label="static const .str.0: 3 bytes, align 1\n68 69 00"]
 g4 [shape=note label="middle: 8 bytes, align 8\n00 00 00 00 00 00 00 00\n+0: &table+8"]
 g5 [shape=note label="pairs: 32 bytes, align 8\n01 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 04 00 00 00 00 00 00 00"]
 g6 [shape=note label="name: 4 bytes, align 1\n78 63 63 00"]
-g7 [shape=note label="static .str.1: 4 bytes, align 1\n78 63 63 00"]
-g8 [shape=note label="static zeroed: 8 bytes, align 8\nzero"]
-g9 [shape=note label="fp: 8 bytes, align 8\n00 00 00 00 00 00 00 00"]
+g7 [shape=note label="static zeroed: 8 bytes, align 8\nzero"]
+g8 [shape=note label="fp: 8 bytes, align 8\n00 00 00 00 00 00 00 00"]
 }
 exit: 0

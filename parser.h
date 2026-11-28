@@ -28,12 +28,21 @@ struct global_reloc {
 	i64 addend;
 };
 
-/*
- * Called once per object with static storage that is defined (at the end
- * of the translation unit). `data` is NULL when all bytes are zero.
- */
-typedef void (*global_callback)(void *ctx, const char *name, u32 name_length, u32 size, u32 align,
-				const u8 *data, const struct global_reloc *relocs, u32 nrelocs, bool is_static);
+/* An object with static storage that is defined (or a string literal). */
+struct global_info {
+	const char *name;
+	u32 name_length;
+	u32 size, align;
+	const u8 *data;               /* initial bytes; NULL when all zero */
+	const struct global_reloc *relocs;
+	u32 nrelocs;
+	bool is_static;               /* internal linkage */
+	bool is_thread_local;         /* _Thread_local: one per thread */
+	bool is_readonly;             /* const object or string literal: may live in read-only memory */
+};
+
+/* Called once per defined object with static storage, at the end of the translation unit. */
+typedef void (*global_callback)(void *ctx, const struct global_info *g);
 
 /*
  * Parse a translation unit (`source` is NUL-terminated, `size` bytes)

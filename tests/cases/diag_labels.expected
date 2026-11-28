@@ -1,0 +1,34 @@
+tests/cases/diag_labels.c:6:8: error: indirect goto (a GNU extension) is not supported
+    6 | 		goto *x;
+      | 		     ^
+tests/cases/diag_labels.c:7:7: error: expected identifier
+    7 | 	goto ;
+      | 	     ^
+tests/cases/diag_labels.c:10:1: error: redefinition of label 'dup'
+   10 | dup:
+      | ^~~
+tests/cases/diag_labels.c:8:1: note: previous definition is here
+    8 | dup:
+      | ^~~
+tests/cases/diag_labels.c:4:7: error: use of undeclared label 'nowhere'
+    4 | 	goto nowhere;
+      | 	     ^~~~~~~
+tests/cases/diag_labels.c:8:1: warning: unused label 'dup'
+    8 | dup:
+      | ^~~
+tests/cases/diag_labels.c:12:1: warning: unused label 'unused'
+   12 | unused:
+      | ^~~~~~
+tests/cases/diag_labels.c:22:2: warning: label at end of compound statement is a C23 extension
+   22 | 	}
+      | 	^
+tests/cases/diag_labels.c:26:2: warning: label at end of compound statement is a C23 extension
+   26 | 	}
+      | 	^
+tests/cases/diag_labels.c:29:3: warning: label followed by a declaration is a C23 extension
+   29 | 		int y = x;
+      | 		^~~
+tests/cases/diag_labels.c:28:2: warning: unused label 'l2'
+   28 | 	l2:
+      | 	^~
+exit: 1

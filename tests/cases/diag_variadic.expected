@@ -1,0 +1,19 @@
+tests/cases/diag_variadic.c:6:2: error: 'va_start' used in function with fixed args
+    6 | 	__builtin_va_start(ap, a);
+      | 	^~~~~~~~~~~~~~~~~~
+tests/cases/diag_variadic.c:13:25: warning: second argument to 'va_start' is not the last named parameter
+   13 | 	__builtin_va_start(ap, a);
+      | 	                       ^
+tests/cases/diag_variadic.c:14:32: warning: second argument to 'va_arg' is of promotable type 'char'; this va_arg has undefined behavior because arguments will be promoted to 'int'
+   14 | 	char c = __builtin_va_arg(ap, char);
+      | 	                              ^~~~
+tests/cases/diag_variadic.c:15:38: error: 'va_arg' of structure type 'struct big' is not supported yet
+   15 | 	struct big s = __builtin_va_arg(ap, struct big);
+      | 	                                    ^~~~~~~~~~
+tests/cases/diag_variadic.c:16:21: error: passing 'int' to parameter of incompatible type '__builtin_va_list' in '__builtin_va_start'
+   16 | 	__builtin_va_start(x, b);
+      | 	                   ^
+tests/cases/diag_variadic.c:18:13: error: use of unknown builtin '__builtin_va_bogus'
+   18 | 	return c + __builtin_va_bogus(ap);
+      | 	           ^~~~~~~~~~~~~~~~~~
+exit: 1

@@ -11,7 +11,6 @@ f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
 f0_2 -> f0_38 [color=red]
 f0_3 [shape=rect style=rounded label="Proj 0:mem"]
 f0_3 -> f0_1 [color=red]
-f0_6 [shape=rect style=rounded label="Slot 0 [24]:i64"]
 f0_9 [shape=rect style=rounded label="Slot 1 [16]:i64"]
 f0_10 [shape=rect style=rounded label="&g1:i64"]
 f0_11 [shape=rect style=filled fillcolor=lightblue label="Load:i64"]
@@ -21,9 +20,6 @@ f0_11 -> f0_10
 f0_12 [shape=rect style=rounded label="trunc:i32"]
 f0_12 -> f0_11
 f0_13 [shape=rect style=rounded label="#8:i64"]
-f0_14 [shape=rect style=rounded label="+:i64"]
-f0_14 -> f0_6
-f0_14 -> f0_13
 f0_15 [shape=rect style=rounded label="#16:i64"]
 f0_16 [shape=rect style=filled fillcolor=lightblue label="Clear:mem"]
 f0_16 -> f0_1 [color=red]

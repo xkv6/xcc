@@ -37,17 +37,25 @@ Supported language (no code generation yet):
   assignment, prefix/postfix `++`/`--`.
 - **Control flow**: `if`/`else`, `while`, `do`/`while`, `for` (with
   declarations), `break`, `continue`, `switch` (fallthrough, `default`
-  anywhere); `case` labels must be directly in the switch body.
+  anywhere, `case` labels in nested statements: Duff's device), `goto` and
+  labels (also into loops: irreducible control flow).
 - **Memory**: pointers (incl. function pointers), arrays (multi-dimensional),
   structs and unions (layout per the ABI, anonymous members, flexible array
   members), full declarator syntax, `& * [] . ->`, pointer arithmetic and
   comparisons, `void *`/null pointer conversions, string literals, globals,
   `static`/`extern` locals, tentative definitions, C11 initializers (braces,
   brace elision, designators), calls (direct and through pointers, prototype
-  checks, default promotions, structs passed/returned by value).
-- **Functions**: definitions and prototypes; conflicting-declaration checks.
-- Not yet: bit-fields, variadic definitions (`va_list`), VLAs, `goto`/labels,
-  wide/UTF strings, `_Atomic`, complex types, code generation.
+  checks, default promotions, structs passed/returned by value), bit-fields
+  (System V layout), compound literals, variable length arrays (incl.
+  `int a[n][m]` parameters), `_Alignas`, `_Thread_local`.
+- **Expressions**: `_Generic`, `typeof`/`typeof_unqual`, `__func__`; string
+  and character literals with `L`/`u`/`U`/`u8` prefixes, `\u`/`\U` names
+  (UTF-8/16/32 encoding).
+- **Functions**: definitions and prototypes; conflicting-declaration checks;
+  variadic definitions through `__builtin_va_list`, `__builtin_va_start`/
+  `_arg`/`_end`/`_copy` (what `<stdarg.h>` will expand to).
+- Not yet: the preprocessor, `_Atomic`, `_Complex`, `_BitInt`, `va_arg` of
+  a struct type, code generation.
 
 ## Layout
 
@@ -66,6 +74,7 @@ Supported language (no code generation yet):
 | `test.c` | Default input program (not a test suite). |
 | `tests/ir_test.c` | IR unit tests + differential fuzzer (random expression trees: optimized graph vs. direct evaluation, plus leak check). |
 | `tests/run.sh`, `tests/cases/` | End-to-end golden tests: each `*.c` is compiled and stdout+stderr+exit status compared with `*.expected`. |
+| `tests/fuzz.py` (gotos) | Also generates forward gotos out of blocks (`gblock`), backward gotos bounded by a counter (`gloop`) and Duff's devices; the reference evaluator implements them with exceptions. The interpreter also runs `VaStart`/`VaArg` and `Alloca`. |
 | `tests/fuzz.py` (memory) | The generator also emits local arrays (indices kept in bounds), pointers to locals, struct locals and copies, globals (reset by the harness before each call) and calls to earlier functions; the interpreter models memory as persistent states, stack frames per call and static data read back from the dot output. |
 | `tests/fuzz.py` | Differential fuzzer vs. the system C compiler (`make fuzz`): random functions with all integer types and double, casts, every operator, if/loops/switch/break/continue; GCC runs them, the xcc graph is executed by an interpreter in the script (control flow, Phis), results must match. A reference evaluator skips argument sets with C undefined behaviour. |
 | `Makefile`, `config.mk` | Build. Compiler and flags live in `config.mk`. |
@@ -215,6 +224,43 @@ make clean
   relocations (static data, `emit_static_init`, constants only).
 - Constant results from constructors are always turned back into immediates
   (`from_node`): a shared constant node may be deleted by its other users.
+- Variable arguments: `VaStart` (ctrl, mem, ap, number of named Params) and
+  `VaArg` (ctrl, mem, ap, type code) are opaque memory effects; the va_list
+  object (`__builtin_va_list` = System V `struct __va_list_tag[1]`,
+  `type_va_list()`) is always escaped. `ir->is_variadic` marks the function.
+- VLAs: `Alloca` (ctrl, mem, size, align) returns a new address; a block
+  that allocates saves the stack position (`StackSave`, first VLA of the
+  block) and `StackRestore`s it at its end and on `break`/`continue` out of
+  it (`vla_scope_*`). A VLA type (`TF_VLA`, never interned) keeps its length
+  in the parser's `p->vlas[type.count]`, checked against `type.nparams`
+  (the serial of the function); `size_value()` gives `sizeof` as a value
+  (any array of a VLA is a VLA). Parameter lengths are parsed silently in
+  the prototype (`proto_depth`) and evaluated on function entry
+  (`eval_param_vlas`). Jumps into a VLA's scope are errors (`vla_jump_ok`).
+- Bit-fields: `struct member` has `bit_offset`/`bit_width` (`MF_BITFIELD`)
+  within a unit of the declared type at `offset`; values carry
+  `bit_offset`/`bit_width` as lvalues; reads shift and extend
+  (`load_bitfield`), writes are read-modify-write (`store_bitfield`). They
+  read as `bitfield_type()` (int for narrow ones).
+
+## Control flow beyond structured statements
+
+- Labels (`struct label`, per function, by symbol in `p->label_of`): the
+  prescan (`scan_address_taken`) counts the gotos to each label. Gotos
+  before the definition are snapshots merged at it; if more gotos follow,
+  the label becomes a Region with a Phi per variable (like a loop header)
+  whose last input is an IR_NONE placeholder: each later goto fills it and
+  appends a new one. The Phis are never simplified before the end of the
+  function, and the placeholder is only removed by `ir_prune_unreachable()`
+  (a label reached only by its own gotos would otherwise turn
+  `x = Phi(x + 1)` into the cycle `x = x + 1`).
+- Snapshots of gotos record the entity of each value (`decls`): variables
+  whose scope the goto was not in are indeterminate at the label.
+- A loop entered only through a label in its body (goto, or a `case` label:
+  Duff's device) becomes a Region when its entry is pruned. Unreachable
+  loops are still built when a label may follow (`label_ahead`).
+- `ir_remove_dead()` (end of each function) deletes values nothing
+  observable depends on, including dead cycles through Phis.
 
 ## Lexer / parser notes
 
@@ -271,6 +317,12 @@ make clean
   `parse_binary` (precedence climbing; `&&`/`||` in `parse_logical`) →
   `parse_cast` → `parse_unary` → `parse_postfix` → `parse_primary`. Recursion
   goes through `enter()`/`leave()` (capped at `MAX_NESTING`).
+- Trial parses run with `p->silent` (diagnostics counted in `p->silenced`,
+  not printed), e.g. `_Generic`'s `default` and VLA lengths in prototypes.
+- Functions on the recursive expression path must keep their stack frames
+  small (the nesting limit is 2048 and ASan triples frame sizes): use
+  `tname(p, t, NULL)` (rotating parser buffers), not `char buf[128]` locals,
+  and parser-owned buffers for large scratch data.
 - **Diagnostics** must be precise and helpful; follow clang's wording for
   similar problems. `error_tok`/`error_at`/`error_value` (a value's source
   range) report without resynchronizing; `error_expected()` /
