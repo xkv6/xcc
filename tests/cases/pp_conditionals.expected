@@ -1,0 +1,31 @@
+// xcc-flags: -E -DFROM_CMD=4 -DFLAG -UNOTHING
+
+cmd_ok
+
+
+arith_ok
+
+
+chars_ok
+
+
+elif_ok
+
+
+
+nested_ok
+
+
+
+skip_ok
+
+
+
+
+f  (1) f ( 2) 37 "tests/cases/pp_conditionals.c" 0 1 201112L
+
+100 "renamed.c"
+
+
+"103" "a \"b\\n\" 'c'"  after_pragma
+exit: 0

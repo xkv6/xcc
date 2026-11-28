@@ -4,58 +4,114 @@
 #include <string.h>
 #include <unistd.h>
 #include "diag.h"
+#include "mem.h"
 
 void diag_init(struct diag *d, const char *filename, const char *source, u32 size)
 {
 	const char *no_color = getenv("NO_COLOR");
 
+	memset(d, 0, sizeof(*d));
 	d->filename = filename;
 	d->source = source;
 	d->size = size;
-	d->errors = 0;
-	d->warnings = 0;
 	d->max_errors = 20;
 	d->color = isatty(STDERR_FILENO) && !(no_color && no_color[0]);
+	d->cache_row = 1;
+	d->shown_file = -1;
+	d->fcache_file = UINT32_MAX;
+}
+
+void diag_free(struct diag *d)
+{
+	free(d->files);
+	free(d->lines);
+	d->files = NULL;
+	d->lines = NULL;
+	d->nfiles = d->nlines = 0;
+}
+
+void diag_set_source(struct diag *d, const char *source, u32 size)
+{
+	d->source = source;
+	d->size = size;
 	d->cache_offset = 0;
 	d->cache_row = 1;
 	d->cache_line_start = 0;
 }
 
-/* Row of `offset` and the offset where its line starts (1-based rows). */
-static void locate(struct diag *d, u32 offset, u32 *row, u32 *line_start)
+u32 diag_add_file(struct diag *d, const char *name, const char *text, u32 size, i32 parent, u32 parent_line)
 {
-	if (offset > d->size)
-		offset = d->size;
-	if (offset < d->cache_offset) {
-		d->cache_offset = 0;
-		d->cache_row = 1;
-		d->cache_line_start = 0;
+	if (d->nfiles == d->capfiles) {
+		d->capfiles = d->capfiles ? d->capfiles * 2 : 16;
+		d->files = xrealloc(d->files, d->capfiles * sizeof(*d->files));
 	}
-	for (u32 i = d->cache_offset; i < offset; i++) {
-		if (d->source[i] == '\n') {
-			d->cache_row += 1;
-			d->cache_line_start = i + 1;
+	d->files[d->nfiles] = (struct diag_file) { name, text, size, parent, parent_line };
+	return d->nfiles++;
+}
+
+void diag_add_line(struct diag *d, u32 offset, u32 nl, u32 line, u32 file)
+{
+	if (d->nlines && d->lines[d->nlines - 1].offset == offset) {
+		d->lines[d->nlines - 1] = (struct diag_line) { offset, nl, line, file };
+		return;
+	}
+	if (d->nlines == d->caplines) {
+		d->caplines = d->caplines ? d->caplines * 2 : 64;
+		d->lines = xrealloc(d->lines, d->caplines * sizeof(*d->lines));
+	}
+	d->lines[d->nlines++] = (struct diag_line) { offset, nl, line, file };
+}
+
+/* Row of `offset` in `text` and the offset where its line starts (1-based rows), from a cached position. */
+static void locate_in(const char *text, u32 size, u32 offset, u32 *c_offset, u32 *c_row, u32 *c_start,
+		      u32 *row, u32 *line_start)
+{
+	if (offset > size)
+		offset = size;
+	if (offset < *c_offset) {
+		*c_offset = 0;
+		*c_row = 1;
+		*c_start = 0;
+	}
+	for (u32 i = *c_offset; i < offset; i++) {
+		if (text[i] == '\n') {
+			*c_row += 1;
+			*c_start = i + 1;
 		}
 	}
-	d->cache_offset = offset;
-	*row = d->cache_row;
-	*line_start = d->cache_line_start;
+	*c_offset = offset;
+	*row = *c_row;
+	*line_start = *c_start;
 }
 
 #define BOLD(d)   ((d)->color ? "\x1b[1m" : "")
 #define RESET(d)  ((d)->color ? "\x1b[0m" : "")
 #define GREEN(d)  ((d)->color ? "\x1b[1;32m" : "")
 
-void diag_report(struct diag *d, enum diag_kind kind, u32 offset, u32 length, const char *fmt, va_list ap)
+/* "In file included from a.c:3:" for each file around `file`, outermost first (when it changed). */
+static void print_include_chain(struct diag *d, i32 file)
 {
-	static const char *const names[] = { "error", "warning", "note" };
-	static const char *const colors[] = { "\x1b[1;31m", "\x1b[1;35m", "\x1b[1;36m" };
-	u32 row, line_start;
+	if (file == d->shown_file)
+		return;
+	d->shown_file = file;
+	i32 chain[64];
+	u32 n = 0;
+	for (i32 f = file; f >= 0 && d->files[f].parent >= 0 && n < 64; f = d->files[f].parent)
+		chain[n++] = f;
+	while (n--) {
+		const struct diag_file *f = &d->files[chain[n]];
+		fprintf(stderr, "In file included from %s:%u:\n", d->files[f->parent].name, f->parent_line);
+	}
+}
 
-	locate(d, offset, &row, &line_start);
+static void print(struct diag *d, enum diag_kind kind, const char *name, u32 row, const char *text, u32 size,
+		  u32 line_start, u32 offset, u32 length, const char *fmt, va_list ap)
+{
+	static const char *const names[] = { "error", "warning", "note", "fatal error" };
+	static const char *const colors[] = { "\x1b[1;31m", "\x1b[1;35m", "\x1b[1;36m", "\x1b[1;31m" };
 	u32 column = offset - line_start + 1;
 
-	fprintf(stderr, "%s%s:%u:%u:%s %s%s:%s ", BOLD(d), d->filename, row, column, RESET(d),
+	fprintf(stderr, "%s%s:%u:%u:%s %s%s:%s ", BOLD(d), name, row, column, RESET(d),
 		d->color ? colors[kind] : "", names[kind], RESET(d));
 	if (d->color && kind != DIAG_NOTE)
 		fputs(BOLD(d), stderr);
@@ -64,31 +120,71 @@ void diag_report(struct diag *d, enum diag_kind kind, u32 offset, u32 length, co
 
 	/* Source line with the range underlined. */
 	u32 line_end = line_start;
-	while (line_end < d->size && d->source[line_end] != '\n')
+	while (line_end < size && text[line_end] != '\n')
 		line_end += 1;
-	if (line_start == line_end && offset >= d->size)
-		return; /* at end of file on an empty line: nothing to show */
+	if (!(line_start == line_end && offset >= size)) { /* at end of file on an empty line: nothing to show */
+		fprintf(stderr, "%5u | %.*s\n", row, (int)(line_end - line_start), text + line_start);
+		fputs("      | ", stderr);
+		for (u32 i = line_start; i < offset && i < line_end; i++)
+			fputc(text[i] == '\t' ? '\t' : ' ', stderr);
+		fprintf(stderr, "%s^", GREEN(d));
+		for (u32 i = offset + 1; i < offset + length && i < line_end; i++)
+			fputc('~', stderr);
+		fprintf(stderr, "%s\n", RESET(d));
+	}
 
-	fprintf(stderr, "%5u | %.*s\n", row, (int)(line_end - line_start), d->source + line_start);
-
-	fputs("      | ", stderr);
-	for (u32 i = line_start; i < offset && i < line_end; i++)
-		fputc(d->source[i] == '\t' ? '\t' : ' ', stderr);
-	fprintf(stderr, "%s^", GREEN(d));
-	for (u32 i = offset + 1; i < offset + length && i < line_end; i++)
-		fputc('~', stderr);
-	fprintf(stderr, "%s\n", RESET(d));
-
-	if (kind == DIAG_ERROR) {
+	if (kind == DIAG_ERROR || kind == DIAG_FATAL) {
 		d->errors += 1;
 		if (d->max_errors && d->errors >= d->max_errors) {
 			fprintf(stderr, "%s%s:%s %sfatal error:%s too many errors emitted, stopping now\n",
-				BOLD(d), d->filename, RESET(d), d->color ? colors[DIAG_ERROR] : "", RESET(d));
+				BOLD(d), name, RESET(d), d->color ? colors[DIAG_ERROR] : "", RESET(d));
 			exit(1);
 		}
 	} else if (kind == DIAG_WARNING) {
 		d->warnings += 1;
 	}
+}
+
+void diag_report(struct diag *d, enum diag_kind kind, u32 offset, u32 length, const char *fmt, va_list ap)
+{
+	u32 row, line_start;
+	locate_in(d->source, d->size, offset, &d->cache_offset, &d->cache_row, &d->cache_line_start, &row, &line_start);
+	if (offset > d->size)
+		offset = d->size;
+	if (!d->nlines) {
+		print(d, kind, d->filename, row, d->source, d->size, line_start, offset, length, fmt, ap);
+		return;
+	}
+	/* The line map entry covering `offset` (the last one at or before it). */
+	u32 lo = 0, hi = d->nlines;
+	while (hi - lo > 1) {
+		u32 mid = (lo + hi) / 2;
+		if (d->lines[mid].offset <= offset)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	const struct diag_line *e = &d->lines[lo];
+	u32 line = e->line + (row - 1 - e->nl);
+	print_include_chain(d, (i32)e->file);
+	print(d, kind, d->files[e->file].name, line, d->source, d->size, line_start, offset, length, fmt, ap);
+}
+
+void diag_report_file(struct diag *d, enum diag_kind kind, u32 file, u32 offset, u32 length, const char *fmt, va_list ap)
+{
+	const struct diag_file *f = &d->files[file];
+	if (d->fcache_file != file) {
+		d->fcache_file = file;
+		d->fcache_offset = 0;
+		d->fcache_row = 1;
+		d->fcache_line_start = 0;
+	}
+	u32 row, line_start;
+	locate_in(f->text, f->size, offset, &d->fcache_offset, &d->fcache_row, &d->fcache_line_start, &row, &line_start);
+	if (offset > f->size)
+		offset = f->size;
+	print_include_chain(d, (i32)file);
+	print(d, kind, f->name, row, f->text, f->size, line_start, offset, length, fmt, ap);
 }
 
 #define DEFINE_DIAG(name, kind) \

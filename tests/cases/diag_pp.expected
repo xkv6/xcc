@@ -1,0 +1,61 @@
+tests/cases/diag_pp.c:2:9: warning: 'A' macro redefined
+    2 | #define A 2
+      |         ^
+tests/cases/diag_pp.c:1:9: note: previous definition is here
+    1 | #define A 1
+      |         ^
+tests/cases/diag_pp.c:3:14: error: '#' is not followed by a macro parameter
+    3 | #define B(x) #y
+      |              ^
+tests/cases/diag_pp.c:4:16: error: '##' cannot appear at end of macro expansion
+    4 | #define C(x) x ##
+      |                ^~
+tests/cases/diag_pp.c:6:1: error: too few arguments provided to function-like macro invocation
+    6 | D(1)
+      | ^
+tests/cases/diag_pp.c:5:9: note: macro 'D' defined here
+    5 | #define D(x, y) x y
+      |         ^
+tests/cases/diag_pp.c:7:1: error: too many arguments provided to function-like macro invocation
+    7 | D(1, 2, 3)
+      | ^
+tests/cases/diag_pp.c:5:9: note: macro 'D' defined here
+    5 | #define D(x, y) x y
+      |         ^
+tests/cases/diag_pp.c:8:7: error: division by zero in preprocessor expression
+    8 | #if 1 / 0
+      |       ^
+tests/cases/diag_pp.c:10:2: error: expected value in expression
+   10 | #if 1 +
+      |  ^
+tests/cases/diag_pp.c:12:2: error: #else without #if
+   12 | #else
+      |  ^~~~
+tests/cases/diag_pp.c:13:2: error: #endif without #if
+   13 | #endif
+      |  ^~~~~
+tests/cases/diag_pp.c:16:2: error: #elif after #else
+   16 | #elif 1
+      |  ^~~~
+tests/cases/diag_pp.c:18:2: error: invalid preprocessing directive
+   18 | #bogus
+      |  ^~~~~
+tests/cases/diag_pp.c:19:8: error: macro name missing
+   19 | #define
+      |        ^
+tests/cases/diag_pp.c:20:9: error: macro name must be an identifier
+   20 | #define 3
+      |         ^
+tests/cases/diag_pp.c:21:8: warning: undefining builtin macro
+   21 | #undef __FILE__
+      |        ^~~~~~~~
+tests/cases/diag_pp.c:22:2: warning: this is a warning
+   22 | #warning this is a warning
+      |  ^~~~~~~
+tests/cases/diag_pp.c:23:2: error: this is an error
+   23 | #error this is an error
+      |  ^~~~~
+tests/cases/diag_pp.c:24:2: error: unterminated conditional directive
+   24 | #ifdef A
+      |  ^~
+exit: 1

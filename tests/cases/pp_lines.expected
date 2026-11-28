@@ -1,0 +1,11 @@
+tests/cases/pp_lines.c:13:13: error: use of undeclared identifier 'undeclared_one'
+   13 | 	return y + undeclared_one;
+      | 	           ^~~~~~~~~~~~~~
+In file included from tests/cases/pp_lines.c:15:
+tests/cases/include/broken.h:3:9: error: use of undeclared identifier 'undeclared_in_header'
+    3 | 	return undeclared_in_header;
+      | 	       ^~~~~~~~~~~~~~~~~~~~
+tests/cases/pp_lines.c:16:22: error: use of undeclared identifier 'undeclared_two'
+   16 | int g(void) { return undeclared_two; }
+      |                      ^~~~~~~~~~~~~~
+exit: 1

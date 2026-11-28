@@ -1,0 +1,32 @@
+// xcc-flags: -E
+
+
+
+
+char p[] = "x ## y" ;
+
+int j[] = { 123 , 45 , 67 , 89 ,
+ 10 , 11 , 12 ,  };
+
+
+
+
+
+
+
+fprintf ( stderr , "Flag" ) ;
+fprintf ( stderr , "X = %d\n" , x ) ;
+puts ( "The first, second, and third items." ) ;
+( ( x > y ) ? puts ( "x>y" ) : printf ( "x is %d but y is %d" , x , y ) ) ;
+
+f ( 0 , a , b , c ) f ( 0 ) f ( 0 , EMPTY )
+
+printf ( "a" ) printf ( "b" , 1 )
+
+int if_bad;
+
+
+int else_ok = 36 ;
+
+
+exit: 0

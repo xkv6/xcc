@@ -1,0 +1,56 @@
+tests/cases/include/second.c: +0 identifiers
+  tests/cases/include/guarded.h (line 4): GUARDED_H(tested, undefined) CONFIG_BIG(tested, defined) +5 identifiers
+tests/cases/pp_multi.c: +0 identifiers
+  tests/cases/include/guarded.h (line 4): GUARDED_H(tested, undefined) CONFIG_BIG(tested, undefined) +5 identifiers
+digraph D {
+bgcolor="white";
+splines=polyline;
+rankdir=BT;
+ordering="in";
+concentrate="true";
+subgraph cluster_0 {
+label="scaled";
+f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f0_2 -> f0_7 [color=red]
+f0_3 [shape=rect style=rounded label="Proj 0:mem"]
+f0_3 -> f0_1 [color=red]
+f0_4 [shape=rect style=rounded label="Param 0:i64"]
+f0_4 -> f0_1 [color=red]
+f0_5 [shape=rect style=rounded label="#10:i64"]
+f0_6 [shape=rect style=rounded label="*:i64"]
+f0_6 -> f0_4
+f0_6 -> f0_5
+f0_7 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_7 -> f0_1 [color=red]
+f0_7 -> f0_3 [color=blue]
+f0_7 -> f0_6
+}
+subgraph cluster_1 {
+label="scaled";
+f1_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
+f1_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
+f1_2 -> f1_11 [color=red]
+f1_3 [shape=rect style=rounded label="Proj 0:mem"]
+f1_3 -> f1_1 [color=red]
+f1_4 [shape=rect style=rounded label="Param 0:i32"]
+f1_4 -> f1_1 [color=red]
+f1_5 [shape=rect style=rounded label="#2:i32"]
+f1_6 [shape=rect style=rounded label="*:i32"]
+f1_6 -> f1_4
+f1_6 -> f1_5
+f1_7 [shape=rect style=rounded label="sext:i64"]
+f1_7 -> f1_6
+f1_8 [shape=rect style=rounded label="#4:i64"]
+f1_9 [shape=rect style=rounded label="+:i64"]
+f1_9 -> f1_7
+f1_9 -> f1_8
+f1_10 [shape=rect style=rounded label="trunc:i32"]
+f1_10 -> f1_9
+f1_11 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f1_11 -> f1_1 [color=red]
+f1_11 -> f1_3 [color=blue]
+f1_11 -> f1_10
+}
+}
+exit: 0

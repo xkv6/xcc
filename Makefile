@@ -7,6 +7,7 @@ SRC:=xcc.c\
      symbol.c\
      types.c\
      diag.c\
+     pp.c\
      ir.c
 
 OBJ:=$(SRC:.c=.o)
@@ -20,6 +21,9 @@ xcc: $(OBJ)
 # -MMD -MP: track header dependencies so editing a .h rebuilds its users.
 %.o: %.c
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+
+# xcc's own headers (stddef.h, stdarg.h, ...), found before the system's.
+xcc.o: CFLAGS += -DXCC_INCLUDE_DIR='"$(CURDIR)/include"'
 
 .PHONY: all graph clean check fuzz
 # Differential fuzzing against the system C compiler (needs python3).

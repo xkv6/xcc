@@ -2082,7 +2082,8 @@ static bool parse_enum(struct parser *p, struct declspec *ds, type_id *out)
 			error_expected(p, "identifier or '{' after 'enum'");
 			return false;
 		}
-		i32 t = p->syms.syms[symbols_intern(&p->syms, name.offset, name.length)].tag;
+		u32 tsym = symbols_intern(&p->syms, name.offset, name.length); /* may move p->syms.syms */
+		i32 t = p->syms.syms[tsym].tag;
 		if (t >= 0) {
 			*out = p->tags[t].type;
 			return true;
@@ -2096,7 +2097,8 @@ static bool parse_enum(struct parser *p, struct declspec *ds, type_id *out)
 	}
 
 	if (name.length) {
-		i32 t = p->syms.syms[symbols_intern(&p->syms, name.offset, name.length)].tag;
+		u32 tsym = symbols_intern(&p->syms, name.offset, name.length); /* may move p->syms.syms */
+		i32 t = p->syms.syms[tsym].tag;
 		if (t >= 0 && p->tags[t].depth == p->scope_depth) {
 			if (p->tags[t].defined) {
 				error_tok(p, name, "redefinition of 'enum %.*s'", TOK(p, name));
@@ -2169,7 +2171,8 @@ static bool parse_enum(struct parser *p, struct declspec *ds, type_id *out)
 /* A tag in the current scope only, or -1. */
 static i32 tag_in_scope(struct parser *p, struct token name)
 {
-	i32 t = p->syms.syms[symbols_intern(&p->syms, name.offset, name.length)].tag;
+	u32 sym = symbols_intern(&p->syms, name.offset, name.length); /* may move p->syms.syms */
+	i32 t = p->syms.syms[sym].tag;
 	return t >= 0 && p->tags[t].depth == p->scope_depth ? t : -1;
 }
 
@@ -2226,7 +2229,8 @@ static bool parse_record(struct parser *p, struct declspec *ds, bool is_union, t
 			error_expected(p, is_union ? "identifier or '{' after 'union'" : "identifier or '{' after 'struct'");
 			return false;
 		}
-		i32 t = p->syms.syms[symbols_intern(&p->syms, name.offset, name.length)].tag;
+		u32 tsym = symbols_intern(&p->syms, name.offset, name.length); /* may move p->syms.syms */
+		i32 t = p->syms.syms[tsym].tag;
 		/* `struct s;` always declares a new type in the current scope. */
 		if (match_peek(p, TOKEN_SEMICOLON) && (t < 0 || p->tags[t].depth != p->scope_depth))
 			t = -1;
@@ -2237,6 +2241,8 @@ static bool parse_record(struct parser *p, struct declspec *ds, bool is_union, t
 				error_tok(p, name, "use of '%.*s' with tag type that does not match previous declaration", TOK(p, name));
 				note_at(p, p->tags[t].offset, p->tags[t].length, "previous use is here");
 			}
+			if (match_peek(p, TOKEN_SEMICOLON))
+				ds->declared_tag = true; /* `struct s;` again: a redeclaration, not "nothing" */
 			*out = existing;
 			return true;
 		}
@@ -2741,6 +2747,77 @@ static void report_undeclared(struct parser *p, struct token name)
 
 static bool parse_unevaluated(struct parser *p, struct value *v);
 
+static bool is_vla(struct parser *p, type_id t);
+
+/*
+ * `__builtin_offsetof(type, member-designator)` (what <stddef.h>'s offsetof
+ * expands to): an integer constant expression of type size_t (C11 7.19p3).
+ */
+static bool parse_offsetof(struct parser *p, struct token kw, struct value *out)
+{
+	struct types *ts = &p->types;
+	struct token open = p->tok;
+	advance(p);
+	type_id t;
+	if (!parse_type_name(p, &t) || !expect(p, TOKEN_COMMA, "','")) {
+		parser_sync(p);
+		return false;
+	}
+	u64 offset = 0;
+	bool first = true;
+	for (;;) {
+		if (first || match(p, TOKEN_DOT)) {
+			first = false;
+			if (!match_peek(p, TOKEN_IDENTIFIER)) {
+				error_expected(p, "identifier");
+				return false;
+			}
+			struct token name = p->tok;
+			advance(p);
+			if (!type_is_record(ts, t) || !type_is_complete(ts, t)) {
+				error_tok(p, name, type_is_record(ts, t) ? "offsetof of incomplete type '%s'"
+						 : "offsetof requires struct, union, or class type, '%s' invalid", tname(p, t, NULL));
+				parser_sync(p);
+				return false;
+			}
+			u32 off;
+			const struct member *m = type_member(ts, t, symbols_intern(&p->syms, name.offset, name.length), &off);
+			if (!m) {
+				error_tok(p, name, "no member named '%.*s' in '%s'", TOK(p, name), tname(p, t, NULL));
+				parser_sync(p);
+				return false;
+			}
+			if (m->flags & MF_BITFIELD) {
+				error_tok(p, name, "cannot compute offset of bit-field '%.*s'", TOK(p, name));
+				parser_sync(p);
+				return false;
+			}
+			offset += off;
+			t = m->type;
+		} else if (match_peek(p, TOKEN_LSQUARE)) {
+			struct token lb = p->tok;
+			advance(p);
+			struct value v;
+			if (!parse_ice(p, &v, "array index") || !expect_closing(p, TOKEN_RSQUARE, "']'", lb)) {
+				parser_sync(p);
+				return false;
+			}
+			if (!type_is_array(ts, t) || is_vla(p, t)) {
+				error_value(p, v, "subscripted value is not an array");
+				return false;
+			}
+			t = type_base(ts, t);
+			offset += (u64)v.imm * type_get(ts, t)->size;
+		} else {
+			break;
+		}
+	}
+	if (!expect_closing(p, TOKEN_RPAREN, "')'", open))
+		return false;
+	*out = imm_value(TY_ULONG, (i64)offset, kw.offset, prev_end(p), V_ICE);
+	return true;
+}
+
 /* The va_list argument of a va_* builtin: its address (the array decays). */
 static bool va_list_arg(struct parser *p, struct token builtin, ir_ref *addr)
 {
@@ -2936,6 +3013,8 @@ static bool parse_identifier(struct parser *p, struct value *out)
 	if (index < 0 && name.length > 13 && !memcmp(p->lex.source + name.offset, "__builtin_va_", 13)
 			&& match_peek(p, TOKEN_LPAREN))
 		return parse_va_builtin(p, name, out);
+	if (index < 0 && spelled(p, name, "__builtin_offsetof") && match_peek(p, TOKEN_LPAREN))
+		return parse_offsetof(p, name, out);
 	if (index < 0) {
 		if (match_peek(p, TOKEN_LPAREN))
 			error_tok(p, name, "call to undeclared function '%.*s'; ISO C99 and later do not support implicit function declarations",

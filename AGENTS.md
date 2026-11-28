@@ -12,6 +12,8 @@ afterthought: keep that in mind for every change.
 
 Current pipeline:
 
+0. **Preprocessor** (`pp.c`): a pass that turns a file and its headers into
+   one preprocessed text, which the rest reads as a single file (see below).
 1. **Lexer** (`lexer.c`): produces tokens *on demand* (`lexer_next()`); no
    token list is ever stored.
 2. **Parser** (`parser.c`): recursive descent; builds the IR directly while
@@ -20,9 +22,13 @@ Current pipeline:
    callback as soon as it is complete, then the IR memory is reused
    (`ir_reset`) for the next one.
 3. **IR** (`ir.c`): Sea of Nodes graph; `ir_dump_dot()` prints it as Graphviz.
-4. **Driver** (`xcc.c`): `xcc [-Wall] [-Wextra] [-Werror] [-w] [file.c]`
-   (default `test.c`); prints one dot `digraph` with a `subgraph cluster_N`
-   per function on stdout. Diagnostics go to stderr; exit status 1 on errors.
+4. **Driver** (`xcc.c`): `xcc [-I dir] [-D name[=v]] [-U name] [-nostdinc]
+   [-E] [--pp-deps] [-Wall] [-Wextra] [-Werror] [-w] file.c...` (default
+   `test.c`); several files are compiled in one process (sharing the
+   preprocessor's file cache); prints one dot `digraph` with a
+   `subgraph cluster_N` per function on stdout. `-E` prints the
+   preprocessed text, `--pp-deps` what each inclusion depended on.
+   Diagnostics go to stderr; exit status 1 on errors.
 
 Supported language (no code generation yet):
 - **Types**: all arithmetic types (`_Bool`, `char`/`signed`/`unsigned char`,
@@ -54,8 +60,14 @@ Supported language (no code generation yet):
 - **Functions**: definitions and prototypes; conflicting-declaration checks;
   variadic definitions through `__builtin_va_list`, `__builtin_va_start`/
   `_arg`/`_end`/`_copy` (what `<stdarg.h>` will expand to).
-- Not yet: the preprocessor, `_Atomic`, `_Complex`, `_BitInt`, `va_arg` of
-  a struct type, code generation.
+- **Preprocessor**: all of C11 6.10 (`#include`/`#include_next`, object
+  and function-like macros, `#`/`##`, `__VA_ARGS__`, `__VA_OPT__`, GNU
+  `, ## __VA_ARGS__`, `#if` expressions with `defined`/`__has_include`,
+  `#line`, `#error`/`#warning`, `#pragma once`, `_Pragma`, predefined
+  macros for x86-64 Linux). `__GNUC__` is *not* defined, so glibc's headers
+  use their standard C paths; they compile.
+- Not yet: `_Atomic`, `_Complex`, `_BitInt`, `va_arg` of a struct type,
+  `#pragma pack` (other pragmas are ignored), code generation.
 
 ## Layout
 
@@ -65,7 +77,9 @@ Supported language (no code generation yet):
 | `lexer.h` / `lexer.c` | `enum token_type`, 12-byte `struct token` (offset + length + type), `lexer_next()`, `lexer_position()` (offset → row/column, only for diagnostics). Keywords: gperf perfect hash → static `keywords[]` table. Character classes: static `char_class[]` table (not `<ctype.h>`). |
 | `parser.h` / `parser.c` | `parse_translation_unit()`, `struct options`, `function_callback`; private `struct parser` (all parser state lives here; no globals). Semantic analysis (types, conversions, diagnostics) happens here while building the IR. |
 | `types.h` / `types.c` | C types: `type_id` handles, builtins at fixed ids, interned qualified/function types, nominal enums; promotions, usual arithmetic conversions, compatibility, `type_name()` for messages. Hot queries are inline loads of cached properties. |
-| `diag.h` / `diag.c` | Diagnostics: `file:line:col: error/warning/note:` with the source line and a `^~~~` range underline, colors on a terminal (`NO_COLOR` respected), error limit (20), edit distance for "did you mean". |
+| `diag.h` / `diag.c` | Diagnostics: `file:line:col: error/warning/note/fatal error:` with the source line and a `^~~~` range underline, colors on a terminal (`NO_COLOR` respected), error limit (20), edit distance for "did you mean". Holds the preprocessor's file table (`diag_file`, one per inclusion) and line map (`diag_line`): parser positions are offsets in the preprocessed text, mapped back to file and line; "In file included from" chains. `diag_report_file()` reports at a position in a file (preprocessor errors). |
+| `pp.h` / `pp.c` | The preprocessor (see "Preprocessor" below). |
+| `include/` | xcc's own headers (`stddef.h`, `stdarg.h`, `stdbool.h`, `stdalign.h`, `stdnoreturn.h`, `iso646.h`, `float.h`), searched before the system's; `stddef.h`/`stdarg.h` honor glibc's `__need_*` protocol. |
 | `symbol.h` / `symbol.c` | Identifier interning: name → dense u32 symbol id (FNV-1a + open addressing); names point into the source, nothing is copied. |
 | `ir.h` / `ir.c` | Node/type definitions, constructors (`ir_start`, `ir_param`, `ir_const`, `ir_unary`, `ir_binary`, `ir_return`), `ir_fold`, algebraic simplification, global value numbering, `ir_kill_if_unused`, `ir_keep`/`ir_unkeep`, `ir_dump_dot`. |
 | `mem.h` / `mem.c` | `xmalloc`/`xrealloc`/`xcalloc` (abort on OOM) and an arena allocator with `arena_snapshot`/`arena_restore`. |
@@ -262,8 +276,46 @@ make clean
 - `ir_remove_dead()` (end of each function) deletes values nothing
   observable depends on, including dead cycles through Phis.
 
+## Preprocessor (read before touching `pp.c`)
+
+- Output = input text copied in chunks (`flush`, from `src.copy` up to the
+  next expansion, directive or end of file), so unexpanded code keeps its
+  columns. A directive leaves its line empty (newline kept); a skipped group
+  copies nothing; an expansion is written token by token with spaces
+  around. Whenever the output's lines stop matching the file's (skips,
+  includes, multi-line invocations, backslash-newlines), `remap()` adds a
+  line map entry, applied lazily at the next copy.
+- Files are read once per process into `struct pp_cache` (line-spliced,
+  with the splice positions kept so lines still count right), with what is
+  known about them: `#pragma once`, the include guard (detected: `#ifndef X`
+  first, nothing after its `#endif`). Macro state is per translation unit
+  (`pp_run` starts from the predefined text and `-D`/`-U`, run as silent
+  sources).
+- Tokens (`struct ptok`) point into file texts or the arena; file tokens
+  carry PF_FILE (and are never copied as tokens: the text is). Expansion is
+  Prosser's algorithm with hide sets; expansions go on `pend` (a stack read
+  before the file) for rescanning. Arguments are pre-expanded by
+  `expand_list` (pending tokens only, `no_file`).
+- Dependencies (for reusing header results later): each inclusion
+  (`struct pp_include`) records the first lookup of each name whose macro
+  did not come from inside it: tested (`#if`, `#ifdef`, `defined`, include
+  guards), expanded (with the definition's hash), or absent (an identifier
+  that was no macro). The main file records none. In the main file,
+  identifiers that can't be macros (`maybe_macro`: first character and
+  length of every macro ever defined) skip the name table.
+- Fatal errors (missing include, unterminated comment, nesting) stop the
+  translation unit (`out->fatal`, not parsed); other errors still parse.
+- The address-taken prescan of the parser runs over the preprocessed text,
+  so `&x` hidden in a macro is seen.
+- `-E` output compared with `gcc -E -P` (whitespace-insensitive) on the C
+  standard's examples (`tests/cases/pp_std_*.c`).
+
 ## Lexer / parser notes
 
+- **Evaluation order**: never index a table with a call that may grow it
+  (`p->syms.syms[symbols_intern(...)]`, `p->labels[label_index(...)]`): the
+  array may be read before the call reallocates it. Compute the index first.
+  This bug appeared three times; large headers expose it.
 - The source buffer must be NUL-terminated (`source[size] == '\0'`); the lexer
   relies on this sentinel to look ahead without bounds checks. Embedded NULs
   are reported as unexpected characters.

@@ -2,24 +2,4 @@ tests/cases/err_missing_brace.c:2:1: error: expected '}' at end of input
 tests/cases/err_missing_brace.c:1:16: note: to match this '{'
     1 | int main(void) { return 1;
       |                ^
-digraph D {
-bgcolor="white";
-splines=polyline;
-rankdir=BT;
-ordering="in";
-concentrate="true";
-subgraph cluster_0 {
-label="main";
-f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
-f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f0_2 -> f0_5 [color=red]
-f0_3 [shape=rect style=rounded label="Proj 0:mem"]
-f0_3 -> f0_1 [color=red]
-f0_4 [shape=rect style=rounded label="#1:i32"]
-f0_5 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f0_5 -> f0_1 [color=red]
-f0_5 -> f0_3 [color=blue]
-f0_5 -> f0_4
-}
-}
-exit: 0
+exit: 1
