@@ -113,6 +113,46 @@ static void test_folding(void)
 	expect_live(r, BASE + 3);
 }
 
+/* long double constants: interned 80-bit values, folded at full precision. */
+static void test_long_double(void)
+{
+	struct ctype f80 = { IRT_FLOAT, 80 }, f64 = { IRT_FLOAT, 64 }, i64t = { IRT_INT, 64 };
+	i64 one = ir_float_bits(f80, 1.0L), three = ir_float_bits(f80, 3.0L), q, r, back;
+	CHECK(ir_float_bits(f80, 0.0L) == 0);                 /* +0.0 is index 0, like all-zero bits */
+	CHECK(ir_float_bits(f80, -0.0L) != 0);
+	CHECK(ir_float_bits(f80, 1.0L) == one);               /* interned */
+	CHECK(ir_fold(NODE_FDIV, f80, f80, one, three, &q));
+	CHECK(ir_float_value(f80, q) == 1.0L / 3.0L);         /* not the double quotient */
+	CHECK(ir_float_value(f80, q) != (long double)(1.0 / 3.0));
+	CHECK(ir_fold(NODE_FPTRUNC, f80, f64, q, 0, &r));
+	CHECK(ir_bits_double(r) == 1.0 / 3.0);
+	CHECK(ir_fold(NODE_FPEXT, f64, f80, r, 0, &back));
+	CHECK(ir_float_value(f80, back) == (long double)(1.0 / 3.0));
+	CHECK(ir_fold(NODE_SITOFP, i64t, f80, INT64_MAX, 0, &r));
+	CHECK(ir_float_value(f80, r) == (long double)INT64_MAX); /* exact: 64-bit mantissa */
+	CHECK(ir_fold(NODE_FPTOSI, f80, i64t, r, 0, &back) && back == INT64_MAX); /* and back */
+	CHECK(ir_fold(NODE_FPTOSI, f80, i64t, ir_float_bits(f80, 0x1p63L), 0, &back) == false); /* 2^63: out of range */
+	CHECK(ir_fold(NODE_FLT, f80, (struct ctype){ IRT_INT, 32 }, one, three, &r) && r == 1);
+	u8 bytes[10];
+	ir_float_bytes(f80, one, bytes);
+	CHECK(bytes[7] == 0x80 && bytes[8] == 0xff && bytes[9] == 0x3f); /* the x87 layout of 1.0 */
+
+	/* Divisions that may trap are not merged by value numbering (code motion could run one early). */
+	setup();
+	ir_ref d1 = dvd(x, y);
+	ir_keep(&ir, d1);
+	ir_ref d2 = dvd(x, y);
+	CHECK(d1 != d2);
+	ir_ref k1 = dvd(x, c(3));
+	ir_keep(&ir, k1);
+	CHECK(dvd(x, c(3)) == k1);
+	ir_unkeep(&ir, k1);
+	drop(k1);
+	drop(d2);
+	ir_unkeep(&ir, d1);
+	expect_live(d1, BASE + 1);
+}
+
 static void test_identities(void)
 {
 	setup(); CHECK(add(x, c(0)) == x); CHECK(add(c(0), x) == x); expect_live(x, BASE);
@@ -444,7 +484,7 @@ static void test_memory(void)
 	r = ir_load(&ir, start, m2, s1, IR_I32);
 	CHECK(r == ir_const(&ir, IR_I32, 1));
 	/* A call clobbers globals and escaped slots, not private ones. */
-	ir_ref call = ir_call(&ir, start, m2, ir_global(&ir, 1), 0, NULL);
+	ir_ref call = ir_call(&ir, start, m2, ir_global(&ir, 1), 0, 0, NULL);
 	ir_ref m3 = ir_proj(&ir, call, 1, IR_MEM);
 	ir_keep(&ir, m3);
 	r = ir_load(&ir, start, m3, s1, IR_I32);
@@ -453,7 +493,7 @@ static void test_memory(void)
 	CHECK(op(r) == NODE_LOAD && ir_in(&ir, r, 1) == m3);
 	ir_escape(&ir, s2);
 	ir_ref m4 = ir_store(&ir, start, m3, s2, ir_const(&ir, IR_I32, 5), false);
-	ir_ref call2 = ir_call(&ir, start, m4, ir_global(&ir, 1), 0, NULL);
+	ir_ref call2 = ir_call(&ir, start, m4, ir_global(&ir, 1), 0, 0, NULL);
 	ir_ref m5 = ir_proj(&ir, call2, 1, IR_MEM);
 	r = ir_load(&ir, start, m5, s2, IR_I32);
 	CHECK(op(r) == NODE_LOAD && ir_in(&ir, r, 1) == m5);
@@ -529,6 +569,7 @@ int main(void)
 {
 	test_gvn();
 	test_folding();
+	test_long_double();
 	test_identities();
 	test_reassociation();
 	test_sharing_and_keep();

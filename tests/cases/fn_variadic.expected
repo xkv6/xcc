@@ -228,6 +228,7 @@ f3_9 [shape=rect style=filled fillcolor=lightblue label="Call"]
 f3_9 -> f3_1 [color=red]
 f3_9 -> f3_7 [color=blue]
 f3_9 -> f3_8
+f3_9 -> f3_6
 f3_9 -> f3_4
 f3_9 -> f3_5
 f3_10 [shape=rect style=rounded label="Proj 0"]
@@ -245,7 +246,7 @@ subgraph cluster_4 {
 label="t1";
 f4_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f4_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f4_2 -> f4_21 [color=red]
+f4_2 -> f4_22 [color=red]
 f4_3 [shape=rect style=rounded label="Proj 0:mem"]
 f4_3 -> f4_1 [color=red]
 f4_4 [shape=rect style=rounded label="Param 0:i32"]
@@ -258,46 +259,49 @@ f4_7 -> f4_6
 f4_8 [shape=rect style=rounded label="#4:i32"]
 f4_9 [shape=rect style=rounded label="#3:i32"]
 f4_10 [shape=rect style=rounded label="#-1:i32"]
-f4_11 [shape=rect style=filled fillcolor=lightblue label="Call"]
-f4_11 -> f4_1 [color=red]
-f4_11 -> f4_3 [color=blue]
-f4_11 -> f4_5
-f4_11 -> f4_8
-f4_11 -> f4_4
-f4_11 -> f4_7
-f4_11 -> f4_9
-f4_11 -> f4_10
-f4_12 [shape=rect style=rounded label="Proj 0"]
-f4_12 -> f4_11 [color=red]
-f4_13 [shape=rect style=rounded label="Proj 1:mem"]
-f4_13 -> f4_11 [color=red]
-f4_14 [shape=rect style=rounded label="Proj 2:i64"]
-f4_14 -> f4_11 [color=red]
-f4_15 [shape=rect style=rounded label="#0:i32"]
-f4_16 [shape=rect style=filled fillcolor=lightblue label="Call"]
-f4_16 -> f4_12 [color=red]
-f4_16 -> f4_13 [color=blue]
-f4_16 -> f4_5
-f4_16 -> f4_15
-f4_17 [shape=rect style=rounded label="Proj 0"]
-f4_17 -> f4_16 [color=red]
-f4_18 [shape=rect style=rounded label="Proj 1:mem"]
-f4_18 -> f4_16 [color=red]
-f4_19 [shape=rect style=rounded label="Proj 2:i64"]
-f4_19 -> f4_16 [color=red]
-f4_20 [shape=rect style=rounded label="+:i64"]
-f4_20 -> f4_14
-f4_20 -> f4_19
-f4_21 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f4_21 -> f4_17 [color=red]
-f4_21 -> f4_18 [color=blue]
+f4_11 [shape=rect style=rounded label="#1:i32"]
+f4_12 [shape=rect style=filled fillcolor=lightblue label="Call"]
+f4_12 -> f4_1 [color=red]
+f4_12 -> f4_3 [color=blue]
+f4_12 -> f4_5
+f4_12 -> f4_11
+f4_12 -> f4_8
+f4_12 -> f4_4
+f4_12 -> f4_7
+f4_12 -> f4_9
+f4_12 -> f4_10
+f4_13 [shape=rect style=rounded label="Proj 0"]
+f4_13 -> f4_12 [color=red]
+f4_14 [shape=rect style=rounded label="Proj 1:mem"]
+f4_14 -> f4_12 [color=red]
+f4_15 [shape=rect style=rounded label="Proj 2:i64"]
+f4_15 -> f4_12 [color=red]
+f4_16 [shape=rect style=rounded label="#0:i32"]
+f4_17 [shape=rect style=filled fillcolor=lightblue label="Call"]
+f4_17 -> f4_13 [color=red]
+f4_17 -> f4_14 [color=blue]
+f4_17 -> f4_5
+f4_17 -> f4_6
+f4_17 -> f4_16
+f4_18 [shape=rect style=rounded label="Proj 0"]
+f4_18 -> f4_17 [color=red]
+f4_19 [shape=rect style=rounded label="Proj 1:mem"]
+f4_19 -> f4_17 [color=red]
+f4_20 [shape=rect style=rounded label="Proj 2:i64"]
+f4_20 -> f4_17 [color=red]
+f4_21 [shape=rect style=rounded label="+:i64"]
+f4_21 -> f4_15
 f4_21 -> f4_20
+f4_22 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f4_22 -> f4_18 [color=red]
+f4_22 -> f4_19 [color=blue]
+f4_22 -> f4_21
 }
 subgraph cluster_5 {
 label="t2";
 f5_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f5_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f5_2 -> f5_15 [color=red]
+f5_2 -> f5_16 [color=red]
 f5_3 [shape=rect style=rounded label="Proj 0:mem"]
 f5_3 -> f5_1 [color=red]
 f5_4 [shape=rect style=rounded label="Param 0:i32"]
@@ -310,31 +314,33 @@ f5_8 [shape=rect style=rounded label="*:i64"]
 f5_8 -> f5_6
 f5_8 -> f5_7
 f5_9 [shape=rect style=rounded label="#2.5:f64"]
-f5_10 [shape=rect style=filled fillcolor=lightblue label="Call"]
-f5_10 -> f5_1 [color=red]
-f5_10 -> f5_3 [color=blue]
-f5_10 -> f5_5
-f5_10 -> f5_4
-f5_10 -> f5_9
-f5_10 -> f5_8
-f5_11 [shape=rect style=rounded label="Proj 0"]
-f5_11 -> f5_10 [color=red]
-f5_12 [shape=rect style=rounded label="Proj 1:mem"]
-f5_12 -> f5_10 [color=red]
-f5_13 [shape=rect style=rounded label="Proj 2:f64"]
-f5_13 -> f5_10 [color=red]
-f5_14 [shape=rect style=rounded label="fptosi:i64"]
-f5_14 -> f5_13
-f5_15 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f5_15 -> f5_11 [color=red]
-f5_15 -> f5_12 [color=blue]
+f5_10 [shape=rect style=rounded label="#1:i32"]
+f5_11 [shape=rect style=filled fillcolor=lightblue label="Call"]
+f5_11 -> f5_1 [color=red]
+f5_11 -> f5_3 [color=blue]
+f5_11 -> f5_5
+f5_11 -> f5_10
+f5_11 -> f5_4
+f5_11 -> f5_9
+f5_11 -> f5_8
+f5_12 [shape=rect style=rounded label="Proj 0"]
+f5_12 -> f5_11 [color=red]
+f5_13 [shape=rect style=rounded label="Proj 1:mem"]
+f5_13 -> f5_11 [color=red]
+f5_14 [shape=rect style=rounded label="Proj 2:f64"]
+f5_14 -> f5_11 [color=red]
+f5_15 [shape=rect style=rounded label="fptosi:i64"]
 f5_15 -> f5_14
+f5_16 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f5_16 -> f5_12 [color=red]
+f5_16 -> f5_13 [color=blue]
+f5_16 -> f5_15
 }
 subgraph cluster_6 {
 label="t3";
 f6_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f6_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f6_2 -> f6_13 [color=red]
+f6_2 -> f6_14 [color=red]
 f6_3 [shape=rect style=rounded label="Proj 0:mem"]
 f6_3 -> f6_1 [color=red]
 f6_4 [shape=rect style=rounded label="Param 0:i32"]
@@ -343,24 +349,26 @@ f6_5 [shape=rect style=rounded label="&outer:i64"]
 f6_6 [shape=rect style=rounded label="#3:i32"]
 f6_7 [shape=rect style=rounded label="#5:i32"]
 f6_8 [shape=rect style=rounded label="#7:i32"]
-f6_9 [shape=rect style=filled fillcolor=lightblue label="Call"]
-f6_9 -> f6_1 [color=red]
-f6_9 -> f6_3 [color=blue]
-f6_9 -> f6_5
-f6_9 -> f6_6
-f6_9 -> f6_4
-f6_9 -> f6_7
-f6_9 -> f6_8
-f6_10 [shape=rect style=rounded label="Proj 0"]
-f6_10 -> f6_9 [color=red]
-f6_11 [shape=rect style=rounded label="Proj 1:mem"]
-f6_11 -> f6_9 [color=red]
-f6_12 [shape=rect style=rounded label="Proj 2:i64"]
-f6_12 -> f6_9 [color=red]
-f6_13 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f6_9 [shape=rect style=rounded label="#1:i32"]
+f6_10 [shape=rect style=filled fillcolor=lightblue label="Call"]
+f6_10 -> f6_1 [color=red]
+f6_10 -> f6_3 [color=blue]
+f6_10 -> f6_5
+f6_10 -> f6_9
+f6_10 -> f6_6
+f6_10 -> f6_4
+f6_10 -> f6_7
+f6_10 -> f6_8
+f6_11 [shape=rect style=rounded label="Proj 0"]
+f6_11 -> f6_10 [color=red]
+f6_12 [shape=rect style=rounded label="Proj 1:mem"]
+f6_12 -> f6_10 [color=red]
+f6_13 [shape=rect style=rounded label="Proj 2:i64"]
 f6_13 -> f6_10 [color=red]
-f6_13 -> f6_11 [color=blue]
-f6_13 -> f6_12
+f6_14 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f6_14 -> f6_11 [color=red]
+f6_14 -> f6_12 [color=blue]
+f6_14 -> f6_13
 }
 }
 exit: 0

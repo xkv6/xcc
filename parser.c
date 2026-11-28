@@ -380,7 +380,7 @@ static const char *tname(struct parser *p, type_id t, char *buf)
 static const char *imm_text(struct parser *p, type_id t, i64 imm, char *buf)
 {
 	if (type_is_float(&p->types, t)) {
-		snprintf(buf, 48, "%g", ir_bits_double(imm));
+		snprintf(buf, 48, "%Lg", ir_float_value(type_ir(&p->types, t), imm));
 	} else if (type_is_signed(&p->types, t)) {
 		snprintf(buf, 48, "%" PRId64, imm);
 	} else {
@@ -1058,10 +1058,10 @@ static struct value convert(struct parser *p, struct value v, type_id to)
 	if (is_bool_type(p, to)) {
 		/* Conversion to _Bool compares with zero (C11 6.3.1.2). */
 		if (is_imm(v)) {
-			r.imm = fi.kind == IRT_FLOAT ? ir_bits_double(v.imm) != 0.0 : v.imm != 0;
+			r.imm = fi.kind == IRT_FLOAT ? ir_float_value(fi, v.imm) != 0 : v.imm != 0;
 			return r;
 		}
-		ir_ref zero = ir_const(&p->ir, fi, fi.kind == IRT_FLOAT ? ir_double_bits(0.0) : 0);
+		ir_ref zero = ir_const(&p->ir, fi, 0); /* (+0.0 for floats too) */
 		ir_ref t = ir_binary(&p->ir, fi.kind == IRT_FLOAT ? NODE_FNE : NODE_NE, v.node, zero);
 		t = ir_unary(&p->ir, NODE_TRUNC, ti, t);
 		return from_node(p, t, to, v.begin, v.end, r.flags);
@@ -1203,10 +1203,10 @@ static struct value truth(struct parser *p, struct value v)
 	u8 flags = v.flags & (V_ICE | V_EFFECT);
 
 	if (is_imm(v)) {
-		bool b = t.kind == IRT_FLOAT ? ir_bits_double(v.imm) != 0.0 : v.imm != 0;
+		bool b = t.kind == IRT_FLOAT ? ir_float_value(t, v.imm) != 0 : v.imm != 0;
 		return imm_value(TY_INT, b, v.begin, v.end, flags);
 	}
-	ir_ref zero = ir_const(&p->ir, t, t.kind == IRT_FLOAT ? ir_double_bits(0.0) : 0);
+	ir_ref zero = ir_const(&p->ir, t, 0); /* (+0.0 for floats too) */
 	ir_ref r = ir_binary(&p->ir, t.kind == IRT_FLOAT ? NODE_FNE : NODE_NE, v.node, zero);
 	return from_node(p, r, TY_INT, v.begin, v.end, flags);
 }
@@ -1369,7 +1369,7 @@ static bool parse_float_literal(struct parser *p, struct token t, struct value *
 		return false;
 	}
 	char *end;
-	double d = strtod(buf, &end);
+	long double d = type == TY_LDOUBLE ? strtold(buf, &end) : (long double)strtod(buf, &end);
 	if (end != buf + len) {
 		u32 at = (u32)(end - buf);
 		error_at(p, t.offset + at, t.length - at, "invalid suffix '%.*s' on floating constant",
@@ -1377,9 +1377,9 @@ static bool parse_float_literal(struct parser *p, struct token t, struct value *
 		return false;
 	}
 
-	i64 bits = ir_normalize(irt(p, type), ir_double_bits(d));
-	double v = ir_bits_double(bits);
-	if (v - v != 0.0) /* infinite */
+	i64 bits = ir_float_bits(irt(p, type), type == TY_FLOAT ? (long double)strtof(buf, &end) : d);
+	long double v = ir_float_value(irt(p, type), bits);
+	if (v - v != 0) /* infinite */
 		warning_at(p, t.offset, t.length, "magnitude of floating-point constant too large for type '%s'",
 			   type == TY_FLOAT ? "float" : type == TY_DOUBLE ? "double" : "long double");
 
@@ -1651,6 +1651,14 @@ static u32 new_global(struct parser *p, const char *name, u32 length, type_id ty
 	return g;
 }
 
+/* Keep the IR's view of a global's linkage in sync (the back end needs it while parsing goes on). */
+static void sync_symbol(struct parser *p, u32 g)
+{
+	p->symbols[g].is_static = p->globals[g].is_static;
+	p->symbols[g].is_function = p->globals[g].is_function;
+	p->symbols[g].is_thread_local = p->globals[g].is_thread_local;
+}
+
 /* Storage for a synthesized name (string literals, static locals); stable until the end. */
 static const char *keep_name(struct parser *p, const char *text, u32 length)
 {
@@ -1794,12 +1802,23 @@ static void store_bitfield(struct parser *p, ir_ref addr, type_id declared, u32 
 	u64 mask = field << off;
 	pin(p, addr);
 	struct value unit = load_scalar(p, addr, declared, 0, 0);
-	ir_ref kept = width == bits ? IR_NONE
-		      : ir_binary(&p->ir, NODE_AND, materialize(p, unit), ir_const(&p->ir, ct, ir_normalize(ct, (i64)~mask)));
-	if (width == bits)
+	/* (one node per statement: the order nodes are made in must not depend on the host compiler) */
+	ir_ref kept = IR_NONE;
+	if (width == bits) {
 		discard(p, unit);
+	} else {
+		ir_ref u = materialize(p, unit);
+		pin(p, u);
+		ir_ref keep_mask = ir_const(&p->ir, ct, ir_normalize(ct, (i64)~mask));
+		unpin(p, u);
+		kept = ir_binary(&p->ir, NODE_AND, u, keep_mask);
+	}
 	pin(p, kept);
-	ir_ref bitsv = ir_binary(&p->ir, NODE_AND, materialize(p, v), ir_const(&p->ir, ct, ir_normalize(ct, (i64)field)));
+	ir_ref val = materialize(p, v);
+	pin(p, val);
+	ir_ref field_mask = ir_const(&p->ir, ct, ir_normalize(ct, (i64)field));
+	unpin(p, val);
+	ir_ref bitsv = ir_binary(&p->ir, NODE_AND, val, field_mask);
 	if (off)
 		bitsv = ir_binary(&p->ir, NODE_SHL, bitsv, ir_const(&p->ir, ct, off));
 	unpin(p, kept);
@@ -1949,6 +1968,7 @@ static bool parse_string_literal(struct parser *p, struct value *out)
 	u32 g = new_global(p, keep_name(p, name, (u32)len), (u32)len, t, begin, prev_end(p) - begin);
 	struct global *gl = &p->globals[g];
 	gl->is_static = gl->defined = gl->initialized = gl->is_string = true;
+	sync_symbol(p, g);
 	gl->data = xmalloc(n * unit);
 	for (u32 i = 0; i < n; i++)
 		for (u32 b = 0; b < unit; b++)
@@ -2746,6 +2766,7 @@ static void report_undeclared(struct parser *p, struct token name)
 }
 
 static bool parse_unevaluated(struct parser *p, struct value *v);
+static struct ir_arg arg_of(struct parser *p, type_id t);
 
 static bool is_vla(struct parser *p, type_id t);
 
@@ -2912,8 +2933,16 @@ static bool parse_va_builtin(struct parser *p, struct token name, struct value *
 			break;
 		}
 		if (type_is_record(ts, t)) {
-			error_at(p, at.offset, end - at.offset, "'va_arg' of structure type '%s' is not supported yet", tname(p, t, NULL));
-			ok = false;
+			/* Copied out of the variable arguments into a temporary, which is the result. */
+			const struct type *rt = type_get(ts, t);
+			ir_ref tmp = ir_slot(&p->ir, rt->size ? rt->size : 1, rt->align);
+			pin(p, tmp);
+			if (live(p->ctrl)) {
+				u32 arg = ir_add_arg(&p->ir, arg_of(p, t));
+				set_mem(p, ir_va_arg_aggregate(&p->ir, p->ctrl, p->mem, ap, tmp, arg));
+			}
+			unpin(p, tmp);
+			*out = lvalue_at(tmp, t, name.offset, end);
 			break;
 		}
 		type_id promoted = type_is_float(ts, t) && type_kind(ts, t) == TY_FLOAT ? TY_DOUBLE : type_promote(ts, t);
@@ -2977,6 +3006,7 @@ static bool func_name(struct parser *p, struct token tok, struct value *out)
 			/* An empty string, like clang. */
 			u32 g = new_global(p, "__func__", 8, out->type, tok.offset, tok.length);
 			p->globals[g].is_static = p->globals[g].defined = p->globals[g].initialized = true;
+			sync_symbol(p, g);
 			p->globals[g].is_string = true;
 			p->globals[g].data = xcalloc(1, 1);
 			p->func_global = (i32)g;
@@ -2994,6 +3024,7 @@ static bool func_name(struct parser *p, struct token tok, struct value *out)
 		u32 g = new_global(p, keep_name(p, buf, (u32)len), (u32)len, t, tok.offset, tok.length);
 		struct global *gl = &p->globals[g];
 		gl->is_static = gl->defined = gl->initialized = gl->is_string = true;
+		sync_symbol(p, g);
 		gl->data = xcalloc(n + 1, 1);
 		memcpy(gl->data, p->lex.source + p->fn_name.offset, n);
 		p->func_global = (i32)g;
@@ -3679,6 +3710,59 @@ static bool parse_subscript(struct parser *p, struct value *out)
 }
 
 /* A function call (C11 6.5.2.2). */
+/* The scalar fields of an aggregate at `base` (for the target's classification). */
+static void add_fields(struct parser *p, type_id t, u32 base)
+{
+	struct types *ts = &p->types;
+	t = type_unqualified(ts, t);
+	if (type_is_array(ts, t)) {
+		type_id e = type_base(ts, t);
+		u32 size = type_get(ts, e)->size, n = type_get(ts, t)->count;
+		for (u32 i = 0; i < n; i++)
+			add_fields(p, e, base + i * size);
+	} else if (type_is_record(ts, t)) {
+		const struct type *rt = type_get(ts, t);
+		for (u32 i = 0; i < rt->nmembers; i++) {
+			const struct member *m = &ts->members[rt->members + i];
+			if (m->symbol == MEMBER_UNNAMED && !m->bit_width)
+				continue;
+			add_fields(p, m->type, base + m->offset);
+		}
+	} else if (type_is_scalar(ts, t)) {
+		ir_add_field(&p->ir, base, irt(p, t));
+	}
+}
+
+/* How a value of C type `t` is passed, for the target. */
+static struct ir_arg arg_of(struct parser *p, type_id t)
+{
+	struct types *ts = &p->types;
+	if (type_is_void(ts, t))
+		return (struct ir_arg) { .kind = IR_PASS_VOID };
+	if (!type_is_record(ts, t))
+		return (struct ir_arg) { .kind = IR_PASS_SCALAR, .type = irt(p, t) };
+	const struct type *ty = type_get(ts, t);
+	struct ir_arg a = { .kind = IR_PASS_AGGREGATE, .size = ty->size, .align = ty->align ? ty->align : 1 };
+	a.fields = p->ir.nfields;
+	if (ty->size <= 16)
+		add_fields(p, t, 0);
+	a.nfields = p->ir.nfields - a.fields;
+	return a;
+}
+
+/* A signature: result `ret`, and the C types of the `n` parameters/arguments. */
+static u32 make_sig(struct parser *p, type_id ret, u32 n, const type_id *types, u32 nfixed, bool variadic)
+{
+	struct ir_sig sig = { .nparams = n, .nfixed = nfixed, .variadic = variadic };
+	sig.ret = arg_of(p, ret);
+	sig.sret = sig.ret.kind == IR_PASS_AGGREGATE;
+	sig.params = p->ir.nargs;
+	for (u32 i = 0; i < n; i++)
+		ir_add_arg(&p->ir, arg_of(p, types[i]));
+	sig.params = p->ir.nargs - n;
+	return ir_add_sig(&p->ir, sig);
+}
+
 static bool parse_call(struct parser *p, struct value *out)
 {
 	struct types *ts = &p->types;
@@ -3780,7 +3864,15 @@ static bool parse_call(struct parser *p, struct value *out)
 			if (type_is_pointer(ts, args[i].type) || type_is_record(ts, args[i].type))
 				ir_escape(&p->ir, nodes[extra + i]);
 		}
-		ir_ref call = ir_call(&p->ir, p->ctrl, p->mem, out->node ? out->node : materialize(p, *out), n + extra, nodes);
+		type_id stack_types[8] = { 0 };
+		type_id *types = n <= 8 ? stack_types : xmalloc(n * sizeof(*types));
+		for (u32 i = 0; i < n; i++)
+			types[i] = args[i].type;
+		/* Calls without a prototype may reach a variadic function: say so (the target may care). */
+		u32 sig = make_sig(p, ret, n, types, prototyped ? nparams : 0, variadic || !prototyped);
+		if (types != stack_types)
+			free(types);
+		ir_ref call = ir_call(&p->ir, p->ctrl, p->mem, out->node ? out->node : materialize(p, *out), sig, n + extra, nodes);
 		if (nodes != stack_nodes)
 			free(nodes);
 		p->ctrl = ir_proj(&p->ir, call, 0, IR_CTRL);
@@ -6365,6 +6457,7 @@ static i32 declare_function(struct parser *p, struct declarator *d, bool definit
 	u32 g = new_global(p, p->lex.source + d->name.offset, d->name.length, d->type, d->name.offset, d->name.length);
 	p->globals[g].is_function = true;
 	p->globals[g].is_static = is_static;
+	sync_symbol(p, g);
 	p->globals[g].defined = definition;
 	p->ents[idx].global = (i32)g;
 	return idx;
@@ -6629,6 +6722,16 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 
 	ir->is_variadic = d->variadic;
 	p->last_param = -1;
+	{
+		/* The function's own signature is ir->sigs[0]. */
+		type_id stack_types[8] = { 0 };
+		type_id *types = d->nparams <= 8 ? stack_types : xmalloc(d->nparams * sizeof(*types));
+		for (u32 i = 0; i < d->nparams; i++)
+			types[i] = d->params[i].type;
+		make_sig(p, p->ret_type, d->nparams, types, d->nparams, d->variadic);
+		if (types != stack_types)
+			free(types);
+	}
 	if (type_is_record(ts, p->ret_type) && !type_is_complete(ts, p->ret_type))
 		error_tok(p, d->name, "incomplete result type '%s' in function definition", tname(p, p->ret_type, NULL));
 
@@ -6705,8 +6808,11 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 	ir_optimize_memory(ir);
 	ir_remove_dead(ir);
 
-	if (p->d->errors == errors_before && p->d->errors == 0)
-		p->emit(p->emit_ctx, ir, p->lex.source + d->name.offset, d->name.length);
+	if (p->d->errors == errors_before && p->d->errors == 0) {
+		i32 e = file_scope_entity(p, d->name);
+		bool is_static = e >= 0 && p->ents[e].global >= 0 && p->globals[p->ents[e].global].is_static;
+		p->emit(p->emit_ctx, ir, p->lex.source + d->name.offset, d->name.length, is_static);
+	}
 }
 
 /* ---------------------------------------------------------------- */
@@ -7153,11 +7259,9 @@ static void emit_static_init(struct parser *p, u32 g, struct init_list *l)
 		}
 		if (is_imm(it->v)) {
 			i64 bits = it->v.imm;
-			if (irt(p, it->type).kind == IRT_FLOAT && irt(p, it->type).bits == 32) {
-				float f = (float)ir_bits_double(bits);
-				u32 fb;
-				memcpy(&fb, &f, 4);
-				bits = fb;
+			if (irt(p, it->type).kind == IRT_FLOAT) {
+				ir_float_bytes(irt(p, it->type), bits, data);
+				continue;
 			}
 			for (u32 b = 0; b < size && b < 8; b++)
 				data[b] = (u8)((u64)bits >> (8 * b)); /* little endian */
@@ -7226,6 +7330,7 @@ static void emit_compound_literal(struct parser *p, type_id *t, struct token ope
 		u32 g = new_global(p, keep_name(p, name, (u32)len), (u32)len, *t, open.offset, end - open.offset);
 		struct global *gl = &p->globals[g];
 		gl->is_static = gl->defined = gl->initialized = true;
+		sync_symbol(p, g);
 		if (*ok)
 			emit_static_init(p, g, &l);
 		init_release(p, &l);
@@ -7323,7 +7428,7 @@ static void declare_static_object(struct parser *p, struct declspec *ds, struct 
 		u32 g = new_global(p, name, length, d->type, d->name.offset, d->name.length);
 		p->globals[g].is_static = internal;
 		p->globals[g].is_thread_local = ds->is_thread_local;
-		p->symbols[g].is_thread_local = ds->is_thread_local;
+		sync_symbol(p, (u32)g);
 		struct entity *e = &p->ents[idx];
 		e->in_memory = true;
 		e->global = (i32)g;

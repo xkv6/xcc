@@ -52,8 +52,8 @@ static void classify(struct types *ts, type_id id)
 		t->ir = (struct ctype) { IRT_INT, (u8)(size * 8) };
 	} else if (k >= TY_FLOAT && k <= TY_LDOUBLE) {
 		t->cls = TC_FLOAT;
-		/* long double is computed as double (64-bit); its size and alignment follow the ABI. */
-		t->ir = (struct ctype) { IRT_FLOAT, k == TY_FLOAT ? 32 : 64 };
+		/* long double: x87 extended precision (80 bits, 16 bytes in memory) */
+		t->ir = (struct ctype) { IRT_FLOAT, k == TY_FLOAT ? 32 : k == TY_DOUBLE ? 64 : 80 };
 	}
 	/* Every integer type of rank below int fits in int in LP64. */
 	t->promoted = (k >= TY_BOOL && k <= TY_USHORT) ? TY_INT : t->kind == TY_ENUM ? t->base : t->unqual;

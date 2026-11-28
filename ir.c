@@ -1,5 +1,7 @@
 #include <inttypes.h>
 #include <stdlib.h>
+#include <float.h>
+#include <math.h>
 #include <string.h>
 #include "ir.h"
 #include "mem.h"
@@ -114,6 +116,10 @@ void ir_init(struct ir *ir)
 	ir->epoch = 0;
 	ir->work = NULL;
 	ir->workcap = 0;
+	ir->sigs = NULL;
+	ir->args = NULL;
+	ir->fields = NULL;
+	ir->capsigs = ir->capargs = ir->capfields = 0;
 	ir_reset(ir);
 }
 
@@ -132,6 +138,7 @@ void ir_reset(struct ir *ir)
 	ir->idealizing = IR_NONE;
 	ir->nslots = 0;
 	ir->is_variadic = false;
+	ir->nsigs = ir->nargs = ir->nfields = 0;
 }
 
 void ir_free(struct ir *ir)
@@ -143,6 +150,12 @@ void ir_free(struct ir *ir)
 	free(ir->garbage);
 	free(ir->slots);
 	free(ir->marks);
+	free(ir->sigs);
+	free(ir->args);
+	free(ir->fields);
+	ir->sigs = NULL;
+	ir->args = NULL;
+	ir->fields = NULL;
 	free(ir->work);
 	ir->work = NULL;
 	ir->workcap = 0;
@@ -185,6 +198,98 @@ static u64 zext_bits(i64 v, u32 bits)
 	return bits >= 64 ? (u64)v : (u64)v & ((1ull << bits) - 1);
 }
 
+/*
+ * long double (x87 80-bit) constants don't fit the 8-byte payload: a
+ * constant of type f80 holds the index of its value in this table,
+ * interned by bit pattern (so equal values share an index, and value
+ * numbering still works). Index 0 is +0.0, like all-zero bits for the
+ * other types. Shared by all functions (the values are few). Folding uses
+ * the host's long double, which must be the x87 format for now (a
+ * software 80-bit float would lift that).
+ */
+_Static_assert(LDBL_MANT_DIG == 64, "folding long double needs an x87 host long double");
+
+static struct {
+	u8 (*v)[16];       /* 10 bytes of each value, 6 zeros */
+	u32 n, cap;
+	u32 *table;        /* index + 1, by hash */
+	u32 table_cap;
+} f80s;
+
+static u32 f80_hash(const u8 *b)
+{
+	u32 h = 2166136261u;
+	for (u32 i = 0; i < 10; i++)
+		h = (h ^ b[i]) * 16777619u;
+	return h;
+}
+
+static i64 f80_intern(long double d)
+{
+	if (!f80s.n && (d != 0 || signbit(d)))
+		f80_intern(0.0L); /* (index 0 is +0.0) */
+	u8 b[16] = { 0 };
+	memcpy(b, &d, 10);
+	if (f80s.n * 2 >= f80s.table_cap) {
+		u32 cap = f80s.table_cap ? f80s.table_cap * 2 : 64;
+		u32 *t = xcalloc(cap, sizeof(*t));
+		for (u32 i = 0; i < f80s.n; i++) {
+			u32 h = f80_hash(f80s.v[i]) & (cap - 1);
+			while (t[h])
+				h = (h + 1) & (cap - 1);
+			t[h] = i + 1;
+		}
+		free(f80s.table);
+		f80s.table = t;
+		f80s.table_cap = cap;
+	}
+	u32 h = f80_hash(b) & (f80s.table_cap - 1);
+	for (; f80s.table[h]; h = (h + 1) & (f80s.table_cap - 1))
+		if (!memcmp(f80s.v[f80s.table[h] - 1], b, 10))
+			return f80s.table[h] - 1;
+	if (f80s.n == f80s.cap) {
+		f80s.cap = f80s.cap ? f80s.cap * 2 : 32;
+		f80s.v = xrealloc(f80s.v, f80s.cap * sizeof(*f80s.v));
+	}
+	memcpy(f80s.v[f80s.n], b, 16);
+	f80s.table[h] = f80s.n + 1;
+	return f80s.n++;
+}
+
+static long double f80_value(i64 index)
+{
+	if (!f80s.n)
+		f80_intern(0.0L);
+	long double d = 0;
+	memcpy(&d, f80s.v[index], 10);
+	return d;
+}
+
+long double ir_float_value(struct ctype t, i64 v)
+{
+	return t.bits == 80 ? f80_value(v) : (long double)ir_bits_double(v);
+}
+
+i64 ir_float_bits(struct ctype t, long double d)
+{
+	if (t.bits == 80)
+		return f80_intern(d);
+	return t.bits == 32 ? ir_double_bits((double)(float)d) : ir_double_bits((double)d);
+}
+
+void ir_float_bytes(struct ctype t, i64 v, u8 *out)
+{
+	if (t.bits == 80) {
+		f80_value(0);
+		memcpy(out, f80s.v[v], 10);
+	} else if (t.bits == 32) {
+		float f = (float)ir_bits_double(v);
+		memcpy(out, &f, 4);
+	} else {
+		memcpy(out, &v, 8);
+	}
+}
+
 i64 ir_normalize(struct ctype t, i64 v)
 {
 	if (t.kind == IRT_FLOAT)
@@ -194,22 +299,22 @@ i64 ir_normalize(struct ctype t, i64 v)
 	return v;
 }
 
-static i64 float_result(struct ctype to, double d)
+static i64 float_result(struct ctype to, long double d)
 {
-	return ir_normalize(to, ir_double_bits(d));
+	return ir_float_bits(to, d);
 }
 
 /* Is `d` (already truncated toward zero by the conversion) representable? */
-static bool float_fits_int(double d, u32 bits, bool is_signed)
+static bool float_fits_int(long double d, u32 bits, bool is_signed)
 {
 	if (d != d)
 		return false; /* NaN */
-	double limit = 1.0;
+	long double limit = 1.0L;
 	for (u32 i = 0; i < (is_signed ? bits - 1 : bits); i++)
-		limit *= 2.0;
+		limit *= 2.0L;
 	if (is_signed)
-		return d > -limit - 1.0 && d < limit;
-	return d > -1.0 && d < limit;
+		return d > -limit - 1.0L && d < limit;
+	return d > -1.0L && d < limit;
 }
 
 bool ir_fold(enum ir_op op, struct ctype from, struct ctype to, i64 x, i64 y, i64 *out)
@@ -217,8 +322,38 @@ bool ir_fold(enum ir_op op, struct ctype from, struct ctype to, i64 x, i64 y, i6
 	u32 bits = from.bits;
 	u64 ux = (u64)x, uy = (u64)y;
 	double fx = ir_bits_double(x), fy = ir_bits_double(y);
-	bool f32 = from.bits == 32;
+	bool f32 = from.bits == 32, f80 = from.kind == IRT_FLOAT && from.bits == 80;
+	long double lx = 0, ly = 0;
 	i64 r;
+
+	if (f80) {
+		/* (op is a float operation, comparison or conversion: y is f80 too, or unused) */
+		lx = f80_value(x);
+		ly = op == NODE_FPTOSI || op == NODE_FPTOUI || op == NODE_FPTRUNC || op == NODE_FNEG ? 0 : f80_value(y);
+		switch (op) {
+		case NODE_FADD: *out = f80_intern(lx + ly); return true;
+		case NODE_FSUB: *out = f80_intern(lx - ly); return true;
+		case NODE_FMUL: *out = f80_intern(lx * ly); return true;
+		case NODE_FDIV: *out = f80_intern(lx / ly); return true;
+		case NODE_FNEG: *out = f80_intern(-lx); return true;
+		case NODE_FEQ: *out = lx == ly; return true;
+		case NODE_FNE: *out = lx != ly; return true;
+		case NODE_FLT: *out = lx < ly; return true;
+		case NODE_FLE: *out = lx <= ly; return true;
+		case NODE_FPTOSI:
+			if (!float_fits_int(lx, to.bits, true))
+				return false;
+			*out = ir_normalize(to, (i64)lx);
+			return true;
+		case NODE_FPTOUI:
+			if (!float_fits_int(lx, to.bits, false))
+				return false;
+			*out = ir_normalize(to, (i64)(u64)lx);
+			return true;
+		case NODE_FPTRUNC: *out = float_result(to, to.bits == 32 ? (long double)(float)lx : (long double)(double)lx); return true;
+		default: return false;
+		}
+	}
 
 	switch (op) {
 	case NODE_ADD: r = (i64)(ux + uy); break;
@@ -276,10 +411,11 @@ bool ir_fold(enum ir_op op, struct ctype from, struct ctype to, i64 x, i64 y, i6
 	case NODE_SEXT: r = x; break; /* constants are stored sign-extended */
 	case NODE_ZEXT: r = (i64)zext_bits(x, bits); break;
 	case NODE_SITOFP:
-		*out = float_result(to, to.bits == 32 ? (double)(float)x : (double)x);
+		*out = float_result(to, to.bits == 32 ? (long double)(float)x : to.bits == 64 ? (long double)(double)x : (long double)x);
 		return true;
 	case NODE_UITOFP:
-		*out = float_result(to, to.bits == 32 ? (double)(float)zext_bits(x, bits) : (double)zext_bits(x, bits));
+		*out = float_result(to, to.bits == 32 ? (long double)(float)zext_bits(x, bits)
+				  : to.bits == 64 ? (long double)(double)zext_bits(x, bits) : (long double)zext_bits(x, bits));
 		return true;
 	case NODE_FPTOSI:
 		if (!float_fits_int(fx, to.bits, true))
@@ -291,7 +427,7 @@ bool ir_fold(enum ir_op op, struct ctype from, struct ctype to, i64 x, i64 y, i6
 			return false;
 		r = (i64)(u64)fx;
 		break;
-	case NODE_FPEXT: *out = x; return true;
+	case NODE_FPEXT: *out = to.bits == 80 ? f80_intern(fx) : x; return true;
 	case NODE_FPTRUNC: *out = float_result(to, fx); return true;
 	default:
 		return false;
@@ -653,10 +789,23 @@ static ir_ref collect(struct ir *ir, u32 mark, ir_ref result)
 }
 
 /* Find or create a value node with inputs `a` (and `b` if nin == 2). */
+/*
+ * Integer division by a value that may be zero can trap: two of them are
+ * not merged (value numbering would let code motion run one on a path
+ * where neither was).
+ */
+static bool may_trap(const struct ir *ir, enum ir_op op, ir_ref b)
+{
+	if (op != NODE_SDIV && op != NODE_UDIV && op != NODE_SMOD && op != NODE_UMOD)
+		return false;
+	return !(ir->nodes[b].op == NODE_CONST && ir->nodes[b].u.value != 0);
+}
+
 static ir_ref value_node(struct ir *ir, enum ir_op op, u16 nin, ir_ref a, ir_ref b, struct ctype type)
 {
 	u64 payload = (u64)a | ((u64)b << 32);
-	ir_ref r = gvn_lookup(ir, op, type, payload);
+	bool shared = !may_trap(ir, op, b);
+	ir_ref r = shared ? gvn_lookup(ir, op, type, payload) : IR_NONE;
 	if (r)
 		return r;
 
@@ -665,7 +814,8 @@ static ir_ref value_node(struct ir *ir, enum ir_op op, u16 nin, ir_ref a, ir_ref
 	if (r) {
 		const struct ir_node *n = &ir->nodes[r];
 		if (n->op == op && ctype_eq(n->type, type) && node_payload(n) == payload) {
-			gvn_insert(ir, r);
+			if (shared)
+				gvn_insert(ir, r);
 			return r;
 		}
 	}
@@ -674,7 +824,8 @@ static ir_ref value_node(struct ir *ir, enum ir_op op, u16 nin, ir_ref a, ir_ref
 	set_input(ir, r, 0, a);
 	if (nin > 1)
 		set_input(ir, r, 1, b);
-	gvn_insert(ir, r);
+	if (shared)
+		gvn_insert(ir, r);
 	return r;
 }
 
@@ -704,7 +855,7 @@ static bool is_const_value(const struct ir *ir, ir_ref r, i64 v)
 
 static bool is_const_double(const struct ir *ir, ir_ref r, double d)
 {
-	return ir_is_const(ir, r) && ir->nodes[r].type.kind == IRT_FLOAT && ir_bits_double(const_value(ir, r)) == d;
+	return ir_is_const(ir, r) && ir->nodes[r].type.kind == IRT_FLOAT && ir_float_value(ir->nodes[r].type, const_value(ir, r)) == d;
 }
 
 ir_ref ir_start(struct ir *ir)
@@ -1193,6 +1344,29 @@ static u32 access_size(struct ctype t)
 	return t.bits / 8;
 }
 
+bool ir_may_clobber(const struct ir *ir, ir_ref producer, ir_ref addr, u32 size)
+{
+	const struct ir_node *m = &ir->nodes[producer];
+	switch (m->op) {
+	case NODE_STORE:
+		return !(m->flags & IRF_VOLATILE) ? may_alias(ir, addr, size, ir_in(ir, producer, 2),
+							     access_size(ir_type(ir, ir_in(ir, producer, 3)))) : true;
+	case NODE_COPY:
+		return may_alias(ir, addr, size, ir_in(ir, producer, 2), (u32)const_value(ir, ir_in(ir, producer, 4)));
+	case NODE_CLEAR:
+		return may_alias(ir, addr, size, ir_in(ir, producer, 2), (u32)const_value(ir, ir_in(ir, producer, 3)));
+	case NODE_CALL:
+		return !is_private(ir, decompose(ir, addr).base);
+	case NODE_VLOAD:
+	case NODE_ALLOCA:
+	case NODE_STACKSAVE:
+	case NODE_STACKRESTORE:
+		return false;
+	default:
+		return true;
+	}
+}
+
 ir_ref ir_load(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, struct ctype t)
 {
 	u32 size = access_size(t);
@@ -1270,16 +1444,60 @@ ir_ref ir_clear(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref dst, u32 size)
 	return ext_node(ir, NODE_CLEAR, IR_MEM, 4, ins);
 }
 
-ir_ref ir_call(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref callee, u32 nargs, const ir_ref *args)
+ir_ref ir_call(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref callee, u32 sig, u32 nargs, const ir_ref *args)
 {
+	ir_keep(ir, callee);
+	ir_ref s = ir_const(ir, IR_I32, sig);
+	ir_unkeep(ir, callee);
 	ir_ref r = node_new(ir, NODE_CALL, 0, type_tuple);
-	ext_alloc(ir, r, 3 + nargs);
+	ext_alloc(ir, r, 4 + nargs);
 	add_input(ir, r, ctrl);
 	add_input(ir, r, mem);
 	add_input(ir, r, callee);
+	add_input(ir, r, s);
 	for (u32 i = 0; i < nargs; i++)
 		add_input(ir, r, args[i]);
 	return r;
+}
+
+#define GROW(arr, n, cap) do { \
+		if ((n) == (cap)) { \
+			(cap) = (cap) ? (cap) * 2 : 16; \
+			(arr) = xrealloc((arr), (cap) * sizeof(*(arr))); \
+		} \
+	} while (0)
+
+u32 ir_add_field(struct ir *ir, u32 offset, struct ctype type)
+{
+	GROW(ir->fields, ir->nfields, ir->capfields);
+	ir->fields[ir->nfields] = (struct ir_field) { offset, type };
+	return ir->nfields++;
+}
+
+u32 ir_add_arg(struct ir *ir, struct ir_arg arg)
+{
+	GROW(ir->args, ir->nargs, ir->capargs);
+	ir->args[ir->nargs] = arg;
+	return ir->nargs++;
+}
+
+u32 ir_add_sig(struct ir *ir, struct ir_sig sig)
+{
+	GROW(ir->sigs, ir->nsigs, ir->capsigs);
+	ir->sigs[ir->nsigs] = sig;
+	return ir->nsigs++;
+}
+
+ir_ref ir_va_arg_aggregate(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref ap, ir_ref dst, u32 arg)
+{
+	ir_keep(ir, ap);
+	ir_keep(ir, dst);
+	ir_ref desc = ir_const(ir, IR_I32, (i64)(IR_VAARG_AGGREGATE | arg));
+	ir_unkeep(ir, dst);
+	ir_unkeep(ir, ap);
+	ir_ref ins[5] = { ctrl, mem, ap, desc, dst };
+	ir_ref t = ext_node(ir, NODE_VAARG, type_tuple, 5, ins);
+	return ir_proj(ir, t, 0, IR_MEM);
 }
 
 ir_ref ir_va_start(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref ap, u32 named)
@@ -1711,8 +1929,12 @@ void ir_remove_dead(struct ir *ir)
 		const struct ir_node *n = &ir->nodes[r];
 		if (n->op == NODE_DEAD)
 			continue;
-		bool root = is_control(ir, r) || n->op == NODE_STORE || n->op == NODE_COPY || n->op == NODE_CLEAR
-			    || n->op == NODE_VASTART || n->op == NODE_STACKRESTORE;
+		bool effect = n->op == NODE_STORE || n->op == NODE_COPY || n->op == NODE_CLEAR || n->op == NODE_VASTART
+			      || n->op == NODE_STACKRESTORE;
+		/* (an effect in unreachable code: its control was deleted) */
+		if (effect && (!ir_in(ir, r, 0) || ir->nodes[ir_in(ir, r, 0)].op == NODE_DEAD))
+			continue;
+		bool root = is_control(ir, r) || effect;
 		for (u32 k = 0; !root && k < n->nout; k++)
 			root = ir->uses[n->outoff + k] == IR_NONE; /* pinned */
 		if (root) {
@@ -2054,7 +2276,10 @@ void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
 			w_lit(&w, " [shape=rect style=rounded label=\"#");
 			if (n->type.kind == IRT_FLOAT) {
 				char fbuf[40];
-				snprintf(fbuf, sizeof(fbuf), "%.17g", ir_bits_double(n->u.value));
+				if (n->type.bits == 80)
+					snprintf(fbuf, sizeof(fbuf), "%.21Lg", ir_float_value(n->type, n->u.value));
+				else
+					snprintf(fbuf, sizeof(fbuf), "%.17g", ir_bits_double(n->u.value));
 				w_str(&w, fbuf);
 			} else {
 				w_i64(&w, n->u.value);

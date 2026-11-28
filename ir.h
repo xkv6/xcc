@@ -104,10 +104,11 @@ enum ir_op {
 	NODE_STORE,   /* ext: ctrl, mem, addr, value -> mem */
 	NODE_COPY,    /* ext: ctrl, mem, dst, src, size (a constant) -> mem */
 	NODE_CLEAR,   /* ext: ctrl, mem, dst, size (a constant) -> mem: zero bytes */
-	NODE_CALL,    /* ext: ctrl, mem, callee, args... -> tuple (0: ctrl, 1: mem, 2: result) */
+	NODE_CALL,    /* ext: ctrl, mem, callee, sig, args... -> tuple (0: ctrl, 1: mem, 2: result); sig: constant index in ir->sigs */
 	/* variable arguments (the va_list object's layout is the target's business) */
 	NODE_VASTART, /* ext: ctrl, mem, ap, named -> mem: start the variable arguments (after `named` Params) at ap */
-	NODE_VAARG,   /* ext: ctrl, mem, ap, type -> tuple (0: mem, 1: value); type: constant kind << 8 | bits */
+	NODE_VAARG,   /* ext: ctrl, mem, ap, type[, dst] -> tuple (0: mem, 1: value); type: constant kind << 8 | bits,
+	                 or IR_VAARG_AGGREGATE | index in ir->args: the aggregate is copied to dst (no value) */
 	/* dynamic stack allocation (variable length arrays) */
 	NODE_ALLOCA,  /* ext: ctrl, mem, size, align (a constant) -> tuple (0: mem, 1: address) */
 	NODE_STACKSAVE,    /* ext: ctrl, mem -> tuple (0: mem, 1: stack position) */
@@ -129,12 +130,46 @@ struct ir_slot {
 	bool escaped; /* its address may be known outside the direct accesses */
 };
 
-/* Global symbol names, for printing (owned by the front end). */
+/* Global symbols (owned by the front end). */
 struct ir_symbol {
 	const char *name;
 	u32 length;
 	bool is_thread_local; /* its address is per thread */
+	bool is_static;       /* internal linkage */
+	bool is_function;
 };
+
+/*
+ * Calling conventions, described independently of the target: what C
+ * passes and returns. The IR passes aggregates by address (the address of
+ * the caller's copy; a result through a hidden first argument when
+ * `sret`); the target decides how each is really passed, from its size,
+ * alignment and scalar fields (`fields`, listed for aggregates of up to 16
+ * bytes: what register-passing conventions need to classify them).
+ */
+enum { IR_PASS_VOID, IR_PASS_SCALAR, IR_PASS_AGGREGATE };
+
+struct ir_field {
+	u32 offset;
+	struct ctype type;
+};
+
+struct ir_arg {
+	u8 kind;              /* IR_PASS_* */
+	struct ctype type;    /* scalar */
+	u32 size, align;      /* aggregate */
+	u32 fields, nfields;  /* aggregate: its scalar fields, in ir->fields (none if larger than 16 bytes) */
+};
+
+struct ir_sig {
+	struct ir_arg ret;
+	u32 params, nparams;  /* in ir->args: the declared parameters, or a call's arguments */
+	u32 nfixed;           /* variadic: how many come before the `...` */
+	bool variadic;
+	bool sret;            /* the first IR Param/argument is the address for the aggregate result */
+};
+
+#define IR_VAARG_AGGREGATE 0x40000000u
 
 struct ir_node {
 	u8 op; /* enum ir_op */
@@ -179,6 +214,13 @@ struct ir {
 	struct ir_slot *slots;
 	u32 nslots, slotcap;
 	bool is_variadic; /* the function takes variable arguments (after its Params) */
+	/* Signatures: ir->sigs[0] is the function's own; calls refer to theirs. */
+	struct ir_sig *sigs;
+	u32 nsigs, capsigs;
+	struct ir_arg *args;
+	u32 nargs, capargs;
+	struct ir_field *fields;
+	u32 nfields, capfields;
 	/* Global symbols (functions, variables, string literals) by index. */
 	const struct ir_symbol *symbols;
 	u32 *marks;       /* per-node scratch marks: marks[r] == epoch (ir_escape, the passes) */
@@ -230,6 +272,11 @@ static inline struct ctype ir_type(const struct ir *ir, ir_ref r)
 i64 ir_normalize(struct ctype t, i64 v);
 i64 ir_double_bits(double d);
 double ir_bits_double(i64 bits);
+/* Float constants of any width (f80: an index into the long double table). */
+long double ir_float_value(struct ctype t, i64 v);
+i64 ir_float_bits(struct ctype t, long double d);
+/* The value's bytes in memory (4, 8 or 10). */
+void ir_float_bytes(struct ctype t, i64 v, u8 *out);
 
 /*
  * Constant folding of `x op y` (y ignored for unary ops and
@@ -265,8 +312,14 @@ ir_ref ir_load_volatile(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, str
 ir_ref ir_store(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, ir_ref value, bool is_volatile);
 ir_ref ir_copy(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref dst, ir_ref src, u32 size);
 ir_ref ir_clear(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref dst, u32 size);
-/* A call: returns the Call tuple (Proj 0: control, 1: memory, 2: result). */
-ir_ref ir_call(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref callee, u32 nargs, const ir_ref *args);
+/* A call with signature `sig` (from ir_add_sig): returns the Call tuple (Proj 0: control, 1: memory, 2: result). */
+ir_ref ir_call(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref callee, u32 sig, u32 nargs, const ir_ref *args);
+/* Signatures: add the fields and arguments first (ir_add_field/ir_add_arg return their index). */
+u32 ir_add_field(struct ir *ir, u32 offset, struct ctype type);
+u32 ir_add_arg(struct ir *ir, struct ir_arg arg);
+u32 ir_add_sig(struct ir *ir, struct ir_sig sig);
+/* va_arg of an aggregate (`arg` in ir->args): copied to `dst`; returns the new memory state. */
+ir_ref ir_va_arg_aggregate(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref ap, ir_ref dst, u32 arg);
 /* va_start: the variable arguments follow the `named` Params; returns the new memory state. */
 ir_ref ir_va_start(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref ap, u32 named);
 /* va_arg of type `t`: returns the VaArg tuple (Proj 0: memory, Proj 1: value). */
@@ -279,6 +332,8 @@ ir_ref ir_stack_save(struct ir *ir, ir_ref ctrl, ir_ref mem);
 ir_ref ir_stack_restore(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref position);
 /* The address `addr` (and anything it is derived from) becomes visible to unknown code. */
 void ir_escape(struct ir *ir, ir_ref addr);
+/* May the memory operation `producer` (Store, Copy, Call...) write the `size` bytes at `addr`? */
+bool ir_may_clobber(const struct ir *ir, ir_ref producer, ir_ref addr, u32 size);
 /* The stack object `addr` is based on, or -1. */
 i32 ir_slot_of(const struct ir *ir, ir_ref addr);
 /* Late memory optimizations (dead stores), run once the function is complete. */

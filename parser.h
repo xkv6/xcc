@@ -18,7 +18,7 @@ struct options {
  * is only valid during the call: its memory is reused for the next
  * function.
  */
-typedef void (*function_callback)(void *ctx, const struct ir *ir, const char *name, u32 name_length);
+typedef void (*function_callback)(void *ctx, const struct ir *ir, const char *name, u32 name_length, bool is_static);
 
 /* A pointer stored in initialized static data: `symbol + addend` at `offset`. */
 struct global_reloc {

@@ -17,6 +17,7 @@ f0_8 [shape=rect style=filled fillcolor=lightblue label="Call"]
 f0_8 -> f0_1 [color=red]
 f0_8 -> f0_3 [color=blue]
 f0_8 -> f0_7
+f0_8 -> f0_5
 f0_9 [shape=rect style=rounded label="Proj 0"]
 f0_9 -> f0_8 [color=red]
 f0_10 [shape=rect style=rounded label="Proj 1:mem"]

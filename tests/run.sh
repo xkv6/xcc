@@ -1,7 +1,9 @@
 #!/bin/sh
 # End-to-end tests: compile each tests/cases/*.c with ./xcc and compare
 # stdout + stderr (colors stripped) + exit status with the .expected file.
-# A first line `// xcc-flags: ...` passes options to xcc.
+# A first line `// xcc-flags: ...` passes options to xcc. A case with a
+# line `// xcc-run` is compiled to a program and run instead: its output
+# and exit status are compared (code generation tests).
 #
 #   tests/run.sh            run all cases
 #   tests/run.sh --update   regenerate .expected files (review the diff!)
@@ -17,7 +19,13 @@ for src in tests/cases/*.c; do
 	expected="${src%.c}.expected"
 	# Optional options on the first line: // xcc-flags: -Wall -Wextra
 	flags=$(sed -n '1s|^// xcc-flags: *||p' "$src")
-	actual=$("$XCC" $flags "$src" 2>&1; echo "exit: $?")
+	if grep -q '^// xcc-run' "$src"; then
+		exe=$(mktemp "${TMPDIR:-/tmp}/xcc-run.XXXXXX")
+		actual=$("$XCC" $flags "$src" -o "$exe" 2>&1 && "$exe" 2>&1; echo "exit: $?")
+		rm -f "$exe"
+	else
+		actual=$("$XCC" --dot $flags "$src" 2>&1; echo "exit: $?")
+	fi
 	actual=$(printf '%s\n' "$actual" | sed 's/\x1b\[[0-9;]*m//g')
 
 	if [ $update -eq 1 ]; then

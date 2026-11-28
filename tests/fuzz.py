@@ -1139,7 +1139,7 @@ class Graph:
                 ins = self.inputs[cur]
                 cmem = self.value(ins[1], args, phis, memo)
                 callee = self.prog.names[self.value(ins[2], args, phis, memo) & ((1 << 64) - 1)]
-                cargs = [self.value(i, args, phis, memo) for i in ins[3:]]
+                cargs = [self.value(i, args, phis, memo) for i in ins[4:]]  # ins[3] is the signature
                 rv, rmem = self.prog.call(callee, cargs, cmem)
                 self.calls[cur] = {1: rmem, 2: rv}
                 memo = {}
@@ -1164,8 +1164,10 @@ class Graph:
 # ---------------------------------------------------------------- driver
 
 def main():
-    total = int(sys.argv[1]) if len(sys.argv) > 1 else 200
-    seed = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(2**32)
+    native = '--native' in sys.argv
+    argv = [a for a in sys.argv if a != '--native']
+    total = int(argv[1]) if len(argv) > 1 else 200
+    seed = int(argv[2]) if len(argv) > 2 else random.randrange(2**32)
     rng = random.Random(seed)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     xcc = os.environ.get('XCC', os.path.join(root, 'xcc'))
@@ -1228,7 +1230,53 @@ def main():
             subprocess.run([cc, '-w', '-O0', harness_c, '-o', exe], check=True)
             oracle = subprocess.run([exe], check=True, capture_output=True, text=True).stdout
 
-            out = subprocess.run([xcc, '-w', funcs_c], capture_output=True, text=True)
+            if native:
+                # xcc's machine code: the functions as an object file, linked with the same harness.
+                obj = os.path.join(tmp, 'funcs.o')
+                out = subprocess.run([xcc, '-w', '-c', funcs_c, '-o', obj], capture_output=True, text=True)
+                if out.returncode != 0:
+                    keep = os.path.join(os.getcwd(), 'fuzz-failure.c')
+                    with open(keep, 'w') as f:
+                        f.write('\n'.join(src))
+                    print('xcc failed with status %d (seed %d), input saved as %s:\n%s'
+                          % (out.returncode, seed, keep, out.stderr[:3000]))
+                    return 1
+                hn = [STRUCT_DECL, '#include <stdio.h>']
+                hn += ['extern %s %s;' % (t, name) for name, t, v in gvars]
+                hn += ['%s f%d(int a, int b);' % (ret, i) for i, (body, result, ret) in enumerate(funcs)]
+                rest = harness[2:]
+                k = rest.index('int main(void)')
+                rest = rest[:k + 2] + ['\tsetvbuf(stdout, NULL, _IONBF, 0); /* a crash keeps what was printed */'] + rest[k + 2:]
+                hn += rest
+                hn_c = os.path.join(tmp, 'native.c')
+                with open(hn_c, 'w') as f:
+                    f.write('\n'.join(hn))
+                nexe = os.path.join(tmp, 'native')
+                subprocess.run([cc, '-w', hn_c, obj, '-o', nexe], check=True)
+                try:
+                    got = subprocess.run([nexe], capture_output=True, text=True, timeout=20)
+                    got_out = got.stdout  # (even after a crash: the output is unbuffered)
+                except subprocess.TimeoutExpired:
+                    got_out = None
+                olines = oracle.splitlines()
+                glines = got_out.splitlines() if got_out is not None else []
+                for k, line in enumerate(olines):
+                    compared += 1
+                    if k < len(glines) and glines[k] == line:
+                        continue
+                    i, a, b, expect = map(int, line.split())
+                    text = '\n'.join(src)
+                    start = text.index('f%d(int a, int b)\n' % i)
+                    start = text.rindex('\n', 0, start) + 1 if '\n' in text[:start] else 0
+                    for name in ('funcs.c', 'native.c'):
+                        with open(os.path.join(os.getcwd(), 'fuzz-' + name), 'w') as f:
+                            f.write(open(os.path.join(tmp, name)).read())
+                    print('MISMATCH (seed %d, native): f%d(%d, %d): gcc %d, xcc %s' % (seed, i, a, b, expect,
+                          glines[k].split()[-1] if k < len(glines) else 'crashed (status %s)' % got.returncode))
+                    print(text[start:text.index('\n}\n', start) + 2])
+                    return 1
+                continue
+            out = subprocess.run([xcc, '--dot', '-w', funcs_c], capture_output=True, text=True)
             if out.returncode != 0:
                 keep = os.path.join(os.getcwd(), 'fuzz-failure.c')
                 with open(keep, 'w') as f:

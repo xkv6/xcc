@@ -22,18 +22,27 @@ Current pipeline:
    callback as soon as it is complete, then the IR memory is reused
    (`ir_reset`) for the next one.
 3. **IR** (`ir.c`): Sea of Nodes graph; `ir_dump_dot()` prints it as Graphviz.
-4. **Driver** (`xcc.c`): `xcc [-I dir] [-D name[=v]] [-U name] [-nostdinc]
-   [-E] [--pp-deps] [-Wall] [-Wextra] [-Werror] [-w] file.c...` (default
-   `test.c`); several files are compiled in one process (sharing the
-   preprocessor's file cache); prints one dot `digraph` with a
-   `subgraph cluster_N` per function on stdout. `-E` prints the
-   preprocessed text, `--pp-deps` what each inclusion depended on.
-   Diagnostics go to stderr; exit status 1 on errors.
+4. **Code generation** (`cg.c`, target-independent; `x86.c`, the x86-64
+   System V target): CFG, global code motion, instruction selection,
+   SSA register allocation, encoding straight into an ELF relocatable
+   object (`elf.c`). No assembler, no assembly output. See "Code
+   generation" below.
+5. **Driver** (`xcc.c`): `xcc [-o out] [-c] [--dot] [--mir] [-I dir]
+   [-D name[=v]] [-U name] [-nostdinc] [-E] [--pp-deps] [-Wall] [-Wextra]
+   [-Werror] [-w] [-l lib] [-L dir] file.c... [file.o...]` (default
+   `test.c`). Compiles to objects and links with the system's `cc`
+   (`-c`: objects only; temporary objects go to `$TMPDIR`); several files
+   are compiled in one process (sharing the preprocessor's file cache).
+   `--dot` prints one dot `digraph` with a `subgraph cluster_N` per
+   function instead (what the golden tests compare), `--mir` the machine
+   code before and after register allocation, `-E` the preprocessed text,
+   `--pp-deps` what each inclusion depended on. `-O*`, `-g`, `-std=` are
+   accepted and ignored. Diagnostics go to stderr; exit status 1 on errors.
 
-Supported language (no code generation yet):
+Supported language:
 - **Types**: all arithmetic types (`_Bool`, `char`/`signed`/`unsigned char`,
   `short`, `int`, `long`, `long long` signed and unsigned, `float`, `double`,
-  `long double` computed as double), `enum` (tags, constants, GCC-style
+  `long double` as x87 80-bit extended precision), `enum` (tags, constants, GCC-style
   underlying type), `typedef`, qualifiers (`const` is enforced), casts,
   `sizeof`/`_Alignof`, integer promotions and the usual arithmetic
   conversions, integer/floating/character literals with C typing rules,
@@ -66,8 +75,9 @@ Supported language (no code generation yet):
   `#line`, `#error`/`#warning`, `#pragma once`, `_Pragma`, predefined
   macros for x86-64 Linux). `__GNUC__` is *not* defined, so glibc's headers
   use their standard C paths; they compile.
-- Not yet: `_Atomic`, `_Complex`, `_BitInt`, `va_arg` of a struct type,
-  `#pragma pack` (other pragmas are ignored), code generation.
+- Not yet: `_Atomic`, `_Complex`, `_BitInt`, `#pragma pack` (other
+  pragmas are ignored), debug information, targets other than x86-64
+  Linux.
 
 ## Layout
 
@@ -82,24 +92,30 @@ Supported language (no code generation yet):
 | `include/` | xcc's own headers (`stddef.h`, `stdarg.h`, `stdbool.h`, `stdalign.h`, `stdnoreturn.h`, `iso646.h`, `float.h`), searched before the system's; `stddef.h`/`stdarg.h` honor glibc's `__need_*` protocol. |
 | `symbol.h` / `symbol.c` | Identifier interning: name → dense u32 symbol id (FNV-1a + open addressing); names point into the source, nothing is copied. |
 | `ir.h` / `ir.c` | Node/type definitions, constructors (`ir_start`, `ir_param`, `ir_const`, `ir_unary`, `ir_binary`, `ir_return`), `ir_fold`, algebraic simplification, global value numbering, `ir_kill_if_unused`, `ir_keep`/`ir_unkeep`, `ir_dump_dot`. |
+| `cg.h` / `cg.c` | Target-independent code generation: machine IR (`struct minst`/`mop`, virtual registers), `struct target`, CFG, dominators, loops, scheduling, liveness, register allocation, out-of-SSA. |
+| `x86.c` | The x86-64 System V target: ABI classification, instruction selection, x87 long double, va_list, encoder, frame/prologue/epilogue. |
+| `obj.h` / `elf.c` | Object being built (sections, symbols, relocations; format-independent) and the ELF64 relocatable writer. |
 | `mem.h` / `mem.c` | `xmalloc`/`xrealloc`/`xcalloc` (abort on OOM) and an arena allocator with `arena_snapshot`/`arena_restore`. |
 | `utils.h` | Fixed-width typedefs (`u8`..`u64`, `i8`..`i64`, `usize`, `f32`, `f64`), `<stdbool.h>`, `struct string`. |
 | `stb_ds.h` | Vendored third-party library; **currently unused** by the build. Do not edit. |
 | `test.c` | Default input program (not a test suite). |
 | `tests/ir_test.c` | IR unit tests + differential fuzzer (random expression trees: optimized graph vs. direct evaluation, plus leak check). |
-| `tests/run.sh`, `tests/cases/` | End-to-end golden tests: each `*.c` is compiled and stdout+stderr+exit status compared with `*.expected`. |
+| `tests/run.sh`, `tests/cases/` | End-to-end golden tests: each `*.c` is compiled (`--dot`) and stdout+stderr+exit status compared with `*.expected`. Cases with a `// xcc-run` line (`run_*.c`) are compiled to a program and run instead: its output is compared (code generation). |
+| `tests/abi.py` | Calling-convention test: random signatures (every scalar, long double, structs/unions of all class mixes, sret, stack and variadic arguments incl. structs), callee and caller compiled by different compilers, both ways; output must match GCC's. |
 | `tests/fuzz.py` (gotos) | Also generates forward gotos out of blocks (`gblock`), backward gotos bounded by a counter (`gloop`) and Duff's devices; the reference evaluator implements them with exceptions. The interpreter also runs `VaStart`/`VaArg` and `Alloca`. |
 | `tests/fuzz.py` (memory) | The generator also emits local arrays (indices kept in bounds), pointers to locals, struct locals and copies, globals (reset by the harness before each call) and calls to earlier functions; the interpreter models memory as persistent states, stack frames per call and static data read back from the dot output. |
-| `tests/fuzz.py` | Differential fuzzer vs. the system C compiler (`make fuzz`): random functions with all integer types and double, casts, every operator, if/loops/switch/break/continue; GCC runs them, the xcc graph is executed by an interpreter in the script (control flow, Phis), results must match. A reference evaluator skips argument sets with C undefined behaviour. |
+| `tests/fuzz.py` | Differential fuzzer vs. the system C compiler (`make fuzz`): random functions with all integer types and double, casts, every operator, if/loops/switch/break/continue; GCC runs them, the xcc graph is executed by an interpreter in the script (control flow, Phis), results must match. A reference evaluator skips argument sets with C undefined behaviour. `--native` compiles the same functions with `xcc -c` and runs them instead of interpreting the graph (code generation); on a mismatch `fuzz-funcs.c`/`fuzz-native.c` are kept. |
 | `Makefile`, `config.mk` | Build. Compiler and flags live in `config.mk`. |
 
 ## Build and run
 
 ```sh
 make                  # builds ./xcc with -std=c11 -Wall -Wextra -pedantic -O2
-./xcc [file.c]        # default input: ./test.c
-./xcc | dot -Tpdf -o test.pdf
-make graph            # renders and opens in zathura (interactive; avoid in automation)
+./xcc file.c -o prog  # compile and link (default input: ./test.c, output a.out)
+./xcc -c file.c       # file.o
+./xcc --dot file.c | dot -Tpdf -o test.pdf
+./xcc --mir -c file.c # machine code before/after register allocation (stderr)
+make graph            # renders test.c and opens in zathura (interactive; avoid in automation)
 make clean
 ```
 
@@ -109,8 +125,10 @@ make clean
 - **Run `make check` after every change.** It runs `tests/ir_test` (unit
   tests + fuzzer) and `tests/run.sh` (golden tests). For front-end or
   optimizer changes also run `make fuzz` (needs python3 and `cc`;
-  `FUZZ_N=...` sets the number of functions, `tests/fuzz.py N SEED`
-  reproduces a run). Extend the generator in `tests/fuzz.py` when adding
+  graph fuzzer, native fuzzer and `tests/abi.py`; `FUZZ_N=...` sets the
+  number of functions, `tests/fuzz.py [--native] N SEED` and
+  `tests/abi.py N SEED` reproduce a run). Backend changes: `--native` and
+  `abi.py` with several seeds. Extend the generator in `tests/fuzz.py` when adding
   language features.
 - Run it under sanitizers for anything touching memory or the IR:
   `make clean check CFLAGS="-std=c11 -Wall -Wextra -pedantic -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=address,undefined"`
@@ -387,6 +405,70 @@ make clean
   (`skip_derived`, struct bodies), unknown type names declare as `int`, failed
   initializers still declare the variable. Every new diagnostic gets a golden
   case under `tests/cases/diag_*.c`.
+
+## Code generation (read before touching `cg.c`, `x86.c`)
+
+- Per function, right after parsing (`cg_function`, called from the
+  driver's callback): `build_cfg` (blocks from control nodes, reverse
+  post-order, Cooper-Harvey-Kennedy dominators, loop depths), `schedule`
+  (Click's global code motion: pinned nodes stay, floating values go to
+  the latest block under the earliest legal one with the smallest loop
+  depth; memory anti-dependences via `ir_may_clobber`), then the target's
+  `isel` into machine IR, `regalloc`, the target's `emit`. Per-function
+  data is in `g->arena`; the target hooks (`struct target`) are all a new
+  target needs: registers per class, isel, emit, move, swap, jump.
+- A division that may trap (non-constant or zero divisor) is never value-
+  numbered with another (`may_trap` in `ir.c`) nor hoisted by the
+  scheduler, and neither is anything computed from it.
+- Machine IR is SSA on virtual registers (`VREG0`+); physical registers
+  appear only as fixed constraints (`fixedv`: a vreg allowed one
+  register). Calls, returns and entry move values with `MOP_PCOPY`
+  parallel copies to/from fixed vregs. Two-address instructions are
+  `MF_TIED` (`fix_tied` copies a source that is still live).
+- Register allocation (SSA-based, no interference graph): liveness
+  (bitsets, one reused buffer), constraints (forbidden registers from
+  clobbers and live fixed registers, collected per value through time-
+  stamped events, and propagated through tied pairs), `check_pressure`
+  (spill everywhere: cheapest values until every point fits the
+  registers), `assign` (greedy in dominance order with copy hints; a
+  failure spills a value in the way and goes on with the next block,
+  then the round restarts), out of SSA (`lower_moves`: Phis become
+  parallel moves on split critical edges, cycles broken with `swap`).
+- **`cg_vreg()`, `cg_insert()`, `cg_slot()` reallocate their arrays**:
+  never hold a `struct vreg *`/`struct minst *` across them (copy the
+  struct, or re-fetch). The fix_tied use-after-free was this bug.
+- x86 isel folds addresses into operands (`fold_address`: base + index *
+  scale + disp, rip-relative statics, frame slots) and computes which
+  nodes need a register (`compute_value_uses`, a worklist from roots).
+  Pseudo-instructions with internal branches are expanded by the encoder
+  (`X_U2F`, `X_F2U`, `X_VAARG`, `X_VAAGG`, `X_VASTART`, `X_X87`).
+- System V ABI: `classify` implements the eightbyte merge of 3.2.3
+  (INTEGER over X87: a union of `long` and `long double` goes in
+  registers); structs returned in registers are built in the callee's
+  own copy (`sret_slot`); `al` is set for variadic calls; `va_list` is
+  the real `__va_list_tag` (register save area in the prologue).
+- `long double`: IR type f80 (`IRT_FLOAT`, 80 bits). Its constants don't
+  fit the 8-byte payload: they are indices into an interned table in
+  `ir.c` (`ir_float_value`/`ir_float_bits`/`ir_float_bytes`; index 0 is
+  +0.0), folded with the host's long double (an x87 host is required
+  for now, `_Static_assert`ed). In the backend f80 values live in xmm
+  registers as their 16 bytes (moves, spills and Phis treat them like
+  other floats); every operation is one `X_X87` instruction that goes
+  through a scratch slot onto the x87 stack and back, so the x87 stack
+  is empty between instructions (except st0 between `X87_RET` and the
+  return, and between a call and its `X87_POP`, emitted even when the
+  result is unused).
+- Frame: rbp-based, 16-aligned; slots aligned beyond 16 get room to be
+  rounded up and are addressed through a register computed in the entry
+  block (`x->aligned`). TLS is initial-exec (`GOTTPOFF`), global data
+  goes through the GOT (`REX_GOTPCRELX`, relaxed by the linker), calls
+  are `PLT32`.
+- Output must not depend on the host compiler: the parser builds at most
+  one node per statement where order matters (C leaves the evaluation
+  order of call arguments unspecified, so `f(ir_const(...),
+  ir_const(...))` numbers nodes differently under GCC and xcc).
+  Bootstrap check: xcc built by GCC and xcc built by xcc must produce
+  byte-identical objects for xcc's own sources.
 
 ## Code style
 
