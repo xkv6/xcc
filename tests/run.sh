@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end tests: compile each tests/cases/*.c with ./xcc and compare
+# End-to-end tests: compile each tests/cases/*.c (and .xc) with ./xcc and compare
 # stdout + stderr (colors stripped) + exit status with the .expected file.
 # A first line `// xcc-flags: ...` passes options to xcc. A case with a
 # line `// xcc-run` is compiled to a program and run instead: its output
@@ -15,8 +15,8 @@ update=0
 
 pass=0
 fail=0
-for src in tests/cases/*.c; do
-	expected="${src%.c}.expected"
+for src in tests/cases/*.c tests/cases/*.xc; do
+	expected="${src%.*}.expected"
 	# Optional options on the first line: // xcc-flags: -Wall -Wextra
 	flags=$(sed -n '1s|^// xcc-flags: *||p' "$src")
 	if grep -q '^// xcc-run' "$src"; then

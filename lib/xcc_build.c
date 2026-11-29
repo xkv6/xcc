@@ -134,7 +134,8 @@ void xcc_sources(struct xcc_artifact *a, const char *dir)
 	for (struct dirent *e; (e = readdir(d));) {
 		size_t len = strlen(e->d_name);
 		const char *ext = len >= 3 ? e->d_name + len - 2 : "";
-		if (strcmp(ext, ".c") != 0 && strcmp(ext, ".S") != 0 && strcmp(ext, ".s") != 0)
+		if (strcmp(ext, ".c") != 0 && strcmp(ext, ".S") != 0 && strcmp(ext, ".s") != 0
+				&& !(len >= 4 && strcmp(e->d_name + len - 3, ".xc") == 0))
 			continue;
 		if (n == cap) {
 			cap = cap ? 2 * cap : 16;

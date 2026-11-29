@@ -1,0 +1,3 @@
+(4, 6) dot 11 norm2 52 add 1003 axis 1
+area 6 corner (5, 4) calls 3
+exit: 0

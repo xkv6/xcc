@@ -82,6 +82,8 @@ Supported language:
   `#line`, `#error`/`#warning`, `#pragma once`, `_Pragma`, predefined
   macros for x86-64 Linux). `__GNUC__` is *not* defined, so glibc's headers
   use their standard C paths; they compile.
+- **eXtended C** (`.xc` sources, `.xh` module interfaces; `.c`/`.h`
+  stay C11): modules, see "eXtended C" below.
 - Not yet: `_Atomic`, `_Complex`, `_BitInt`, `#pragma pack` (other
   pragmas are ignored), debug information, targets other than x86-64
   Linux.
@@ -557,6 +559,37 @@ make clean
   the caller pins it before releasing the arguments.
 - `sqrt`/`sqrtf` (the library's): `FSqrt` and the call only when the
   result is NaN, so `errno` is still set (`-fno-builtin`).
+
+## eXtended C: modules (read before touching names or `import`)
+
+- `module a::b;` in a file puts its file-scope declarations (functions,
+  objects, typedefs, tags, enumerators) in module `a::b`; C headers it
+  `#include`s stay plain C (`printf` is `printf`). `import a::b [as x];`
+  makes `a::b::name` (or `x::name`) usable; there is no `using`.
+  Unqualified names in a module's file find a local first, then the
+  module's own name, then file scope. Link names are mangled
+  `a__b__name`, so C can call them.
+- Preprocessor (`module_line`): in `.xc`/`.xh` files, an `import` line
+  includes `a/b.xh` (searched like `"a/b.xh"`, once per translation
+  unit, fatal if missing) right after the statement, which stays in the
+  text for the parser; `module a::b;` in a `.xc` includes its own
+  interface (keeping its macros). An imported module's own macros are
+  dropped at its end (`src.saved_macros`); its C headers' macros stay,
+  like their include guards.
+- Lexer: `a::b::c` (blanks allowed around `::`) is one
+  TOKEN_IDENTIFIER spanning the text (`::` is one pp punctuator, as in
+  C23). Parser: `is_qualified`, `qualified_symbol` (first part: the
+  file's alias or a top-level module), `decl_symbol` (what a declaration
+  binds), `lookup_symbol` (with the module fallback); every ordinary and
+  tag name goes through them (members and labels don't). Qualified
+  symbols are (module, name) pairs in the symbol table
+  (`symbols_qualify`, `symbol.module`), no strings are built. A name's
+  module comes from the file its token is in (`file_at`: the line map),
+  per diag file (`file_module`, `file_kind`); `has_modules` keeps plain
+  C on the old path. `global_name`/`link_name` give the object names;
+  functions are emitted by their global's name.
+- Tests: `tests/cases/*.xc` (run.sh runs them too), modules under
+  `tests/cases/modules/`.
 
 ## The build system (read before touching `project.c`)
 

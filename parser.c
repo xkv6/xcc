@@ -224,7 +224,21 @@ struct vla_object {
 	struct token name;
 };
 
+/* eXtended C: `import a::b as x;` in a file. */
+struct alias {
+	u32 file;          /* diag file */
+	u32 name, module;  /* symbols */
+};
+
 struct parser {
+	/* eXtended C modules: per diag file, its module (SYM_NONE) and kind (0: not known yet, 1: C, 2: .xc/.xh) */
+	u32 *file_module;
+	u8 *file_kind;
+	u32 capfiles;
+	struct alias *aliases;
+	u32 naliases;
+	bool has_modules;  /* some file of the translation unit is eXtended C (else no module lookups at all) */
+	u32 at_lo, at_hi, at_file; /* the last offset range file_at found */
 	struct lexer lex;
 	struct token tok;  /* current token, not yet consumed */
 	struct token prev; /* last consumed token */
@@ -700,9 +714,217 @@ static void scope_pop(struct parser *p)
 	p->scope_depth -= 1;
 }
 
+/* ---------------------------------------------------------------- */
+/* eXtended C: modules and qualified names                          */
+/* ---------------------------------------------------------------- */
+
+/* The diag file (inclusion) a preprocessed offset comes from. */
+static u32 file_at(struct parser *p, u32 offset)
+{
+	const struct diag *d = p->d;
+	if (!d->nlines)
+		return 0;
+	if (offset >= p->at_lo && offset < p->at_hi)
+		return p->at_file;
+	u32 lo = 0, hi = d->nlines;
+	while (hi - lo > 1) {
+		u32 mid = (lo + hi) / 2;
+		if (d->lines[mid].offset <= offset)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	p->at_lo = d->lines[lo].offset;
+	p->at_hi = lo + 1 < d->nlines ? d->lines[lo + 1].offset : UINT32_MAX;
+	p->at_file = d->lines[lo].file;
+	return p->at_file;
+}
+
+static void grow_files(struct parser *p, u32 file)
+{
+	if (file < p->capfiles)
+		return;
+	u32 cap = file + 16;
+	p->file_module = xrealloc(p->file_module, cap * sizeof(u32));
+	p->file_kind = xrealloc(p->file_kind, cap);
+	for (u32 i = p->capfiles; i < cap; i++) {
+		p->file_module[i] = SYM_NONE;
+		p->file_kind[i] = 0;
+	}
+	p->capfiles = cap;
+}
+
+/* Is this (diag) file eXtended C? */
+static bool extended_file(struct parser *p, u32 file)
+{
+	grow_files(p, file);
+	if (!p->file_kind[file]) {
+		const char *name = file < p->d->nfiles ? p->d->files[file].name : p->d->filename;
+		usize n = name ? strlen(name) : 0;
+		p->file_kind[file] = n > 3 && name[n - 3] == '.' && name[n - 2] == 'x' && (name[n - 1] == 'c' || name[n - 1] == 'h') ? 2 : 1;
+	}
+	return p->file_kind[file] == 2;
+}
+
+/* The module whose file this offset is in (SYM_NONE: none). */
+static u32 module_at(struct parser *p, u32 offset)
+{
+	if (!p->has_modules)
+		return SYM_NONE;
+	u32 f = file_at(p, offset);
+	return f < p->capfiles ? p->file_module[f] : SYM_NONE;
+}
+
+static bool is_qualified(struct parser *p, struct token t)
+{
+	return t.type == TOKEN_IDENTIFIER && t.length > 2 && memchr(p->lex.source + t.offset, ':', t.length);
+}
+
+/*
+ * `a::b::c`: the first part is an alias of the file (`import a::b as x`)
+ * or a top-level module name; each `::` qualifies the symbol further.
+ * `absolute`: no aliases (module and import statements name modules in full).
+ */
+static u32 qualified_symbol(struct parser *p, struct token t, bool absolute)
+{
+	const char *s = p->lex.source;
+	u32 end = t.offset + t.length, at = t.offset, sym = SYM_NONE;
+	u32 file = file_at(p, t.offset);
+	if (!extended_file(p, file)) {
+		error_tok(p, t, "qualified names are eXtended C (only in .xc and .xh files)");
+	}
+	bool first = true;
+	while (at < end) {
+		u32 b = at;
+		while (at < end && s[at] != ':' && s[at] != ' ' && s[at] != '\t')
+			at++;
+		u32 part = symbols_intern(&p->syms, b, at - b);
+		if (first) {
+			sym = part;
+			for (u32 i = 0; !absolute && i < p->naliases; i++)
+				if (p->aliases[i].file == file && p->aliases[i].name == part)
+					sym = p->aliases[i].module;
+		} else {
+			sym = symbols_qualify(&p->syms, sym, part, true);
+		}
+		first = false;
+		while (at < end && (s[at] == ':' || s[at] == ' ' || s[at] == '\t'))
+			at++;
+	}
+	return sym;
+}
+
+/* The symbol a declaration of `name` in the current scope binds (file scope of a module's file: module::name). */
+static u32 decl_symbol(struct parser *p, struct token name)
+{
+	if (is_qualified(p, name))
+		return qualified_symbol(p, name, false);
+	u32 sym = symbols_intern(&p->syms, name.offset, name.length);
+	if (p->scope_depth == 0) {
+		u32 m = module_at(p, name.offset);
+		if (m != SYM_NONE)
+			sym = symbols_qualify(&p->syms, m, sym, true);
+	}
+	return sym;
+}
+
+/*
+ * The symbol to look `name` up by: a local binding first, then the
+ * module of the file the name is in (module::name), then file scope.
+ */
+static u32 lookup_symbol(struct parser *p, struct token name, bool tag)
+{
+	if (is_qualified(p, name))
+		return qualified_symbol(p, name, false);
+	u32 sym = symbols_intern(&p->syms, name.offset, name.length);
+	if (!p->has_modules)
+		return sym;
+	i32 b = tag ? p->syms.syms[sym].tag : p->syms.syms[sym].binding;
+	if (b >= 0 && (tag ? p->tags[b].depth : p->ents[b].depth) > 0)
+		return sym;
+	u32 m = module_at(p, name.offset);
+	if (m == SYM_NONE)
+		return sym;
+	u32 q = symbols_qualify(&p->syms, m, sym, false);
+	if (q != SYM_NONE && (tag ? p->syms.syms[q].tag : p->syms.syms[q].binding) >= 0)
+		return q;
+	return sym;
+}
+
+/* The link name of a symbol: `a__b__name` for `a::b::name` (in `buf`; its length). */
+static u32 link_name(struct parser *p, u32 sym, char *buf, u32 cap)
+{
+	const struct symbol *y = &p->syms.syms[sym];
+	u32 n = y->module != SYM_NONE ? link_name(p, y->module, buf, cap) : 0;
+	if (y->module != SYM_NONE && n + 2 < cap) {
+		buf[n++] = '_';
+		buf[n++] = '_';
+	}
+	u32 len = y->length < cap - n ? y->length : cap - n;
+	memcpy(buf + n, p->lex.source + y->offset, len);
+	return n + len;
+}
+
+static const char *keep_name(struct parser *p, const char *text, u32 length);
+static bool spelled(struct parser *p, struct token t, const char *word);
+static void sync_top(struct parser *p);
+
+/* The name a global declared as `name` gets in the object: its own, or the module's mangled one. */
+static const char *global_name(struct parser *p, struct token name, u32 *length)
+{
+	u32 sym = decl_symbol(p, name);
+	if (p->syms.syms[sym].module == SYM_NONE) {
+		*length = name.length;
+		return p->lex.source + name.offset;
+	}
+	char buf[512]; /* (declarations only: not on the recursive expression path) */
+	*length = link_name(p, sym, buf, sizeof(buf));
+	return keep_name(p, buf, *length);
+}
+
+/* `module a::b;` (this file's declarations are a::b::...) or `import a::b [as x];` (the preprocessor read a/b.xh). */
+static bool parse_module_statement(struct parser *p)
+{
+	if (!match_peek(p, TOKEN_IDENTIFIER) || !(spelled(p, p->tok, "module") || spelled(p, p->tok, "import")))
+		return false;
+	u32 file = file_at(p, p->tok.offset);
+	if (!extended_file(p, file))
+		return false;
+	struct token kw = p->tok;
+	bool import = spelled(p, kw, "import");
+	advance(p);
+	if (!match_peek(p, TOKEN_IDENTIFIER)) {
+		error_expected(p, "a module name");
+		return true;
+	}
+	struct token name = p->tok;
+	advance(p);
+	u32 m = is_qualified(p, name) ? qualified_symbol(p, name, true) : symbols_intern(&p->syms, name.offset, name.length);
+	p->has_modules = true;
+	grow_files(p, file);
+	if (!import) {
+		if (p->file_module[file] != SYM_NONE)
+			error_tok(p, kw, "a file has one module statement");
+		else
+			p->file_module[file] = m;
+	} else if (match_peek(p, TOKEN_IDENTIFIER) && spelled(p, p->tok, "as")) {
+		advance(p);
+		struct token alias = p->tok;
+		if (!match_peek(p, TOKEN_IDENTIFIER) || is_qualified(p, alias)) {
+			error_expected(p, "an alias name");
+			return true;
+		}
+		advance(p);
+		p->aliases = xrealloc(p->aliases, (p->naliases + 1) * sizeof(*p->aliases));
+		p->aliases[p->naliases++] = (struct alias) { file, symbols_intern(&p->syms, alias.offset, alias.length), m };
+	}
+	expect_semicolon(p, import ? "import statement" : "module statement");
+	return true;
+}
+
 static i32 lookup(struct parser *p, struct token name)
 {
-	u32 sym = symbols_intern(&p->syms, name.offset, name.length);
+	u32 sym = lookup_symbol(p, name, false); /* (first: it may grow p->syms.syms) */
 	return p->syms.syms[sym].binding;
 }
 
@@ -712,7 +934,7 @@ static i32 lookup(struct parser *p, struct token name)
  */
 static i32 declare(struct parser *p, struct token name, u8 kind, type_id type)
 {
-	u32 sym = symbols_intern(&p->syms, name.offset, name.length);
+	u32 sym = decl_symbol(p, name);
 	i32 prev = p->syms.syms[sym].binding;
 
 	if (prev >= 0 && p->ents[prev].depth == p->scope_depth) {
@@ -2179,7 +2401,7 @@ static void bind_tag(struct parser *p, struct token name, type_id type, bool def
 		p->tagcap = p->tagcap ? p->tagcap * 2 : 16;
 		p->tags = xrealloc(p->tags, p->tagcap * sizeof(*p->tags));
 	}
-	u32 sym = symbols_intern(&p->syms, name.offset, name.length);
+	u32 sym = decl_symbol(p, name);
 	p->tags[p->ntags] = (struct tag) { sym, p->syms.syms[sym].tag, p->scope_depth, type,
 					   name.offset, name.length, defined };
 	p->syms.syms[sym].tag = (i32)p->ntags++;
@@ -2202,7 +2424,7 @@ static bool parse_enum(struct parser *p, struct declspec *ds, type_id *out)
 			error_expected(p, "identifier or '{' after 'enum'");
 			return false;
 		}
-		u32 tsym = symbols_intern(&p->syms, name.offset, name.length); /* may move p->syms.syms */
+		u32 tsym = lookup_symbol(p, name, true); /* may move p->syms.syms */
 		i32 t = p->syms.syms[tsym].tag;
 		if (t >= 0) {
 			*out = p->tags[t].type;
@@ -2217,7 +2439,7 @@ static bool parse_enum(struct parser *p, struct declspec *ds, type_id *out)
 	}
 
 	if (name.length) {
-		u32 tsym = symbols_intern(&p->syms, name.offset, name.length); /* may move p->syms.syms */
+		u32 tsym = decl_symbol(p, name); /* may move p->syms.syms */
 		i32 t = p->syms.syms[tsym].tag;
 		if (t >= 0 && p->tags[t].depth == p->scope_depth) {
 			if (p->tags[t].defined) {
@@ -2291,7 +2513,7 @@ static bool parse_enum(struct parser *p, struct declspec *ds, type_id *out)
 /* A tag in the current scope only, or -1. */
 static i32 tag_in_scope(struct parser *p, struct token name)
 {
-	u32 sym = symbols_intern(&p->syms, name.offset, name.length); /* may move p->syms.syms */
+	u32 sym = decl_symbol(p, name); /* may move p->syms.syms */
 	i32 t = p->syms.syms[sym].tag;
 	return t >= 0 && p->tags[t].depth == p->scope_depth ? t : -1;
 }
@@ -2349,7 +2571,7 @@ static bool parse_record(struct parser *p, struct declspec *ds, bool is_union, t
 			error_expected(p, is_union ? "identifier or '{' after 'union'" : "identifier or '{' after 'struct'");
 			return false;
 		}
-		u32 tsym = symbols_intern(&p->syms, name.offset, name.length); /* may move p->syms.syms */
+		u32 tsym = lookup_symbol(p, name, true); /* may move p->syms.syms */
 		i32 t = p->syms.syms[tsym].tag;
 		/* `struct s;` always declares a new type in the current scope. */
 		if (match_peek(p, TOKEN_SEMICOLON) && (t < 0 || p->tags[t].depth != p->scope_depth))
@@ -3146,6 +3368,13 @@ static bool parse_identifier(struct parser *p, struct value *out)
 		return parse_va_builtin(p, name, out);
 	if (index < 0 && spelled(p, name, "__builtin_offsetof") && match_peek(p, TOKEN_LPAREN))
 		return parse_offsetof(p, name, out);
+	if (index < 0 && is_qualified(p, name)) {
+		/* (in a C file, the qualified name itself was the error) */
+		if (extended_file(p, file_at(p, name.offset)))
+			error_tok(p, name, "use of undeclared identifier '%.*s'", TOK(p, name));
+		parser_sync(p);
+		return false;
+	}
 	if (index < 0) {
 		if (match_peek(p, TOKEN_LPAREN))
 			error_tok(p, name, "call to undeclared function '%.*s'; ISO C99 and later do not support implicit function declarations",
@@ -6797,7 +7026,9 @@ static i32 declare_function(struct parser *p, struct declarator *d, bool definit
 	i32 idx = declare(p, d->name, ENT_FUNCTION, d->type);
 	if (idx < 0)
 		return -1;
-	u32 g = new_global(p, p->lex.source + d->name.offset, d->name.length, d->type, d->name.offset, d->name.length);
+	u32 glen;
+	const char *gname = global_name(p, d->name, &glen);
+	u32 g = new_global(p, gname, glen, d->type, d->name.offset, d->name.length);
 	p->globals[g].is_function = true;
 	p->globals[g].is_static = is_static;
 	sync_symbol(p, g);
@@ -7182,7 +7413,9 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 				p->opt->export_graph(p->opt->project_ctx, p->symbols[gi].name, p->symbols[gi].length, p->inlinable[gi]);
 		}
 		bool is_static = e >= 0 && p->ents[e].global >= 0 && p->globals[p->ents[e].global].is_static;
-		p->emit(p->emit_ctx, ir, p->lex.source + d->name.offset, d->name.length, is_static);
+		/* (by its link name: a module's functions are mangled) */
+		const struct ir_symbol *y = e >= 0 && p->ents[e].global >= 0 ? &p->symbols[p->globals[p->ents[e].global].symbol] : NULL;
+		p->emit(p->emit_ctx, ir, y ? y->name : p->lex.source + d->name.offset, y ? y->length : d->name.length, is_static);
 	}
 }
 
@@ -7813,8 +8046,8 @@ static void declare_static_object(struct parser *p, struct declspec *ds, struct 
 			skip_initializer(p);
 			return;
 		}
-		const char *name = p->lex.source + d->name.offset;
-		u32 length = d->name.length;
+		u32 length;
+		const char *name = global_name(p, d->name, &length);
 		if (!file_scope && internal) {
 			/* A static local: give it a unique name, `function.variable`. */
 			char buf[256];
@@ -8214,6 +8447,8 @@ bool parse_translation_unit(const char *source, u32 size, struct diag *d, const 
 
 	while (!match_peek(&p, TOKEN_END)) {
 		u32 before = p.tok.offset;
+		if (parse_module_statement(&p))
+			continue;
 		parse_declaration(&p, true);
 		if (p.tok.offset == before && !match_peek(&p, TOKEN_END))
 			advance(&p); /* guarantee progress after an error */
@@ -8236,6 +8471,9 @@ bool parse_translation_unit(const char *source, u32 size, struct diag *d, const 
 	arena_deinit(&p.arena);
 	free(p.ents);
 	free(p.tags);
+	free(p.file_module);
+	free(p.file_kind);
+	free(p.aliases);
 	free(p.globals);
 	free(p.symbols);
 	for (u32 i = 0; i < p.capinlinable; i++)

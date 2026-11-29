@@ -1,8 +1,8 @@
 **/*.o
 **/*.d
 **/*.pdf
-xcc
-tests/ir_test
+/xcc
+/tests/ir_test
 __pycache__/
 fuzz-failure.c
 .xcc-cache/

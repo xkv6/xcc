@@ -39,6 +39,8 @@ static u32 slot_of(const struct symbols *s, u32 hash)
 	return (hash * 2654435769u) >> s->table_shift;
 }
 
+static u32 add(struct symbols *s, u32 offset, u32 length, u32 hash, u32 module);
+
 static void place(struct symbols *s, u32 id)
 {
 	u32 mask = s->table_cap - 1;
@@ -56,17 +58,36 @@ u32 symbols_intern(struct symbols *s, u32 offset, u32 length)
 
 	for (u32 i = slot_of(s, hash); s->table[i]; i = (i + 1) & mask) {
 		const struct symbol *sym = &s->syms[s->table[i] - 1];
-		if (sym->hash == hash && sym->length == length
+		if (sym->hash == hash && sym->length == length && sym->module == SYM_NONE
 				&& memcmp(s->source + sym->offset, name, length) == 0)
 			return s->table[i] - 1;
 	}
+	return add(s, offset, length, hash, SYM_NONE);
+}
+
+u32 symbols_qualify(struct symbols *s, u32 module, u32 name, bool create)
+{
+	u32 offset = s->syms[name].offset, length = s->syms[name].length;
+	u32 hash = (s->syms[name].hash ^ (module * 2654435761u)) * 16777619u;
+	u32 mask = s->table_cap - 1;
+	for (u32 i = slot_of(s, hash); s->table[i]; i = (i + 1) & mask) {
+		const struct symbol *sym = &s->syms[s->table[i] - 1];
+		if (sym->hash == hash && sym->module == module && sym->length == length
+				&& memcmp(s->source + sym->offset, s->source + offset, length) == 0)
+			return s->table[i] - 1;
+	}
+	return create ? add(s, offset, length, hash, module) : SYM_NONE;
+}
+
+static u32 add(struct symbols *s, u32 offset, u32 length, u32 hash, u32 module)
+{
 
 	if (s->count == s->cap) {
 		s->cap *= 2;
 		s->syms = xrealloc(s->syms, s->cap * sizeof(*s->syms));
 	}
 	u32 id = s->count++;
-	s->syms[id] = (struct symbol) { offset, length, hash, -1, -1 };
+	s->syms[id] = (struct symbol) { offset, length, hash, -1, -1, module };
 
 	/* Keep the load factor under 1/2. */
 	if (s->count * 2 > s->table_cap) {

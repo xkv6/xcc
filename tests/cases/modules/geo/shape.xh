@@ -1,0 +1,14 @@
+/* A module using another (imported again by the program: read once). */
+module geo::shape;
+import geo::vec as v;
+
+struct rect { v::v2 min, max; };
+static inline int area(struct rect r)
+{
+	v::v2 d = { r.max.x - r.min.x, r.max.y - r.min.y };
+	return d.x * d.y;
+}
+static inline v::v2 corner(struct rect r)
+{
+	return v::add(r.min, r.max);
+}

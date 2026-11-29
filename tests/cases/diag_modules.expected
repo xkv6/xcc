@@ -1,0 +1,10 @@
+tests/cases/diag_modules.xc:4:19: error: expected an alias name
+    4 | import geo::vec as;
+      |                   ^
+tests/cases/diag_modules.xc:6:1: error: a file has one module statement
+    6 | module second;
+      | ^~~~~~
+tests/cases/diag_modules.xc:10:9: error: use of undeclared identifier 'vec::nope'
+   10 | 	return vec::nope(1) + geo::vec::SQUARE(2);
+      | 	       ^~~~~~~~~
+exit: 1

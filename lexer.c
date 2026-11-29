@@ -272,8 +272,26 @@ struct token lexer_next(struct lexer *l)
 		if ((s[i] == '"' || s[i] == '\'') && ((i - start == 1 && (c == 'L' || c == 'u' || c == 'U'))
 				|| (i - start == 2 && c == 'u' && n1 == '8')))
 			return lex_quoted(l, i, s[i]);
-		l->pos = i;
-		return make_token(keyword_or_identifier(s + start, i - start), start, i - start);
+		enum token_type kw = keyword_or_identifier(s + start, i - start);
+		/* eXtended C: a qualified name `a::b::c` (blanks allowed around `::`) is one identifier */
+		u32 end = i;
+		while (kw == TOKEN_IDENTIFIER) {
+			u32 j = end;
+			while (s[j] == ' ' || s[j] == '\t')
+				j++;
+			if (s[j] != ':' || s[j + 1] != ':')
+				break;
+			j += 2;
+			while (s[j] == ' ' || s[j] == '\t')
+				j++;
+			if (!(char_class[(u8)s[j]] & CA))
+				break;
+			while (is_ident(s[j]))
+				j++;
+			end = j;
+		}
+		l->pos = end;
+		return make_token(kw, start, end - start);
 	}
 
 	if (is_digit(c) || (c == '.' && is_digit(n1)))

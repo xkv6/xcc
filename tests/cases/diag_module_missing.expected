@@ -1,0 +1,4 @@
+tests/cases/diag_module_missing.xc:2:1: fatal error: module not found (no 'no/such/module.xh' in the include path)
+    2 | import no::such::module;
+      | ^~~~~~~~~~~~~~~~~~~~~~~~
+exit: 1

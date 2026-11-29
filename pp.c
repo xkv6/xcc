@@ -300,6 +300,8 @@ struct src {
 	bool silent;       /* predefined macros, command line: no output */
 	u8 guard;          /* include guard detection: G_* */
 	u32 guard_name, guard_cond;
+	i32 *saved_macros; /* a module: the macros before it (its own are dropped at its end) */
+	u32 nsaved;
 };
 
 enum { C_TRUE, C_SEEKING, C_DONE };
@@ -615,7 +617,7 @@ static u32 punct_length(const char *t)
 			return t[2] == '%' && t[3] == ':' ? 4 : 2;
 		return n == '=' || n == '>' ? 2 : 1;
 	case ':':
-		return n == '>' ? 2 : 1;
+		return n == '>' || n == ':' ? 2 : 1; /* (`::`: C23, and eXtended C's qualified names) */
 	case '#':
 		return n == '#' ? 2 : 1;
 	default:
@@ -2380,11 +2382,98 @@ static void finish_src(struct pp *pp)
 		}
 		pthread_mutex_unlock(&pp->cache->lock);
 	}
+	if (s->saved_macros) {
+		/* a module exports no macros: those it defined itself go (those of the C headers it included stay, like their guards) */
+		for (u32 i = 0; i < pp->nnames; i++) {
+			i32 m = pp->names[i].macro;
+			if (m >= 0 && pp->macros[m]->inc == s->inc)
+				pp->names[i].macro = i < s->nsaved ? s->saved_macros[i] : -1;
+		}
+		free(s->saved_macros);
+	}
 	pp->nsrcs--;
 	if (pp->nsrcs && !s->silent) {
 		struct src *parent = top(pp);
 		/* The parent continues after its #include line (with that line's newline). */
 		remap(pp, parent->file, parent->c.line);
+	}
+}
+
+/* eXtended C files (.xc, .xh): `import a::b [as x];` and `module a::b;` lines. */
+static bool is_extended(const struct src *s)
+{
+	if (!s->f)
+		return false;
+	usize n = strlen(s->f->path);
+	return n > 3 && s->f->path[n - 3] == '.' && s->f->path[n - 2] == 'x' && (s->f->path[n - 1] == 'c' || s->f->path[n - 1] == 'h');
+}
+
+/*
+ * `import a::b [as x];` includes the module's interface a/b.xh (searched
+ * like "a/b.xh", once per translation unit) after the statement, which
+ * the parser reads too; so does `module a::b;` in a source file (its own
+ * interface, if there is one). The rest of the line is not touched.
+ */
+static void module_line(struct pp *pp, struct src *s, struct ptok kw)
+{
+	bool import = tok_is(&kw, "import");
+	char path[1024];
+	u32 n = 0;
+	bool ok = true;
+	struct ptok t = lex_from(pp, s, true);
+	for (;;) {
+		if (t.kind != PT_IDENT || n + t.len + 5 >= sizeof(path)) {
+			ok = false;
+			break;
+		}
+		memcpy(path + n, t.text, t.len);
+		n += t.len;
+		t = lex_from(pp, s, true);
+		if (!tok_is(&t, "::"))
+			break;
+		path[n++] = '/';
+		t = lex_from(pp, s, true);
+	}
+	if (ok && import && tok_is(&t, "as")) {
+		t = lex_from(pp, s, true);
+		ok = t.kind == PT_IDENT;
+		t = lex_from(pp, s, true);
+	}
+	if (!ok || !tok_is(&t, ";")) {
+		/* (the parser reports it, with the statement) */
+		return;
+	}
+	if (!import && s->f && s->f->path[strlen(s->f->path) - 1] == 'h')
+		return; /* an interface naming its module */
+	memcpy(path + n, ".xh", 4);
+	n += 3;
+	char *found;
+	u32 dir;
+	if (!resolve_include(pp, path, n, false, 0, &found, &dir)) {
+		if (import)
+			report(pp, DIAG_FATAL, s->file, kw.pos, t.pos + 1 - kw.pos, "module not found (no '%s' in the include path)", path);
+		return;
+	}
+	struct pp_file *f = cache_get(pp->cache, found);
+	free(found);
+	u32 idx = cache_index(pp->cache, f);
+	mark_included(pp, idx, false);
+	if (pp->included[idx])
+		return;
+	mark_included(pp, idx, true);
+	flush(pp, s, t.pos + 1);
+	u32 line = s->c.line;
+	u32 file = diag_add_file(pp->d, f->path, f->text, f->size, (i32)s->file, line);
+	u32 inc = new_include(pp, file, (i32)s->inc, line);
+	pp->incs[inc].path = f->path;
+	push_src(pp, f, f->text, f->size, file, inc, dir, false);
+	if (import) {
+		/* (its implementation, `module a::b;`, keeps them: the same module) */
+		i32 *saved = xmalloc((pp->nnames + 1) * sizeof(i32));
+		for (u32 i = 0; i < pp->nnames; i++)
+			saved[i] = pp->names[i].macro;
+		top(pp)->saved_macros = saved;
+		top(pp)->nsaved = pp->nnames;
 	}
 }
 
@@ -2408,6 +2497,11 @@ static void run(struct pp *pp, u32 until)
 			}
 			if (s->guard == G_START || s->guard == G_CLOSED)
 				s->guard = G_NONE;
+			if ((t.flags & PF_BOL) && t.kind == PT_IDENT && (tok_is(&t, "import") || tok_is(&t, "module"))
+					&& is_extended(s)) {
+				module_line(pp, s, t);
+				continue;
+			}
 		}
 		if (t.kind == PT_IDENT && !(t.flags & PF_NOEXPAND)
 				&& (s->inc != 0 || (pp->maybe_macro[(u8)t.text[0]] >> (t.len % 32) & 1)

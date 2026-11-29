@@ -237,7 +237,7 @@ int main(int argc, char **argv)
 			return 1;
 		} else {
 			size_t n = strlen(a);
-			if (n > 2 && strcmp(a + n - 2, ".c") == 0)
+			if ((n > 2 && strcmp(a + n - 2, ".c") == 0) || (n > 3 && strcmp(a + n - 3, ".xc") == 0))
 				strs_add(&files, a);
 			else
 				strs_add(&link, a); /* objects, archives: for the linker */
