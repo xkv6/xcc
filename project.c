@@ -485,6 +485,8 @@ struct job {
 	const struct pp_options *ppo;
 	const struct compile_options *co;
 	bool frontend;                /* a summary, not an object */
+	bool assembly;                /* .s/.S: assembled by the system's cc */
+	const struct strv *includes, *defines; /* (for assembly) */
 	bool quiet;                   /* its diagnostics were printed by the summary already */
 	const struct table *table;    /* the graphs it may inline (objects of whole projects) */
 	/* out */
@@ -540,8 +542,95 @@ static bool manifest_hit(struct job *j)
 	return true;
 }
 
+static bool is_assembly(const char *path)
+{
+	size_t n = strlen(path);
+	return n > 2 && path[n - 2] == '.' && (path[n - 1] == 's' || path[n - 1] == 'S');
+}
+
+/*
+ * An assembly file, with the system's cc (xcc has no assembler): `.S` is
+ * preprocessed by it, with the artifact's -I and -D, and what it included
+ * read back from its dependency file.
+ */
+static bool assemble(struct job *j, const char *tmp, FILE *diag, struct compile_deps *deps, char **depfile_text)
+{
+	struct strv argv = { 0 };
+	strv_add(&argv, "cc");
+	strv_add(&argv, "-c");
+	for (u32 i = 0; i < j->includes->n; i++) {
+		char *f = format("-I%s", j->includes->v[i]);
+		strv_add(&argv, f);
+		free(f);
+	}
+	for (u32 i = 0; i < j->defines->n; i++) {
+		char *f = format("-D%s", j->defines->v[i]);
+		strv_add(&argv, f);
+		free(f);
+	}
+	char *dep = format("%s.d", tmp);
+	bool cpp = j->src[strlen(j->src) - 1] == 'S';
+	if (cpp) {
+		strv_add(&argv, "-MD");
+		strv_add(&argv, "-MF");
+		strv_add(&argv, dep);
+	}
+	strv_add(&argv, j->src);
+	strv_add(&argv, "-o");
+	strv_add(&argv, tmp);
+	char **v = xmalloc((argv.n + 1) * sizeof(*v));
+	memcpy(v, argv.v, argv.n * sizeof(*v));
+	v[argv.n] = NULL;
+	bool ok = run_program(v);
+	free(v);
+	strv_free(&argv);
+	if (!ok)
+		fprintf(diag, "xcc build: assembling '%s' failed\n", j->src);
+	deps->paths = xmalloc(sizeof(char *));
+	deps->paths[deps->n++] = j->src;
+	deps->cap = 1;
+	size_t n;
+	char *text = ok && cpp ? read_all(dep, &n) : NULL;
+	if (text) {
+		/* "obj: a b \\\n c": every name after the colon (the first is the source) */
+		text = xrealloc(text, n + 1);
+		text[n] = '\0';
+		char *p = strchr(text, ':');
+		bool first = true;
+		while (p) {
+			p++;
+			while (*p == ' ' || *p == '\t' || *p == '\n' || (*p == '\\' && p[1] == '\n'))
+				p += *p == '\\' ? 2 : 1;
+			if (!*p)
+				break;
+			char *e = p;
+			while (*e && *e != ' ' && *e != '\t' && *e != '\n' && !(*e == '\\' && e[1] == '\n'))
+				e++;
+			char c = *e;
+			*e = '\0';
+			if (!first) {
+				if (deps->n == deps->cap) {
+					deps->cap *= 2;
+					deps->paths = xrealloc(deps->paths, deps->cap * sizeof(char *));
+				}
+				deps->paths[deps->n++] = p;
+			}
+			first = false;
+			p = c ? e : NULL;
+		}
+		*depfile_text = text;
+	}
+	remove(dep);
+	free(dep);
+	return ok;
+}
+
 static void compile_job(struct job *j, struct pp_cache *cache, u32 index)
 {
+	if (j->frontend && j->assembly) {
+		j->ok = j->cached = true; /* (no summary: nothing to inline) */
+		return;
+	}
 	if (manifest_hit(j)) {
 		j->ok = j->cached = true;
 		return;
@@ -549,6 +638,7 @@ static void compile_job(struct job *j, struct pp_cache *cache, u32 index)
 	FILE *diag = open_memstream(&j->diagnostics, &j->ndiag);
 	char *tmp = format(CACHE "/tmp/%s-%u.o", j->key, index);
 	struct compile_deps deps = { 0 };
+	char *depfile_text = NULL;
 	struct compile_project proj = { 0 };
 	if (j->frontend) {
 		proj = (struct compile_project) { NULL, on_export, on_call, &j->sum, true };
@@ -556,8 +646,11 @@ static void compile_job(struct job *j, struct pp_cache *cache, u32 index)
 		proj.external_graph = on_external;
 		proj.ctx = (void *)j->table;
 	}
-	j->ok = compile_file(cache, j->ppo, j->co, j->src, tmp, diag ? diag : stderr, &deps,
-			     j->frontend || j->table ? &proj : NULL);
+	if (j->assembly)
+		j->ok = assemble(j, tmp, diag ? diag : stderr, &deps, &depfile_text);
+	else
+		j->ok = compile_file(cache, j->ppo, j->co, j->src, tmp, diag ? diag : stderr, &deps,
+				     j->frontend || j->table ? &proj : NULL);
 	if (j->ok && j->frontend && !summary_write(tmp, &j->sum))
 		j->ok = false;
 	if (diag)
@@ -601,6 +694,7 @@ static void compile_job(struct job *j, struct pp_cache *cache, u32 index)
 	}
 	free(tmp);
 	free(deps.paths);
+	free(depfile_text);
 }
 
 /* ---------------------------------------------------------------- */
@@ -623,7 +717,7 @@ struct artifact {
 };
 
 struct run {
-	u32 artifact;
+	u32 artifact;              /* UINT32_MAX: a command (args[0] the program) */
 	struct strv args;
 };
 
@@ -727,6 +821,12 @@ static bool read_graph(const char *path, struct graph *g)
 				r->artifact = x;
 				for (u32 i = 3; i < nf; i++)
 					strv_add(&r->args, f[i]);
+			} else if (strcmp(k, "stepcmd") == 0) {
+				struct run *r = GROW_ONE(s->runs, s->nruns);
+				memset(r, 0, sizeof(*r));
+				r->artifact = UINT32_MAX;
+				for (u32 i = 2; i < nf; i++)
+					strv_add(&r->args, f[i]);
 			}
 			continue;
 		}
@@ -749,6 +849,10 @@ static bool read_graph(const char *path, struct graph *g)
 			strv_add(&a->libs, f[2]);
 		else if (strcmp(k, "linkflag") == 0)
 			strv_add(&a->linkflags, f[2]);
+		else if (strcmp(k, "script") == 0) {
+			strv_add(&a->linkflags, "-T");
+			strv_add(&a->linkflags, f[2]); /* (a file argument: its contents are in the link's key) */
+		}
 		else if (strcmp(k, "linkart") == 0) {
 			u32 x = (u32)strtoul(f[2], NULL, 10);
 			if (x < g->na)
@@ -953,7 +1057,8 @@ static void make_table(struct graph *g, u32 ai)
 	}
 	free(order);
 	free(seen);
-	qsort(t->e, t->n, sizeof(*t->e), export_order);
+	if (t->n)
+		qsort(t->e, t->n, sizeof(*t->e), export_order);
 	u32 w = 0;
 	for (u32 i = 0; i < t->n;) {
 		u32 j = i + 1;
@@ -980,7 +1085,7 @@ static bool prepare(struct artifact *a)
 		return false;
 	}
 	u32 nsys;
-	const char *const *sys = compile_system_dirs(&nsys);
+	const char *const *sys = compile_system_dirs(&a->co, &nsys);
 	a->ppo = (struct pp_options) {
 		.include_dirs = (const char *const *)a->includes.v, .ninclude = a->includes.n,
 		.system_dirs = sys, .nsystem = nsys,
@@ -1050,6 +1155,12 @@ static bool produce(struct graph *g, u32 ai, bool verbose, u32 *nlinked)
 				strv_add(&argv, f);
 				free(f);
 			}
+		}
+		/* no operating system: no C library, no start files, nothing dynamic */
+		if (a->co.no_os) {
+			strv_add(&argv, "-nostdlib");
+			strv_add(&argv, "-static");
+			strv_add(&argv, "-Wl,--build-id=none");
 		}
 		for (u32 i = 0; i < a->linkflags.n; i++)
 			strv_add(&argv, a->linkflags.v[i]);
@@ -1186,7 +1297,8 @@ static void select_step(struct graph *g, u32 s)
 	for (u32 i = 0; i < g->s[s].nbuilds; i++)
 		g->a[g->s[s].builds[i]].needed = true;
 	for (u32 i = 0; i < g->s[s].nruns; i++)
-		g->a[g->s[s].runs[i].artifact].needed = true;
+		if (g->s[s].runs[i].artifact != UINT32_MAX) /* (not a command) */
+			g->a[g->s[s].runs[i].artifact].needed = true;
 }
 
 static void need(struct graph *g, u32 a)
@@ -1354,6 +1466,9 @@ int project_main(int argc, char **argv)
 				j->ppo = &a->ppo;
 				j->co = &a->co;
 				j->frontend = phase == 0;
+				j->assembly = is_assembly(j->src);
+				j->includes = &a->includes;
+				j->defines = &a->defines;
 				j->quiet = phase == 1 && a->summarized[k] == 2; /* (what the summary printed) */
 				if (phase == 0)
 					summary_key(a, j->src, j->key);
@@ -1408,6 +1523,19 @@ int project_main(int argc, char **argv)
 			continue;
 		for (u32 r = 0; r < g.s[s].nruns && !status; r++) {
 			const struct run *run = &g.s[s].runs[r];
+			if (run->artifact == UINT32_MAX) {
+				char **v = xmalloc((run->args.n + 1) * sizeof(*v));
+				memcpy(v, run->args.v, run->args.n * sizeof(*v));
+				v[run->args.n] = NULL;
+				if (verbose)
+					fprintf(stderr, "xcc: running %s\n", v[0]);
+				if (!run_program(v)) {
+					fprintf(stderr, "xcc build: step '%s': '%s' failed\n", g.s[s].name, v[0]);
+					status = 1;
+				}
+				free(v);
+				continue;
+			}
 			const struct artifact *a = &g.a[run->artifact];
 			if (!a->exe) {
 				fprintf(stderr, "xcc build: step '%s' runs '%s', which is not an executable\n", g.s[s].name, a->name);

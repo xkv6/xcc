@@ -18,6 +18,8 @@ struct compile_options {
 	bool no_red_zone, frame_pointer;
 	const char *cpu;           /* -march=/-mtune=, or NULL */
 	bool no_whole_project;     /* -fno-whole-project: xcc build inlines nothing from other files */
+	bool freestanding;         /* -ffreestanding (or a bare target): no hosted library assumed */
+	bool no_os;                /* --target=x86_64-elf: no operating system (implies freestanding) */
 };
 
 /* Whole projects: the other translation units' graphs, and what this one exports and calls (see struct options). */
@@ -45,8 +47,8 @@ struct compile_deps {
 bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const struct compile_options *co, const char *src,
 		  const char *obj, FILE *diag_out, struct compile_deps *deps, const struct compile_project *proj);
 
-/* The system include directories (xcc's own headers first). */
-const char *const *compile_system_dirs(u32 *n);
+/* The system include directories for these options (xcc's own headers first; freestanding: only those). */
+const char *const *compile_system_dirs(const struct compile_options *o, u32 *n);
 
 /* Run a program and wait for it (the linker...): true if it exited with 0. */
 bool run_program(char *const *argv);

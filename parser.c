@@ -7152,6 +7152,17 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 	ir_remove_dead(ir);
 	ir_strength_reduce(ir);
 	ir_remove_dead(ir);
+	if (p->opt->general_regs_only && p->d->errors == errors_before) {
+		/* (whatever made it: arithmetic, conversions, calls, functions inlined) */
+		for (ir_ref r = 1; r < ir->count; r++) {
+			const struct ir_node *n = ir_node(ir, r);
+			if (n->op != NODE_DEAD && n->type.kind == IRT_FLOAT) {
+				error_tok(p, d->name, "'%.*s' uses floating point, which -mgeneral-regs-only forbids", (int)d->name.length,
+					  p->lex.source + d->name.offset);
+				break;
+			}
+		}
+	}
 
 	if (p->d->errors == errors_before && p->d->errors == 0) {
 		i32 e = file_scope_entity(p, d->name);

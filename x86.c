@@ -3377,6 +3377,8 @@ static void x86_emit(struct cg *g, u32 sym)
 			out(&em, &e);
 		}
 		out(&em, &e);
+	}
+	if (x->save_area && !g->general_regs_only) {
 		/* test al, al; je skip; movsd [save + 48 + 16i], xmm_i */
 		b8(&e, 0x84);
 		b8(&e, 0xc0);

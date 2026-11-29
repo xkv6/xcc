@@ -170,6 +170,7 @@ struct cg {
 	const struct ir *ir;
 	bool dump;                     /* print the machine code (--mir) */
 	bool no_red_zone;              /* -mno-red-zone: nothing below the stack pointer (kernels) */
+	bool general_regs_only;        /* -mgeneral-regs-only: no SSE register touched (variadic prologues) */
 	bool frame_pointer;            /* -fno-omit-frame-pointer: always a frame pointer */
 	/* tuning for a processor model (-march=/-mtune=; the target sets it): */
 	bool branch_align;             /* keep branches in loops within 32-byte blocks (Intel's JCC erratum) */

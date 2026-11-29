@@ -2458,7 +2458,6 @@ static void run(struct pp *pp, u32 until)
 static const char predefined[] =
 	"#define __STDC__ 1\n"
 	"#define __STDC_VERSION__ 201112L\n"
-	"#define __STDC_HOSTED__ 1\n"
 	"#define __STDC_UTF_16__ 1\n"
 	"#define __STDC_UTF_32__ 1\n"
 	"#define __STDC_NO_ATOMICS__ 1\n"
@@ -2469,10 +2468,6 @@ static const char predefined[] =
 	"#define __x86_64 1\n"
 	"#define __amd64__ 1\n"
 	"#define __amd64 1\n"
-	"#define __linux__ 1\n"
-	"#define __linux 1\n"
-	"#define __unix__ 1\n"
-	"#define __unix 1\n"
 	"#define __ELF__ 1\n"
 	"#define __LP64__ 1\n"
 	"#define _LP64 1\n"
@@ -2509,6 +2504,13 @@ static const char predefined[] =
 	"#define __SIZE_MAX__ 18446744073709551615UL\n"
 	"#define __INTMAX_MAX__ 9223372036854775807L\n"
 	"#define __PTRDIFF_MAX__ 9223372036854775807L\n";
+
+static const char predefined_linux[] =
+	"#define __linux__ 1\n"
+	"#define __linux 1\n"
+	"#define __gnu_linux__ 1\n"
+	"#define __unix__ 1\n"
+	"#define __unix 1\n";
 
 static void define_builtin(struct pp *pp, const char *name, u8 kind)
 {
@@ -2587,6 +2589,12 @@ bool pp_run(struct pp_cache *c, const struct pp_options *o, const char *path, st
 	define_builtin(&pp, "__INCLUDE_LEVEL__", M_INCLUDE_LEVEL);
 	define_builtin(&pp, "__BASE_FILE__", M_BASE_FILE);
 	run_text(&pp, "<built-in>", predefined, sizeof(predefined) - 1);
+	if (o->freestanding)
+		run_text(&pp, "<built-in>", "#define __STDC_HOSTED__ 0\n", 26);
+	else
+		run_text(&pp, "<built-in>", "#define __STDC_HOSTED__ 1\n", 26);
+	if (!o->no_os)
+		run_text(&pp, "<built-in>", predefined_linux, sizeof(predefined_linux) - 1);
 
 	/* -D and -U, in order of kind (-D first, then -U, like GCC for distinct names). */
 	usize cl = 1;

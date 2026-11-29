@@ -13,6 +13,7 @@
  *     linkart <i> <library i>           linkflag <i> <flag>     install <i>
  *     step <s> <name> <description>     stepbuild <s> <i>       stepdep <s> <step s>
  *     steprun <s> <i> <args...>         option <name> <description> <fallback> <value>
+ *     script <i> <path>                 stepcmd <s> <argv...>
  */
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
@@ -94,6 +95,23 @@ struct xcc_artifact *xcc_static_library(struct xcc_build *b, const char *name)
 	return artifact(b, "lib", name);
 }
 
+struct xcc_artifact *xcc_kernel(struct xcc_build *b, const char *name)
+{
+	struct xcc_artifact *a = xcc_executable(b, name);
+	xcc_target(a, "x86_64-elf");
+	xcc_flag(a, "-mno-red-zone");
+	xcc_flag(a, "-mgeneral-regs-only");
+	return a;
+}
+
+void xcc_target(struct xcc_artifact *a, const char *target)
+{
+	char *f = must(malloc(strlen(target) + 10));
+	sprintf(f, "--target=%s", target);
+	xcc_flag(a, f);
+	free(f);
+}
+
 void xcc_source(struct xcc_artifact *a, const char *path)
 {
 	record(a->b, "source", a->index, path, NULL);
@@ -115,7 +133,8 @@ void xcc_sources(struct xcc_artifact *a, const char *dir)
 	size_t n = 0, cap = 0;
 	for (struct dirent *e; (e = readdir(d));) {
 		size_t len = strlen(e->d_name);
-		if (len < 3 || strcmp(e->d_name + len - 2, ".c") != 0)
+		const char *ext = len >= 3 ? e->d_name + len - 2 : "";
+		if (strcmp(ext, ".c") != 0 && strcmp(ext, ".S") != 0 && strcmp(ext, ".s") != 0)
 			continue;
 		if (n == cap) {
 			cap = cap ? 2 * cap : 16;
@@ -168,6 +187,11 @@ void xcc_link_flag(struct xcc_artifact *a, const char *flag)
 	record(a->b, "linkflag", a->index, flag, NULL);
 }
 
+void xcc_linker_script(struct xcc_artifact *a, const char *path)
+{
+	record(a->b, "script", a->index, path, NULL);
+}
+
 void xcc_install(struct xcc_artifact *a)
 {
 	record(a->b, "install", a->index, NULL, NULL);
@@ -194,6 +218,16 @@ void xcc_step_run(struct xcc_step *s, struct xcc_artifact *exe, const char *cons
 	fprintf(s->b->out, "steprun\t%d\t%d", s->index, exe->index);
 	for (; args && *args; args++)
 		field(s->b->out, *args);
+	fputc('\n', s->b->out);
+}
+
+void xcc_step_command(struct xcc_step *s, const char *const *argv)
+{
+	if (!argv || !*argv)
+		return;
+	fprintf(s->b->out, "stepcmd\t%d", s->index);
+	for (; *argv; argv++)
+		field(s->b->out, *argv);
 	fputc('\n', s->b->out);
 }
 

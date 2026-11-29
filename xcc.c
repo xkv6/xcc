@@ -100,6 +100,10 @@ static void usage(FILE *out)
 	      "  -fno-inline   no inlining of small functions defined earlier\n"
 	      "  -finline-limit=N  inline functions of up to N graph nodes (default 15)\n"
 	      "  -mno-red-zone do not use the 128 bytes below the stack pointer (kernel code)\n"
+	      "  -mgeneral-regs-only  no SSE registers: floating point is an error (kernel code)\n"
+	      "  -ffreestanding  no hosted library: only xcc's freestanding headers, no builtins\n"
+	      "  --target=t    x86_64-linux (default) or x86_64-elf (no OS: freestanding, linked -nostdlib -static)\n"
+	      "  -nostdlib, -static, -T script, -Wl,...  passed to the linker\n"
 	      "  -fno-omit-frame-pointer  keep rbp as the frame pointer in every function\n"
 	      "  -march=cpu, -mtune=cpu  tune the code for a processor (e.g. skylake, cometlake, znver3; native)\n"
 	      "  -I dir        search dir for #include files (before the system directories)\n"
@@ -205,6 +209,18 @@ int main(int argc, char **argv)
 			} else {
 				strs_add(&link, a);
 			}
+		} else if (strcmp(a, "-nostdlib") == 0 || strcmp(a, "-nostartfiles") == 0 || strcmp(a, "-nodefaultlibs") == 0
+			   || strcmp(a, "-static") == 0 || strcmp(a, "-static-pie") == 0 || strcmp(a, "-pie") == 0
+			   || strcmp(a, "-no-pie") == 0 || strcmp(a, "-shared") == 0 || strcmp(a, "-rdynamic") == 0
+			   || strncmp(a, "-Wl,", 4) == 0 || (a[0] == '-' && a[1] == 'T' && a[2])) {
+			strs_add(&link, a); /* (for the linker) */
+		} else if (strcmp(a, "-T") == 0) {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "xcc: error: argument to '-T' is missing\n");
+				return 1;
+			}
+			strs_add(&link, a);
+			strs_add(&link, argv[++i]);
 		} else if (a[0] == '-' && (a[1] == 'I' || a[1] == 'D' || a[1] == 'U')) {
 			const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : NULL);
 			if (!v) {
@@ -238,11 +254,12 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	u32 nsys = 0;
-	const char *const *sys = nostdinc ? NULL : compile_system_dirs(&nsys);
+	const char *const *sys = nostdinc ? NULL : compile_system_dirs(&co, &nsys);
 
 	struct pp_options ppo = {
 		.include_dirs = incs.v, .ninclude = incs.n, .system_dirs = sys, .nsystem = nsys,
 		.defines = defs.v, .ndefines = defs.n, .undefs = undefs.v, .nundefs = undefs.n,
+		.freestanding = co.freestanding, .no_os = co.no_os,
 	};
 	struct pp_cache cache;
 	pp_cache_init(&cache);
@@ -317,6 +334,12 @@ int main(int argc, char **argv)
 		argv2[n++] = output ? output : "a.out";
 		for (u32 i = 0; i < objects.n; i++)
 			argv2[n++] = objects.v[i];
+		if (co.no_os) {
+			/* no operating system: nothing of the host's C library */
+			argv2[n++] = "-nostdlib";
+			argv2[n++] = "-static";
+			argv2[n++] = "-Wl,--build-id=none";
+		}
 		for (u32 i = 0; i < link.n; i++)
 			argv2[n++] = link.v[i];
 		argv2[n] = NULL;

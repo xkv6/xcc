@@ -22,6 +22,23 @@ bool compile_option(struct compile_options *o, const char *a)
 		o->parse.no_warnings = true;
 	else if (strcmp(a, "-fno-builtin") == 0)
 		o->parse.no_builtin = true;
+	else if (strcmp(a, "-ffreestanding") == 0)
+		o->freestanding = o->parse.no_builtin = true;
+	else if (strcmp(a, "-fhosted") == 0)
+		o->freestanding = o->no_os = o->parse.no_builtin = false;
+	else if (strcmp(a, "-mgeneral-regs-only") == 0)
+		o->parse.general_regs_only = true;
+	else if (strncmp(a, "--target=", 9) == 0) {
+		const char *t = a + 9;
+		if (strcmp(t, "x86_64-linux") == 0 || strcmp(t, "x86_64-linux-gnu") == 0 || strcmp(t, "x86_64-pc-linux-gnu") == 0
+				|| strcmp(t, "x86_64-unknown-linux-gnu") == 0) {
+			o->no_os = false;
+		} else if (strcmp(t, "x86_64-elf") == 0 || strcmp(t, "x86_64-none-elf") == 0 || strcmp(t, "x86_64-unknown-none") == 0) {
+			o->no_os = o->freestanding = o->parse.no_builtin = true;
+		} else {
+			return false;
+		}
+	}
 	else if (strcmp(a, "-fno-inline") == 0)
 		o->parse.no_inline = true;
 	else if (strncmp(a, "-finline-limit=", 15) == 0)
@@ -55,10 +72,16 @@ bool compile_option(struct compile_options *o, const char *a)
 #define XCC_INCLUDE_DIR "include"
 #endif
 
-const char *const *compile_system_dirs(u32 *n)
+const char *const *compile_system_dirs(const struct compile_options *o, u32 *n)
 {
 	/* xcc's own headers (stddef.h, stdarg.h, xcc/build.h...) come before the system's. */
 	static const char *const dirs[] = { XCC_INCLUDE_DIR, "/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include" };
+	/* freestanding: the headers C11 4p6 promises (with limits.h and stdint.h of their own), nothing of the host */
+	static const char *const bare[] = { XCC_INCLUDE_DIR "/freestanding", XCC_INCLUDE_DIR };
+	if (o->freestanding) {
+		*n = 2;
+		return bare;
+	}
 	*n = sizeof(dirs) / sizeof(dirs[0]);
 	return dirs;
 }
@@ -130,7 +153,10 @@ bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const st
 	struct pp_result r;
 	diag_init(&d, src, NULL, 0);
 	d.out = diag_out;
-	bool ok = pp_run(cache, ppo, src, &d, &r);
+	struct pp_options pq = *ppo;
+	pq.freestanding = co->freestanding;
+	pq.no_os = co->no_os;
+	bool ok = pp_run(cache, &pq, src, &d, &r);
 	diag_set_source(&d, r.text, r.size);
 	if (deps) {
 		deps_add(deps, src);
@@ -153,6 +179,7 @@ bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const st
 		cg_init(&c.cg, &target_x86_64, &c.obj);
 		c.cg.dump = co->mir;
 		c.cg.no_red_zone = co->no_red_zone;
+		c.cg.general_regs_only = co->parse.general_regs_only;
 		c.cg.frame_pointer = co->frame_pointer;
 		if (co->cpu && !c.cg.t->tune(&c.cg, co->cpu)) {
 			fprintf(diag_out, "xcc: error: unknown processor '%s' in -march=/-mtune=\n", co->cpu);

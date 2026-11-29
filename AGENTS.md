@@ -33,6 +33,13 @@ Current pipeline:
    `test.c`). Compiles to objects and links with the system's `cc`
    (`-c`: objects only; temporary objects go to `$TMPDIR`); several files
    are compiled in one process (sharing the preprocessor's file cache).
+   `--target=x86_64-elf` (no OS: freestanding, no `__linux__`/`__unix__`,
+   linked `-nostdlib -static`), `-ffreestanding` (`__STDC_HOSTED__` 0,
+   only xcc's headers incl. `include/freestanding/` limits.h and
+   stdint.h, implies `-fno-builtin`), `-mgeneral-regs-only` (floating
+   point is an error per function, checked on the final graph; the
+   variadic prologue saves no xmm); linker options (`-nostdlib`,
+   `-static`, `-T`, `-Wl,`...) and `.s`/`.S` files go to `cc`.
    `--dot` prints one dot `digraph` with a `subgraph cluster_N` per
    function instead (what the golden tests compare), `--mir` the machine
    code before and after register allocation, `-E` the preprocessed text,
@@ -89,7 +96,7 @@ Supported language:
 | `types.h` / `types.c` | C types: `type_id` handles, builtins at fixed ids, interned qualified/function types, nominal enums; promotions, usual arithmetic conversions, compatibility, `type_name()` for messages. Hot queries are inline loads of cached properties. |
 | `diag.h` / `diag.c` | Diagnostics: `file:line:col: error/warning/note/fatal error:` with the source line and a `^~~~` range underline, colors on a terminal (`NO_COLOR` respected), error limit (20), edit distance for "did you mean". Holds the preprocessor's file table (`diag_file`, one per inclusion) and line map (`diag_line`): parser positions are offsets in the preprocessed text, mapped back to file and line; "In file included from" chains. `diag_report_file()` reports at a position in a file (preprocessor errors). |
 | `pp.h` / `pp.c` | The preprocessor (see "Preprocessor" below). |
-| `include/` | xcc's own headers (`stddef.h`, `stdarg.h`, `stdbool.h`, `stdalign.h`, `stdnoreturn.h`, `iso646.h`, `float.h`), searched before the system's; `stddef.h`/`stdarg.h` honor glibc's `__need_*` protocol. |
+| `include/` | xcc's own headers (`stddef.h`, `stdarg.h`, `stdbool.h`, `stdalign.h`, `stdnoreturn.h`, `iso646.h`, `float.h`), searched before the system's; `stddef.h`/`stdarg.h` honor glibc's `__need_*` protocol. `include/freestanding/` (`limits.h`, `stdint.h`) only with `-ffreestanding`: then the system's directories are not searched at all. |
 | `symbol.h` / `symbol.c` | Identifier interning: name → dense u32 symbol id (FNV-1a + open addressing); names point into the source, nothing is copied. |
 | `ir.h` / `ir.c` | Node/type definitions, constructors (`ir_start`, `ir_param`, `ir_const`, `ir_unary`, `ir_binary`, `ir_return`), `ir_fold`, algebraic simplification, global value numbering, `ir_kill_if_unused`, `ir_keep`/`ir_unkeep`, `ir_dump_dot`. |
 | `cg.h` / `cg.c` | Target-independent code generation: machine IR (`struct minst`/`mop`, virtual registers), `struct target`, CFG, dominators, loops, scheduling, liveness, register allocation, out-of-SSA. |
@@ -106,7 +113,7 @@ Supported language:
 | `tests/ir_test.c` | IR unit tests + differential fuzzer (random expression trees: optimized graph vs. direct evaluation, plus leak check). |
 | `tests/run.sh`, `tests/cases/` | End-to-end golden tests: each `*.c` is compiled (`--dot`) and stdout+stderr+exit status compared with `*.expected`. Cases with a `// xcc-run` line (`run_*.c`) are compiled to a program and run instead: its output is compared (code generation). |
 | `tests/bench/` | Benchmarks of the generated code: small kernels (`*.c`) and xcc compiled by itself; `bench.py` checks outputs against GCC, reports run time, `.text` size, compile time and memory, `--save`/`--compare` a JSON baseline. |
-| `tests/build.sh`, `tests/build/demo/` | `xcc build` end to end on a demo project: what is recompiled after which change, options, steps, errors (part of `make check`). |
+| `tests/build.sh`, `tests/build/demo/`, `tests/build/bare/` | `xcc build` end to end on a demo project: what is recompiled after which change, options, steps, errors; and a program for no OS (`xcc_kernel`, `.S` entry with raw syscalls, linker script, command step) run on the host (part of `make check`). |
 | `tests/abi.py` | Calling-convention test: random signatures (every scalar, long double, structs/unions of all class mixes, sret, stack and variadic arguments incl. structs), callee and caller compiled by different compilers, both ways; output must match GCC's. |
 | `tests/fuzz.py` (gotos) | Also generates forward gotos out of blocks (`gblock`), backward gotos bounded by a counter (`gloop`) and Duff's devices; the reference evaluator implements them with exceptions. The interpreter also runs `VaStart`/`VaArg` and `Alloca`. |
 | `tests/fuzz.py` (memory) | The generator also emits local arrays (indices kept in bounds), pointers to locals, struct locals and copies, globals (reset by the harness before each call) and calls to earlier functions; the interpreter models memory as persistent states, stack frames per call and static data read back from the dot output. |
@@ -582,6 +589,16 @@ make clean
   `inline_owner`) and keep long double constants as bytes (the constant
   table is per thread); serialization (`ir_saved_serialize`) is field by
   field (struct padding would make the bytes, hence the keys, differ).
+- Targets: `xcc_kernel` = an executable with `--target=x86_64-elf
+  -mno-red-zone -mgeneral-regs-only`; `xcc_target`, `xcc_linker_script`
+  (`-T`, its contents in the link key: file arguments are hashed). A bare
+  target links `-nostdlib -static -Wl,--build-id=none`. `.s`/`.S`
+  sources are assembled by `cc -c` (with the artifact's -I/-D; `.S`
+  dependencies from `-MD`), have no summary. `xcc_step_command` runs any
+  program in order with the step's runs (`run.artifact == UINT32_MAX`).
+  Code is position-independent (rip-relative, GOT relaxed by the linker),
+  so a kernel links at any address within ±2 GB of itself; there is no
+  inline assembly yet (port I/O, control registers: assembly functions).
 - Archives (`ar`) and links (`cc`) are redone only when their command or
   an input file changed (`.xcc-cache/link/`). Libraries come before the
   executables; an executable links its libraries' system libraries.

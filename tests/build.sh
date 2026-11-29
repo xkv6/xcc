@@ -6,6 +6,7 @@ XCC=${XCC:-$PWD/xcc}
 case $XCC in /*) ;; *) XCC=$PWD/$XCC ;; esac
 dir=$(mktemp -d "${TMPDIR:-/tmp}/xcc-build.XXXXXX") || exit 1
 trap 'rm -rf "$dir"' EXIT
+root=$PWD
 cp -r tests/build/demo/build.c tests/build/demo/src "$dir"
 cd "$dir" || exit 1
 pass=0
@@ -54,6 +55,22 @@ check "the build stops" "1 file failed to compile" "$XCC" build
 rm src/util/broken.c
 check "single job" "0 compiled, 3 cached, 0 linked" "$XCC" build -j 1
 check "clean" "3 compiled, 0 cached, 2 linked" sh -c "\"$XCC\" build --clean && \"$XCC\" build"
+
+# a program for no operating system: xcc_kernel, assembly, a linker script, a command step
+mkdir "$dir/bare"
+cp -r "$root/tests/build/bare/build.c" "$root/tests/build/bare/link.ld" "$root/tests/build/bare/src" "$dir/bare"
+cd "$dir/bare" || exit 1
+check "bare: first build" "2 compiled, 0 cached, 1 linked" "$XCC" build
+check "bare: it runs" "bare 1240" "$XCC" build run
+check "bare: a command step" "command ran" "$XCC" build run
+check "bare: no interpreter, no C library" "0" sh -c 'readelf -l xcc-out/bin/kernel | grep -c INTERP; nm xcc-out/bin/kernel | grep -c " U "'
+printf '/* moved */\n' >> link.ld
+check "bare: linker script changed: relinked" "0 compiled, 2 cached, 1 linked" "$XCC" build
+printf '/* comment */\n' >> src/sysno.h
+check "bare: a header of the assembly changed" "1 compiled, 1 cached, 1 linked" "$XCC" build
+printf 'double half(double x) { return x / 2; }\n' > src/fp.c
+check "bare: no floating point" "'half' uses floating point, which -mgeneral-regs-only forbids" "$XCC" build
+rm src/fp.c
 
 echo "build.sh: $pass passed, $fail failed"
 [ $fail -eq 0 ]

@@ -1,0 +1,16 @@
+tests/cases/diag_general_regs.c:3:8: error: 'half' uses floating point, which -mgeneral-regs-only forbids
+    3 | double half(double x) { return x / 2; }
+      |        ^~~~
+tests/cases/diag_general_regs.c:4:5: error: 'scaled' uses floating point, which -mgeneral-regs-only forbids
+    4 | int scaled(int a) { return (int)(a * 1.5); }
+      |     ^~~~~~
+tests/cases/diag_general_regs.c:7:5: error: 'convert' uses floating point, which -mgeneral-regs-only forbids
+    7 | int convert(long n) { return n > 1e9; }
+      |     ^~~~~~~
+tests/cases/diag_general_regs.c:8:22: error: 'twice' uses floating point, which -mgeneral-regs-only forbids
+    8 | static inline double twice(double d) { return d * 2; }
+      |                      ^~~~~
+tests/cases/diag_general_regs.c:9:5: error: 'indirect' uses floating point, which -mgeneral-regs-only forbids
+    9 | int indirect(int a) { return (int)twice(a); }
+      |     ^~~~~~~~
+exit: 1
