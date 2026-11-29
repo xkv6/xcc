@@ -94,6 +94,10 @@ Supported language:
 | `ir.h` / `ir.c` | Node/type definitions, constructors (`ir_start`, `ir_param`, `ir_const`, `ir_unary`, `ir_binary`, `ir_return`), `ir_fold`, algebraic simplification, global value numbering, `ir_kill_if_unused`, `ir_keep`/`ir_unkeep`, `ir_dump_dot`. |
 | `cg.h` / `cg.c` | Target-independent code generation: machine IR (`struct minst`/`mop`, virtual registers), `struct target`, CFG, dominators, loops, scheduling, liveness, register allocation, out-of-SSA. |
 | `x86.c` | The x86-64 System V target: ABI classification, instruction selection, x87 long double, va_list, encoder, frame/prologue/epilogue. |
+| `compile.h` / `compile.c` | One translation unit from source to object (`compile_file`, thread-safe), the options shared by the driver and build.c (`compile_option`), the system include directories. |
+| `project.h` / `project.c` | `xcc build`: compiles and runs build.c, executes the graph (thread pool, object cache in `.xcc-cache/`, archives and links into `xcc-out/`). |
+| `include/xcc/build.h`, `lib/xcc_build.c` | The build API projects use, and the runtime linked into build.c runners (records the graph, writes it for xcc). |
+| `build.c` | xcc's own build description: `xcc build` (xcc-out/bin/xcc), `xcc build test`. |
 | `obj.h` / `elf.c` | Object being built (sections, symbols, relocations; format-independent) and the ELF64 relocatable writer. |
 | `mem.h` / `mem.c` | `xmalloc`/`xrealloc`/`xcalloc` (abort on OOM) and an arena allocator with `arena_snapshot`/`arena_restore`. |
 | `utils.h` | Fixed-width typedefs (`u8`..`u64`, `i8`..`i64`, `usize`, `f32`, `f64`), `<stdbool.h>`, `struct string`. |
@@ -102,6 +106,7 @@ Supported language:
 | `tests/ir_test.c` | IR unit tests + differential fuzzer (random expression trees: optimized graph vs. direct evaluation, plus leak check). |
 | `tests/run.sh`, `tests/cases/` | End-to-end golden tests: each `*.c` is compiled (`--dot`) and stdout+stderr+exit status compared with `*.expected`. Cases with a `// xcc-run` line (`run_*.c`) are compiled to a program and run instead: its output is compared (code generation). |
 | `tests/bench/` | Benchmarks of the generated code: small kernels (`*.c`) and xcc compiled by itself; `bench.py` checks outputs against GCC, reports run time, `.text` size, compile time and memory, `--save`/`--compare` a JSON baseline. |
+| `tests/build.sh`, `tests/build/demo/` | `xcc build` end to end on a demo project: what is recompiled after which change, options, steps, errors (part of `make check`). |
 | `tests/abi.py` | Calling-convention test: random signatures (every scalar, long double, structs/unions of all class mixes, sret, stack and variadic arguments incl. structs), callee and caller compiled by different compilers, both ways; output must match GCC's. |
 | `tests/fuzz.py` (gotos) | Also generates forward gotos out of blocks (`gblock`), backward gotos bounded by a counter (`gloop`) and Duff's devices; the reference evaluator implements them with exceptions. The interpreter also runs `VaStart`/`VaArg` and `Alloca`. |
 | `tests/fuzz.py` (memory) | The generator also emits local arrays (indices kept in bounds), pointers to locals, struct locals and copies, globals (reset by the harness before each call) and calls to earlier functions; the interpreter models memory as persistent states, stack frames per call and static data read back from the dot output. |
@@ -118,6 +123,7 @@ make                  # builds ./xcc with -std=c11 -Wall -Wextra -pedantic -O2
 ./xcc --mir -c file.c # machine code before/after register allocation (stderr)
 ./xcc --stats -c file.c # instructions, moves, spill stores, reloads, allocation rounds
 tests/bench/bench.py --save base.json      # benchmarks; later: --compare base.json
+./xcc build && ./xcc build test            # xcc built by itself (build.c), into xcc-out/
 ./xcc -finline-limit=300 ...               # options: -fno-inline, -fno-builtin, -mno-red-zone,
                                            # -fno-omit-frame-pointer, -march=/-mtune=cpu (native)
 make graph            # renders test.c and opens in zathura (interactive; avoid in automation)
@@ -544,6 +550,35 @@ make clean
   the caller pins it before releasing the arguments.
 - `sqrt`/`sqrtf` (the library's): `FSqrt` and the call only when the
   result is NaN, so `errno` is still set (`-fno-builtin`).
+
+## The build system (read before touching `project.c`)
+
+- `xcc build [step...] [-Dname=value] [-j N] [-v] [--clean]` in a
+  directory with a build.c. The runner (build.c + lib/xcc_build.c,
+  compiled through the object cache, linked by `cc`, kept in
+  `.xcc-cache/runner/` by their objects' keys) is run with a graph file
+  and the `-D` values; it writes the graph as tab-separated records (see
+  the comment of lib/xcc_build.c), which `read_graph` reads.
+- Object cache: a manifest (`.xcc-cache/m/<key>`) per (compiler, flags,
+  include dirs, defines, source path and contents); it lists every file
+  the compilation read (`compile_deps`: from the preprocessor's
+  inclusions) with size, time and contents' hash, and the object
+  (`.xcc-cache/o/<key>.o`, the key also covering every file read). A hit
+  needs every file's contents unchanged (`file_now`: hashed once per
+  build). The compiler is identified by the hash of its own binary.
+  Not tracked yet: headers that would be found earlier in the search
+  path if they appeared, and `__DATE__`/`__TIME__`.
+- Archives (`ar`) and links (`cc`) are redone only when their command or
+  an input file changed (`.xcc-cache/link/`). Libraries come before the
+  executables; an executable links its libraries' system libraries.
+- Threads: POSIX threads (not C11 threads: sanitizers only see pthreads).
+  What compiling shares or keeps globally must be thread-safe: the
+  `pp_cache` (a mutex around lookups and what is learnt about a file:
+  `#pragma once`, include guards), the long double constant table
+  (`_Thread_local`, freed by `ir_thread_cleanup`), no `localtime`-style
+  static buffers. Each job's diagnostics go to its own `open_memstream`
+  and are printed whole. Check with `-fsanitize=thread` on a parallel
+  build of xcc itself.
 
 ## Code style
 

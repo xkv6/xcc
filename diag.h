@@ -2,6 +2,7 @@
 #define DIAG_H
 
 #include <stdarg.h>
+#include <stdio.h>
 #include "utils.h"
 
 /*
@@ -47,6 +48,7 @@ struct diag {
 	u32 warnings;
 	u32 max_errors; /* stop after this many errors (0 = unlimited) */
 	bool color;
+	FILE *out;      /* where diagnostics go (stderr; a build job's buffer) */
 	/* Cache of the last computed position, so that consecutive
 	 * diagnostics don't rescan the file from the beginning. */
 	u32 cache_offset, cache_row, cache_line_start;

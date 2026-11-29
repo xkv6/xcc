@@ -219,16 +219,24 @@ static u64 zext_bits(i64 v, u32 bits)
  * numbering still works). Index 0 is +0.0, like all-zero bits for the
  * other types. Shared by all functions (the values are few). Folding uses
  * the host's long double, which must be the x87 format for now (a
- * software 80-bit float would lift that).
+ * software 80-bit float would lift that). Per thread: each thread of a
+ * build compiles its own translation units.
  */
 _Static_assert(LDBL_MANT_DIG == 64, "folding long double needs an x87 host long double");
 
-static struct {
+static _Thread_local struct {
 	u8 (*v)[16];       /* 10 bytes of each value, 6 zeros */
 	u32 n, cap;
 	u32 *table;        /* index + 1, by hash */
 	u32 table_cap;
 } f80s;
+
+void ir_thread_cleanup(void)
+{
+	free(f80s.v);
+	free(f80s.table);
+	memset(&f80s, 0, sizeof(f80s));
+}
 
 static u32 f80_hash(const u8 *b)
 {

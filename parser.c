@@ -494,6 +494,37 @@ static void parser_sync(struct parser *p)
 	}
 }
 
+/*
+ * After a failed expression statement: to the `;` that ends it, groups
+ * balanced (a compound literal's `}` is not the end of the block), or up
+ * to an unmatched `}` (the block's).
+ */
+static void sync_expression_statement(struct parser *p)
+{
+	if (p->prev.type == TOKEN_SEMICOLON)
+		return; /* (the error already resynchronized: past the end of the statement) */
+	if (p->prev.type != TOKEN_RCURLY) {
+		parser_sync(p);
+		return;
+	}
+	u32 depth = 0;
+	while (p->tok.type != TOKEN_END) {
+		enum token_type k = p->tok.type;
+		if (k == TOKEN_LPAREN || k == TOKEN_LSQUARE || k == TOKEN_LCURLY) {
+			depth++;
+		} else if (k == TOKEN_RPAREN || k == TOKEN_RSQUARE || k == TOKEN_RCURLY) {
+			if (!depth && k == TOKEN_RCURLY)
+				return;
+			if (depth)
+				depth--;
+		} else if (k == TOKEN_SEMICOLON && !depth) {
+			advance(p);
+			return;
+		}
+		advance(p);
+	}
+}
+
 /* Report "expected X" at the current token and resynchronize. */
 static void error_expected(struct parser *p, const char *what)
 {
@@ -6258,7 +6289,7 @@ static void parse_statement_inner(struct parser *p)
 	}
 
 	if (!parse_expression(p, &v)) {
-		parser_sync(p);
+		sync_expression_statement(p);
 		return;
 	}
 	rvalue(p, &v); /* `x;` reads x (it matters for volatile objects) */
@@ -7463,6 +7494,30 @@ static bool init_fill(struct parser *p, type_id *tp, u32 offset, struct init_lis
 	return true;
 }
 
+/*
+ * After an error inside a braced list: up to and including its closing
+ * token (nested groups skipped whole), so that the statement around it
+ * resynchronizes where it should, not at this list's `}`.
+ */
+static void skip_to_close(struct parser *p, enum token_type close)
+{
+	u32 depth = 0;
+	while (!match_peek(p, TOKEN_END)) {
+		enum token_type k = p->tok.type;
+		if (k == TOKEN_LCURLY || k == TOKEN_LPAREN || k == TOKEN_LSQUARE) {
+			depth++;
+		} else if (k == TOKEN_RCURLY || k == TOKEN_RPAREN || k == TOKEN_RSQUARE) {
+			if (!depth) {
+				if (k == close)
+					advance(p);
+				return;
+			}
+			depth--;
+		}
+		advance(p);
+	}
+}
+
 static bool init_braced(struct parser *p, type_id *t, u32 offset, struct init_list *l)
 {
 	struct types *ts = &p->types;
@@ -7474,8 +7529,10 @@ static bool init_braced(struct parser *p, type_id *t, u32 offset, struct init_li
 		if (!match_peek(p, TOKEN_RCURLY)) {
 			if (match_peek(p, TOKEN_LCURLY))
 				warning_at(p, p->tok.offset, 1, "too many braces around scalar initializer");
-			if (!init_sub(p, *t, offset, l))
+			if (!init_sub(p, *t, offset, l)) {
+				skip_to_close(p, TOKEN_RCURLY);
 				return false;
+			}
 			if (match(p, TOKEN_COMMA) && !match_peek(p, TOKEN_RCURLY)) {
 				warning_at(p, p->tok.offset, p->tok.length, "excess elements in scalar initializer");
 				skip_excess(p, l);
@@ -7485,8 +7542,10 @@ static bool init_braced(struct parser *p, type_id *t, u32 offset, struct init_li
 		}
 		return expect_closing(p, TOKEN_RCURLY, "'}'", open);
 	}
-	if (!init_fill(p, t, offset, l, true))
+	if (!init_fill(p, t, offset, l, true)) {
+		skip_to_close(p, TOKEN_RCURLY);
 		return false;
+	}
 	return expect_closing(p, TOKEN_RCURLY, "'}'", open);
 }
 

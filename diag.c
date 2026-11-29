@@ -16,6 +16,7 @@ void diag_init(struct diag *d, const char *filename, const char *source, u32 siz
 	d->size = size;
 	d->max_errors = 20;
 	d->color = isatty(STDERR_FILENO) && !(no_color && no_color[0]);
+	d->out = stderr;
 	d->cache_row = 1;
 	d->shown_file = -1;
 	d->fcache_file = UINT32_MAX;
@@ -100,7 +101,7 @@ static void print_include_chain(struct diag *d, i32 file)
 		chain[n++] = f;
 	while (n--) {
 		const struct diag_file *f = &d->files[chain[n]];
-		fprintf(stderr, "In file included from %s:%u:\n", d->files[f->parent].name, f->parent_line);
+		fprintf(d->out, "In file included from %s:%u:\n", d->files[f->parent].name, f->parent_line);
 	}
 }
 
@@ -111,32 +112,32 @@ static void print(struct diag *d, enum diag_kind kind, const char *name, u32 row
 	static const char *const colors[] = { "\x1b[1;31m", "\x1b[1;35m", "\x1b[1;36m", "\x1b[1;31m" };
 	u32 column = offset - line_start + 1;
 
-	fprintf(stderr, "%s%s:%u:%u:%s %s%s:%s ", BOLD(d), name, row, column, RESET(d),
+	fprintf(d->out, "%s%s:%u:%u:%s %s%s:%s ", BOLD(d), name, row, column, RESET(d),
 		d->color ? colors[kind] : "", names[kind], RESET(d));
 	if (d->color && kind != DIAG_NOTE)
-		fputs(BOLD(d), stderr);
-	vfprintf(stderr, fmt, ap);
-	fprintf(stderr, "%s\n", RESET(d));
+		fputs(BOLD(d), d->out);
+	vfprintf(d->out, fmt, ap);
+	fprintf(d->out, "%s\n", RESET(d));
 
 	/* Source line with the range underlined. */
 	u32 line_end = line_start;
 	while (line_end < size && text[line_end] != '\n')
 		line_end += 1;
 	if (!(line_start == line_end && offset >= size)) { /* at end of file on an empty line: nothing to show */
-		fprintf(stderr, "%5u | %.*s\n", row, (int)(line_end - line_start), text + line_start);
-		fputs("      | ", stderr);
+		fprintf(d->out, "%5u | %.*s\n", row, (int)(line_end - line_start), text + line_start);
+		fputs("      | ", d->out);
 		for (u32 i = line_start; i < offset && i < line_end; i++)
-			fputc(text[i] == '\t' ? '\t' : ' ', stderr);
-		fprintf(stderr, "%s^", GREEN(d));
+			fputc(text[i] == '\t' ? '\t' : ' ', d->out);
+		fprintf(d->out, "%s^", GREEN(d));
 		for (u32 i = offset + 1; i < offset + length && i < line_end; i++)
-			fputc('~', stderr);
-		fprintf(stderr, "%s\n", RESET(d));
+			fputc('~', d->out);
+		fprintf(d->out, "%s\n", RESET(d));
 	}
 
 	if (kind == DIAG_ERROR || kind == DIAG_FATAL) {
 		d->errors += 1;
 		if (d->max_errors && d->errors >= d->max_errors) {
-			fprintf(stderr, "%s%s:%s %sfatal error:%s too many errors emitted, stopping now\n",
+			fprintf(d->out, "%s%s:%s %sfatal error:%s too many errors emitted, stopping now\n",
 				BOLD(d), name, RESET(d), d->color ? colors[DIAG_ERROR] : "", RESET(d));
 			exit(1);
 		}

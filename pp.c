@@ -57,6 +57,7 @@ void pp_cache_init(struct pp_cache *c)
 	memset(c, 0, sizeof(*c));
 	c->table_cap = 64;
 	c->table = xcalloc(c->table_cap, sizeof(*c->table));
+	pthread_mutex_init(&c->lock, NULL);
 }
 
 void pp_cache_free(struct pp_cache *c)
@@ -71,6 +72,7 @@ void pp_cache_free(struct pp_cache *c)
 	free(c->files);
 	free(c->table);
 	memset(c, 0, sizeof(*c));
+	pthread_mutex_destroy(&c->lock);
 }
 
 /* Read a file; remove the backslash-newlines (translation phase 2), remembering where. */
@@ -130,8 +132,18 @@ static void load_file(struct pp_file *f)
 	f->nsplices = nsplices;
 }
 
-/* The file at `path` (read on first use; NULL if it does not exist). */
+static struct pp_file *cache_get_locked(struct pp_cache *c, const char *path);
+
+/* The file at `path` (read on first use; NULL if it does not exist). Its text never changes once read. */
 static struct pp_file *cache_get(struct pp_cache *c, const char *path)
+{
+	pthread_mutex_lock(&c->lock);
+	struct pp_file *f = cache_get_locked(c, path);
+	pthread_mutex_unlock(&c->lock);
+	return f;
+}
+
+static struct pp_file *cache_get_locked(struct pp_cache *c, const char *path)
 {
 	u32 len = (u32)strlen(path);
 	u32 h = hash_bytes(path, len);
@@ -2140,8 +2152,12 @@ static void do_include(struct pp *pp, struct src *s, struct ptok directive, bool
 	mark_included(pp, idx, false);
 
 	/* Not entered again: #pragma once, or an include guard that is defined. */
-	bool skip = f->once && pp->included[idx];
-	if (!skip && f->guard && lookup(pp, intern(pp, f->guard, (u32)strlen(f->guard)), PP_DEP_TESTED))
+	pthread_mutex_lock(&pp->cache->lock);
+	bool once = f->once;
+	const char *guard = f->guard; /* (set once, never changed) */
+	pthread_mutex_unlock(&pp->cache->lock);
+	bool skip = once && pp->included[idx];
+	if (!skip && guard && lookup(pp, intern(pp, guard, (u32)strlen(guard)), PP_DEP_TESTED))
 		skip = true;
 	if (skip) {
 		u32 r = new_include(pp, s->file, (i32)s->inc, line);
@@ -2171,8 +2187,11 @@ static void do_pragma_text(struct pp *pp, struct src *s, const char *text, u32 l
 	}
 	while (len && (text[len - 1] == ' ' || text[len - 1] == '\t'))
 		len--;
-	if (len == 4 && memcmp(text, "once", 4) == 0 && s->f)
+	if (len == 4 && memcmp(text, "once", 4) == 0 && s->f) {
+		pthread_mutex_lock(&pp->cache->lock);
 		s->f->once = true;
+		pthread_mutex_unlock(&pp->cache->lock);
+	}
 }
 
 static void do_line(struct pp *pp, struct src *s, struct ptok directive)
@@ -2350,11 +2369,16 @@ static void finish_src(struct pp *pp)
 		struct cond *c = &pp->conds[--pp->nconds];
 		report(pp, DIAG_ERROR, c->file, c->pos, 2, "unterminated conditional directive");
 	}
-	if (s->guard == G_CLOSED && s->f && !s->f->guard) {
-		const struct name *n = &pp->names[s->guard_name];
-		s->f->guard = xmalloc(n->len + 1);
-		memcpy(s->f->guard, n->s, n->len);
-		s->f->guard[n->len] = '\0';
+	if (s->guard == G_CLOSED && s->f) {
+		pthread_mutex_lock(&pp->cache->lock);
+		if (!s->f->guard) {
+			const struct name *n = &pp->names[s->guard_name];
+			char *g = xmalloc(n->len + 1);
+			memcpy(g, n->s, n->len);
+			g[n->len] = '\0';
+			s->f->guard = g;
+		}
+		pthread_mutex_unlock(&pp->cache->lock);
 	}
 	pp->nsrcs--;
 	if (pp->nsrcs && !s->silent) {
@@ -2524,7 +2548,8 @@ bool pp_run(struct pp_cache *c, const struct pp_options *o, const char *path, st
 	memset(out, 0, sizeof(*out));
 
 	time_t now = time(NULL);
-	struct tm *tm = localtime(&now);
+	struct tm tm_now;
+	struct tm *tm = localtime_r(&now, &tm_now); /* (not localtime: build threads run this at once) */
 	static const char *const months[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
 					      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 	if (tm) {

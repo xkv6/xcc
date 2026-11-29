@@ -11,7 +11,9 @@ SRC:=xcc.c\
      ir.c\
      cg.c\
      x86.c\
-     elf.c
+     elf.c\
+     compile.c\
+     project.c
 
 OBJ:=$(SRC:.c=.o)
 DEP:=$(SRC:.c=.d) tests/ir_test.d
@@ -25,8 +27,9 @@ xcc: $(OBJ)
 %.o: %.c
 	$(CC) $(CFLAGS) $(XCC_DEFS) -MMD -MP -c $< -o $@
 
-# xcc's own headers (stddef.h, stdarg.h, ...), found before the system's.
-xcc.o: XCC_DEFS = -DXCC_INCLUDE_DIR='"$(CURDIR)/include"'
+# xcc's own headers (stddef.h, stdarg.h, xcc/build.h...), found before the system's;
+# lib/: what build.c runners are linked with.
+compile.o project.o: XCC_DEFS = -DXCC_INCLUDE_DIR='"$(CURDIR)/include"' -DXCC_LIB_DIR='"$(CURDIR)/lib"'
 
 .PHONY: all graph clean check fuzz
 # Differential fuzzing against the system C compiler (needs python3).
@@ -39,6 +42,7 @@ fuzz: xcc
 check: xcc tests/ir_test
 	./tests/ir_test
 	./tests/run.sh
+	./tests/build.sh
 
 tests/ir_test: tests/ir_test.o ir.o mem.o
 	$(CC) $(LDFLAGS) tests/ir_test.o ir.o mem.o -o $@ $(LIBS)

@@ -386,6 +386,8 @@ void ir_prune_unreachable(struct ir *ir);
 
 /* Delete values nothing observable depends on (incl. dead cycles through Phis). */
 void ir_remove_dead(struct ir *ir);
+/* Free what the IR keeps per thread (the long double constants): at the end of a thread that compiled. */
+void ir_thread_cleanup(void);
 /* Induction variables: widened counters, multiplications made additions (end of each function). */
 void ir_strength_reduce(struct ir *ir);
 

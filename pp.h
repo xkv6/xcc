@@ -1,6 +1,7 @@
 #ifndef PP_H
 #define PP_H
 
+#include <pthread.h>
 #include "utils.h"
 #include "diag.h"
 
@@ -35,6 +36,7 @@ struct pp_options {
 struct pp_file;
 
 struct pp_cache {
+	pthread_mutex_t lock;        /* shared by the threads of a build: lookups, and the facts learnt about a file */
 	struct pp_file **files;
 	u32 nfiles, cap;
 	u32 *table;        /* by path: file index + 1, 0 = empty */

@@ -1,0 +1,13 @@
+tests/cases/diag_compound_literal_recovery.c:5:33: error: use of undeclared identifier 'NULL'
+    5 | 	use((const char *[]){ "world", NULL });
+      | 	                               ^~~~
+tests/cases/diag_compound_literal_recovery.c:11:6: error: use of undeclared identifier 'nope'
+   11 | 	use(nope);
+      | 	    ^~~~
+tests/cases/diag_compound_literal_recovery.c:12:18: error: use of undeclared identifier 'nope'
+   12 | 	use((int[]){ 1, nope }[0]);
+      | 	                ^~~~
+tests/cases/diag_compound_literal_recovery.c:13:18: error: use of undeclared identifier 'nope'
+   13 | 	int a[2] = { 1, nope };
+      | 	                ^~~~
+exit: 1

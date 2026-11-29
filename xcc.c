@@ -16,6 +16,8 @@
 #include "pp.h"
 #include "cg.h"
 #include "obj.h"
+#include "compile.h"
+#include "project.h"
 
 /* Print each function's graph as a cluster of one digraph, as soon as it is built. */
 struct dot_output {
@@ -68,39 +70,8 @@ static void emit_global(void *ctx, const struct global_info *g)
 	d->globals += 1;
 }
 
-/* Machine code: each function as soon as it is parsed, the data at the end. */
-struct code_output {
-	struct obj obj;
-	struct cg cg;
-};
-
-static void code_function(void *ctx, const struct ir *ir, const char *name, u32 name_length, bool is_static)
-{
-	struct code_output *c = ctx;
-	u32 sym = obj_symbol(&c->obj, name, name_length);
-	c->obj.syms[sym].bind = is_static ? OBJ_LOCAL : OBJ_GLOBAL;
-	cg_function(&c->cg, ir, sym);
-}
-
-static void code_global(void *ctx, const struct global_info *g)
-{
-	struct code_output *c = ctx;
-	struct obj *o = &c->obj;
-	enum obj_section_kind s = g->is_thread_local ? (g->data ? SEC_TDATA : SEC_TBSS)
-				  : g->is_readonly ? (g->nrelocs ? SEC_RELRO : SEC_RODATA)
-				  : g->data ? SEC_DATA : SEC_BSS;
-	if (!g->data && (s == SEC_RODATA || s == SEC_RELRO))
-		s = SEC_RODATA;
-	u64 at = obj_append(o, s, g->data, g->size, g->align);
-	u32 sym = obj_symbol(o, g->name, g->name_length);
-	obj_define(o, sym, s, at, g->size, g->is_static ? OBJ_LOCAL : OBJ_GLOBAL, g->is_thread_local ? OBJ_TLS : OBJ_OBJECT);
-	for (u32 i = 0; i < g->nrelocs; i++)
-		obj_reloc(o, s, at + g->relocs[i].offset, obj_symbol(o, g->relocs[i].symbol, g->relocs[i].symbol_length),
-			  c->cg.t->abs64_reloc, g->relocs[i].addend);
-}
-
 /* Run a program (the linker) and wait for it. */
-static bool run_program(char *const *argv)
+bool run_program(char *const *argv)
 {
 	pid_t pid;
 	extern char **environ;
@@ -144,12 +115,10 @@ static void usage(FILE *out)
 	      "  -h            show this help\n"
 	      "\n"
 	      "Several files are compiled in one process, sharing what was read of their headers.\n"
+	      "xcc build [steps] [options]: build the project described by ./build.c (see xcc build --help).\n"
 	      "Without a file, ./test.c is compiled. Set NO_COLOR to disable colors.\n", out);
 }
 
-#ifndef XCC_INCLUDE_DIR
-#define XCC_INCLUDE_DIR "include"
-#endif
 
 /* Lists of option strings (pointers into argv). */
 struct strs {
@@ -201,47 +170,24 @@ static void print_deps(const struct diag *d, const struct pp_result *r)
 
 int main(int argc, char **argv)
 {
-	struct options opt = { 0 };
-	struct strs files = { 0 }, incs = { 0 }, defs = { 0 }, undefs = { 0 }, sys = { 0 }, link = { 0 };
-	bool only_pp = false, deps = false, nostdinc = false, dot_mode = false, mir = false, stats = false, no_red_zone = false, frame_pointer = false, compile_only = false;
-	const char *output = NULL, *cpu = NULL;
+	if (argc > 1 && strcmp(argv[1], "build") == 0)
+		return project_main(argc - 1, argv + 1);
+
+	struct compile_options co = { 0 };
+	struct strs files = { 0 }, incs = { 0 }, defs = { 0 }, undefs = { 0 }, link = { 0 };
+	bool only_pp = false, deps = false, nostdinc = false, dot_mode = false, compile_only = false;
+	const char *output = NULL;
 
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i];
-		if (strcmp(a, "-Wall") == 0) {
-			opt.wall = true;
-		} else if (strcmp(a, "-Wextra") == 0) {
-			opt.wextra = true;
-		} else if (strcmp(a, "-Werror") == 0) {
-			opt.werror = true;
-		} else if (strcmp(a, "-w") == 0) {
-			opt.no_warnings = true;
+		if (compile_option(&co, a)) {
+			/* (warnings, code generation: shared with build.c's flags) */
 		} else if (strcmp(a, "-E") == 0) {
 			only_pp = true;
 		} else if (strcmp(a, "-c") == 0) {
 			compile_only = true;
 		} else if (strcmp(a, "--dot") == 0) {
 			dot_mode = true;
-		} else if (strcmp(a, "--mir") == 0) {
-			mir = true;
-		} else if (strcmp(a, "--stats") == 0) {
-			stats = true;
-		} else if (strcmp(a, "-fno-builtin") == 0) {
-			opt.no_builtin = true;
-		} else if (strcmp(a, "-fno-inline") == 0) {
-			opt.no_inline = true;
-		} else if (strncmp(a, "-finline-limit=", 15) == 0) {
-			opt.inline_limit = (u32)atoi(a + 15);
-		} else if (strcmp(a, "-mno-red-zone") == 0) {
-			no_red_zone = true;
-		} else if (strcmp(a, "-mred-zone") == 0) {
-			no_red_zone = false;
-		} else if (strncmp(a, "-march=", 7) == 0 || strncmp(a, "-mtune=", 7) == 0) {
-			cpu = a + 7; /* (-mtune and -march: the same for now, no instruction set extension is used) */
-		} else if (strcmp(a, "-fno-omit-frame-pointer") == 0) {
-			frame_pointer = true;
-		} else if (strcmp(a, "-fomit-frame-pointer") == 0) {
-			frame_pointer = false;
 		} else if (strcmp(a, "--pp-deps") == 0) {
 			deps = true;
 		} else if (strcmp(a, "-nostdinc") == 0) {
@@ -252,8 +198,6 @@ int main(int argc, char **argv)
 				return 1;
 			}
 			output = argv[++i];
-		} else if (a[0] == '-' && (a[1] == 'O' || a[1] == 'g' || strncmp(a, "-std=", 5) == 0)) {
-			/* accepted for compatibility: xcc always optimizes, has no debug info yet, is C11 */
 		} else if (a[0] == '-' && (a[1] == 'l' || a[1] == 'L')) {
 			if (!a[2] && i + 1 < argc) {
 				strs_add(&link, a);
@@ -289,16 +233,15 @@ int main(int argc, char **argv)
 		fprintf(stderr, "xcc: error: cannot specify '-o' with '-c' and several files\n");
 		return 1;
 	}
-	if (!nostdinc) {
-		/* xcc's own headers (stddef.h, stdarg.h...) come before the system's. */
-		strs_add(&sys, XCC_INCLUDE_DIR);
-		strs_add(&sys, "/usr/local/include");
-		strs_add(&sys, "/usr/include/x86_64-linux-gnu");
-		strs_add(&sys, "/usr/include");
+	if (co.cpu && !compile_cpu_known(co.cpu)) {
+		fprintf(stderr, "xcc: error: unknown processor '%s' in -march=/-mtune=\n", co.cpu);
+		return 1;
 	}
+	u32 nsys = 0;
+	const char *const *sys = nostdinc ? NULL : compile_system_dirs(&nsys);
 
 	struct pp_options ppo = {
-		.include_dirs = incs.v, .ninclude = incs.n, .system_dirs = sys.v, .nsystem = sys.n,
+		.include_dirs = incs.v, .ninclude = incs.n, .system_dirs = sys, .nsystem = nsys,
 		.defines = defs.v, .ndefines = defs.n, .undefs = undefs.v, .nundefs = undefs.n,
 	};
 	struct pp_cache cache;
@@ -310,6 +253,43 @@ int main(int argc, char **argv)
 	char **temps = xcalloc(files.n + 1, sizeof(*temps));
 
 	for (u32 i = 0; i < files.n; i++) {
+		if (code) {
+			/* the object file: given, next to the source (-c), or temporary (linking) */
+			char *path;
+			if (compile_only) {
+				const char *src = files.v[i], *slash = strrchr(src, '/');
+				const char *base = slash ? slash + 1 : src;
+				size_t n = strlen(base);
+				path = xmalloc(n + 1);
+				memcpy(path, base, n + 1);
+				path[n - 1] = 'o';
+				if (output) {
+					free(path);
+					path = xmalloc(strlen(output) + 1);
+					strcpy(path, output);
+				}
+			} else {
+				const char *tmp = getenv("TMPDIR");
+				if (!tmp || !*tmp)
+					tmp = "/tmp";
+				path = xmalloc(strlen(tmp) + 32);
+				sprintf(path, "%s/xcc-XXXXXX", tmp);
+				int fd = mkstemp(path);
+				if (fd < 0) {
+					fprintf(stderr, "xcc: error: cannot create a temporary file: %s\n", strerror(errno));
+					return 1;
+				}
+				close(fd);
+				temps[i] = path;
+			}
+			bool compiled = compile_file(&cache, &ppo, &co, files.v[i], path, stderr, NULL);
+			ok &= compiled;
+			if (compiled)
+				strs_add(&objects, path);
+			if (compile_only)
+				free(path);
+			continue;
+		}
 		struct diag d;
 		struct pp_result r;
 		diag_init(&d, files.v[i], NULL, 0);
@@ -317,67 +297,10 @@ int main(int argc, char **argv)
 		diag_set_source(&d, r.text, r.size);
 		if (deps)
 			print_deps(&d, &r);
-		if (only_pp) {
+		if (only_pp)
 			fwrite(r.text, 1, r.size, stdout);
-		} else if (!r.fatal && dot_mode) {
-			ok &= parse_translation_unit(r.text, r.size, &d, &opt, emit_function, emit_global, &dot);
-		} else if (!r.fatal) {
-			struct code_output c;
-			obj_init(&c.obj);
-			cg_init(&c.cg, &target_x86_64, &c.obj);
-			c.cg.dump = mir;
-			c.cg.no_red_zone = no_red_zone;
-			c.cg.frame_pointer = frame_pointer;
-			if (cpu && !c.cg.t->tune(&c.cg, cpu)) {
-				fprintf(stderr, "xcc: error: unknown processor '%s' in -march=/-mtune=\n", cpu);
-				return 1;
-			}
-			bool parsed = parse_translation_unit(r.text, r.size, &d, &opt, code_function, code_global, &c);
-			ok &= parsed;
-			if (parsed && pp_ok) {
-				/* the object file: given, next to the source (-c), or temporary (linking) */
-				char *path;
-				if (compile_only) {
-					const char *src = files.v[i], *slash = strrchr(src, '/');
-					const char *base = slash ? slash + 1 : src;
-					size_t n = strlen(base);
-					path = xmalloc(n + 1);
-					memcpy(path, base, n + 1);
-					path[n - 1] = 'o';
-					if (output) {
-						free(path);
-						path = xmalloc(strlen(output) + 1);
-						strcpy(path, output);
-					}
-				} else {
-					const char *tmp = getenv("TMPDIR");
-					if (!tmp || !*tmp)
-						tmp = "/tmp";
-					path = xmalloc(strlen(tmp) + 32);
-					sprintf(path, "%s/xcc-XXXXXX", tmp);
-					int fd = mkstemp(path);
-					if (fd < 0) {
-						fprintf(stderr, "xcc: error: cannot create a temporary file: %s\n", strerror(errno));
-						return 1;
-					}
-					close(fd);
-					temps[i] = path;
-				}
-				if (!elf_write(&c.obj, c.cg.t->elf_machine, path)) {
-					fprintf(stderr, "xcc: error: cannot write '%s': %s\n", path, strerror(errno));
-					ok = false;
-				}
-				strs_add(&objects, path);
-				if (compile_only)
-					free(path);
-			}
-			if (stats)
-				fprintf(stderr, "%s: %" PRIu64 " functions, %" PRIu64 " instructions, %" PRIu64 " moves, %" PRIu64
-					" spill stores, %" PRIu64 " reloads, %" PRIu64 " allocation rounds\n", files.v[i], c.cg.stats.functions,
-					c.cg.stats.insts, c.cg.stats.moves, c.cg.stats.spill_stores, c.cg.stats.reloads, c.cg.stats.rounds);
-			cg_free(&c.cg);
-			obj_free(&c.obj);
-		}
+		else if (!r.fatal)
+			ok &= parse_translation_unit(r.text, r.size, &d, &co.parse, emit_function, emit_global, &dot);
 		ok &= pp_ok;
 		pp_result_free(&r);
 		diag_free(&d);
@@ -412,7 +335,6 @@ int main(int argc, char **argv)
 	free(incs.v);
 	free(defs.v);
 	free(undefs.v);
-	free(sys.v);
 	free(link.v);
 	free(objects.v);
 	return ok ? 0 : 1;
