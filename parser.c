@@ -3192,6 +3192,100 @@ static bool parse_offsetof(struct parser *p, struct token kw, struct value *out)
 	return true;
 }
 
+/* GCC's bit builtins (and __builtin_expect): name after "__builtin_", operation, argument type. */
+static const struct {
+	const char *name;
+	u8 op;            /* NODE_*, or NODE_DEAD for expect */
+	type_id arg;
+} bit_builtins[] = {
+	{ "ctz", NODE_CTZ, TY_UINT }, { "ctzl", NODE_CTZ, TY_ULONG }, { "ctzll", NODE_CTZ, TY_ULLONG },
+	{ "clz", NODE_CLZ, TY_UINT }, { "clzl", NODE_CLZ, TY_ULONG }, { "clzll", NODE_CLZ, TY_ULLONG },
+	{ "popcount", NODE_POPCNT, TY_UINT }, { "popcountl", NODE_POPCNT, TY_ULONG }, { "popcountll", NODE_POPCNT, TY_ULLONG },
+	{ "bswap16", NODE_BSWAP, TY_USHORT }, { "bswap32", NODE_BSWAP, TY_UINT }, { "bswap64", NODE_BSWAP, TY_ULONG },
+	{ "expect", NODE_DEAD, TY_LONG },
+};
+
+static i32 bit_builtin(struct parser *p, struct token name)
+{
+	for (u32 i = 0; i < sizeof(bit_builtins) / sizeof(bit_builtins[0]); i++) {
+		usize n = strlen(bit_builtins[i].name);
+		if (name.length == 10 + n && !memcmp(p->lex.source + name.offset + 10, bit_builtins[i].name, n))
+			return (i32)i;
+	}
+	return -1;
+}
+
+/*
+ * __builtin_ctz(x) and its kin: one operation (bsf, bsr, popcnt, bswap),
+ * folded for a constant (an integer constant expression then, as in GCC;
+ * ctz/clz of 0 are undefined and stay operations). __builtin_expect(x, c)
+ * is x (no profile is used).
+ */
+static bool parse_bit_builtin(struct parser *p, struct token name, struct value *out)
+{
+	struct types *ts = &p->types;
+	i32 k = bit_builtin(p, name);
+	enum ir_op op = (enum ir_op)bit_builtins[k].op;
+	type_id arg = bit_builtins[k].arg;
+	struct token open = p->tok;
+	advance(p);
+	struct value v;
+	if (!parse_assignment(p, &v))
+		return false;
+	rvalue(p, &v);
+	if (!type_is_integer(ts, v.type)) {
+		error_value(p, v, "passing '%s' to parameter of incompatible type '%s'", tname(p, v.type, NULL), tname(p, arg, NULL));
+		parser_sync(p);
+		return false;
+	}
+	v = convert(p, v, arg);
+	if (op == NODE_DEAD) {
+		/* __builtin_expect(x, c): the hint is evaluated (it is an expression) and dropped */
+		if (!is_imm(v))
+			pin(p, v.node);
+		struct value c;
+		bool ok = expect(p, TOKEN_COMMA, "','") && parse_assignment(p, &c);
+		if (!is_imm(v))
+			unpin(p, v.node);
+		if (!ok) {
+			parser_sync(p);
+			return false;
+		}
+		rvalue(p, &c);
+		discard(p, c);
+	}
+	if (!expect_closing(p, TOKEN_RPAREN, "')'", open))
+		return false;
+	u32 begin = name.offset, end = prev_end(p);
+	if (op == NODE_DEAD) {
+		v.begin = begin;
+		v.end = end;
+		*out = v;
+		return true;
+	}
+	type_id rt = op == NODE_BSWAP ? arg : TY_INT;
+	struct ctype at = irt(p, arg), t = irt(p, rt);
+	if (op == NODE_BSWAP && at.bits == 16) {
+		/* (a 16-bit swap: of the 32-bit value, shifted back) */
+		struct value w = convert(p, v, TY_UINT);
+		ir_ref x = materialize(p, w);
+		ir_ref s = ir_unary(&p->ir, NODE_BSWAP, IR_I32, x);
+		ir_ref r = ir_binary(&p->ir, NODE_SHR, s, ir_const(&p->ir, IR_I32, 16));
+		struct value sv = from_node(p, r, TY_UINT, begin, end, is_imm(v) ? v.flags & V_ICE : 0);
+		*out = convert(p, sv, TY_USHORT);
+		out->begin = begin;
+		out->end = end;
+		return true;
+	}
+	i64 folded;
+	if (is_imm(v) && ir_fold(op, at, t, v.imm, 0, &folded)) {
+		*out = imm_value(rt, folded, begin, end, v.flags & V_ICE);
+		return true;
+	}
+	*out = from_node(p, ir_unary(&p->ir, op, t, materialize(p, v)), rt, begin, end, 0);
+	return true;
+}
+
 /* The va_list argument of a va_* builtin: its address (the array decays). */
 static bool va_list_arg(struct parser *p, struct token builtin, ir_ref *addr)
 {
@@ -3399,6 +3493,9 @@ static bool parse_identifier(struct parser *p, struct value *out)
 		return parse_va_builtin(p, name, out);
 	if (index < 0 && spelled(p, name, "__builtin_offsetof") && match_peek(p, TOKEN_LPAREN))
 		return parse_offsetof(p, name, out);
+	if (index < 0 && name.length > 10 && !memcmp(p->lex.source + name.offset, "__builtin_", 10) && match_peek(p, TOKEN_LPAREN)
+			&& bit_builtin(p, name) >= 0)
+		return parse_bit_builtin(p, name, out);
 	if (index < 0 && is_qualified(p, name)) {
 		/* (in a C file, the qualified name itself was the error) */
 		if (extended_file(p, file_at(p, name.offset)))
@@ -7198,7 +7295,12 @@ static void scan_address_taken(struct parser *p)
 				u32 start = i;
 				while (scan_class[(u8)src[i]] == SC_IDENT)
 					i++;
-				if (i > start && !(src[start] >= '0' && src[start] <= '9'))
+				/* `&p->x`, `&p[i]`: the address of what p points to, not of p (an array is in memory anyway) */
+				u32 after = i;
+				while (scan_class[(u8)src[after]] == SC_SPACE)
+					after++;
+				bool through = (src[after] == '-' && src[after + 1] == '>') || src[after] == '[';
+				if (i > start && !through && !(src[start] >= '0' && src[start] <= '9'))
 					mark_address_taken(p, symbols_intern(&p->syms, start, i - start));
 			}
 			binary = false;
@@ -7409,6 +7511,8 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 	p->func_global = -1;
 	release_vlas(p);
 	ir_prune_unreachable(ir);
+	ir_simplify_control(ir);
+	ir_thread_jumps(ir);
 	ir_simplify_control(ir);
 	ir_optimize_memory(ir);
 	ir_remove_dead(ir);

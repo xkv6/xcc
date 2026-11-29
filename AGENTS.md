@@ -265,7 +265,8 @@ make clean
   `ir_optimize_memory()` (end of function): dead overwritten stores and
   write-only private slots.
 - Parser: only variables whose address is taken (prescan of `&name` in the
-  body, `scan_address_taken`), aggregates and volatile locals live in memory
+  body, `scan_address_taken`; not `&p->x` or `&p[i]`, which take what p
+  points to), aggregates and volatile locals live in memory
   (`entity.in_memory`, `entity.addr` = slot or `entity.global`). Lvalues are
   lazy (`V_LVAL` + `value.addr`): `rvalue()` loads/decays at exactly the
   points C converts lvalues; `sizeof`, `&`, `++`/`--` and assignment targets
@@ -520,6 +521,14 @@ make clean
   JCC erratum (`-march=`/`-mtune=` skylake..cometlake, or `native` on
   one: `x86_tune`; multi-byte nops; off for generic x86-64); branch relaxation in
   two passes (rel8 where the previous pass says it fits, verified).
+- In-block order and anti-dependences: a load goes before a later
+  producer that may write what it reads, except one its address depends
+  on (`after_producers`): it was built after it, so its memory state
+  skipped the producer only where they were proven apart (a slot still
+  private then; `ir_may_clobber` sees its final escape). Ignoring that
+  made a cycle that dropped a Clear's order (`run_sched_antidep.c`).
+- x86 isel: `x * 2^k` is a shift; a load used only by an extension is
+  read by it (`movzx r, [m]`); Copy/Clear addresses fold into operands.
 - Rematerializable values (addresses, float constants) are scheduled like
   other values when that takes them out of a loop without calls, else
   computed at each use (`kind` K_REMAT).
@@ -557,6 +566,16 @@ make clean
   turn up to depth 4, via `ir->inline_lookup`). Larger limits grew xcc
   itself faster than they sped it up. A result may be an argument node:
   the caller pins it before releasing the arguments.
+- Jump threading (`ir_thread_jumps`, after `ir_simplify_control`): an If
+  on a Phi of its own Region whose other users are none (`a && b`,
+  `a || b`): the inputs that are constants go straight to their side, the
+  others keep a smaller If. Booleans: `x != 0`/`x == 0` of a value known
+  to be 0/1 (`is_boolean`: comparisons, `_Bool` truncations, Phis of
+  them; a Phi missing an input is not known) are `x`/`x ^ 1`.
+- Bit builtins (`__builtin_ctz/clz/popcount[l|ll]`, `bswap16/32/64`,
+  `__builtin_expect`): `NODE_CTZ/CLZ/POPCNT/BSWAP`, folded (ctz/clz of 0
+  never), bsf/bsr/bswap; popcnt with `-march` (not `-mtune`) for a
+  processor that has it (`g->popcnt`), else bit-parallel sums.
 - `sqrt`/`sqrtf` (the library's): `FSqrt` and the call only when the
   result is NaN, so `errno` is still set (`-fno-builtin`).
 

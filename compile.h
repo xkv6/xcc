@@ -17,6 +17,7 @@ struct compile_options {
 	bool mir, stats;           /* --mir, --stats (to the diagnostics stream) */
 	bool no_red_zone, frame_pointer;
 	const char *cpu;           /* -march=/-mtune=, or NULL */
+	bool arch;                 /* it was -march: its instruction set may be used */
 	bool no_whole_project;     /* -fno-whole-project: xcc build inlines nothing from other files */
 	bool freestanding;         /* -ffreestanding (or a bare target): no hosted library assumed */
 	bool no_os;                /* --target=x86_64-elf: no operating system (implies freestanding) */

@@ -174,6 +174,8 @@ struct cg {
 	bool frame_pointer;            /* -fno-omit-frame-pointer: always a frame pointer */
 	/* tuning for a processor model (-march=/-mtune=; the target sets it): */
 	bool branch_align;             /* keep branches in loops within 32-byte blocks (Intel's JCC erratum) */
+	bool arch;                     /* the processor is -march (instructions it has may be used), not only -mtune */
+	bool popcnt;                   /* the popcnt instruction may be used */
 	u64 allocatable[RC_COUNT];     /* this function's (the target may add a register it doesn't need, e.g. rbp) */
 	u32 rodata_sym;                /* the .rodata section symbol (constants), + 1 */
 

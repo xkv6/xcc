@@ -51,8 +51,10 @@ bool compile_option(struct compile_options *o, const char *a)
 		o->frame_pointer = true;
 	else if (strcmp(a, "-fomit-frame-pointer") == 0)
 		o->frame_pointer = false;
-	else if (strncmp(a, "-march=", 7) == 0 || strncmp(a, "-mtune=", 7) == 0)
-		o->cpu = a + 7; /* (the same for now: no instruction set extension is used) */
+	else if (strncmp(a, "-march=", 7) == 0 || strncmp(a, "-mtune=", 7) == 0) {
+		o->cpu = a + 7;
+		o->arch = a[2] == 'a'; /* (-march: its instructions too; -mtune: only tuned for it) */
+	}
 	else if (strcmp(a, "-fno-whole-project") == 0)
 		o->no_whole_project = true;
 	else if (strcmp(a, "-fwhole-project") == 0)
@@ -203,6 +205,7 @@ bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const st
 		c.cg.no_red_zone = co->no_red_zone;
 		c.cg.general_regs_only = co->parse.general_regs_only;
 		c.cg.frame_pointer = co->frame_pointer;
+		c.cg.arch = co->arch;
 		if (co->cpu && !c.cg.t->tune(&c.cg, co->cpu)) {
 			fprintf(diag_out, "xcc: error: unknown processor '%s' in -march=/-mtune=\n", co->cpu);
 			ok = false;

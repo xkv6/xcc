@@ -71,6 +71,8 @@ enum {
 	X_X87,       /* long double operation cc (X87_*); the last operand: a 16-byte scratch slot */
 	X_FSQRT,     /* o0 = square root of o1 (float, size 4/8) */
 	X_JTAB,      /* jump to block o[3 + o0] (o0: index, u64 below the count); o1, o2: scratch; a table in .rodata */
+	X_BSF, X_BSR, X_POPCNT, /* o0 = bit index / count of o1 (bsf, bsr: undefined for 0) */
+	X_BSWAP,     /* tied: o0 = o1 with its bytes reversed (size 4/8) */
 	X_COUNT,
 };
 
@@ -79,6 +81,7 @@ static const char *const op_names[] = {
 	"shl", "sar", "shr", "cmp", "test", "setcc", "cmov", "jcc", "jmp", "call", "ret", "div",
 	"fadd", "fsub", "fmul", "fdiv", "ucomi", "fxor", "fzero", "cvti2f", "cvtf2i", "cvtf2f", "u2f", "f2u",
 	"rep movsb", "rep stosb", "alloca", "tlsadd", "vaarg", "vaagg", "vastart", "xchg", "x87", "fsqrt", "jtab",
+	"bsf", "bsr", "popcnt", "bswap",
 };
 
 /*
@@ -678,8 +681,10 @@ static bool is_compare(u8 o)
 static bool is_address_input(const struct ir *ir, ir_ref u, u32 i)
 {
 	switch (op(ir, u)) {
-	case NODE_LOAD: case NODE_VLOAD: case NODE_STORE:
+	case NODE_LOAD: case NODE_VLOAD: case NODE_STORE: case NODE_CLEAR:
 		return i == 2;
+	case NODE_COPY:
+		return i == 2 || i == 3; /* (destination, source: both folded by memory()) */
 	default:
 		return false;
 	}
@@ -752,6 +757,25 @@ static bool foldable_load(struct xs *x, ir_ref load, ir_ref at, struct ctype t)
 	return true;
 }
 
+/* A narrow (or any) integer load read straight by an extension: movzx/movsx r, [m]. */
+static bool foldable_ext_load(struct xs *x, ir_ref load, ir_ref at)
+{
+	const struct ir *ir = x->ir;
+	struct cg *g = x->g;
+	const struct ir_node *l = ir_node(ir, load);
+	if (l->op != NODE_LOAD || l->nout != 1 || l->type.kind != IRT_INT)
+		return false;
+	u32 b = g->block_of[load];
+	if (b == UINT32_MAX || b != g->block_of[at] || x->pos[load] >= x->pos[at])
+		return false;
+	for (u32 k = x->pos[load] + 1; k < x->pos[at]; k++) {
+		u8 o = op(ir, g->sched[b][k]);
+		if (is_mem_like(o) && o != NODE_LOAD)
+			return false;
+	}
+	return true;
+}
+
 /* The input of user u that becomes a memory operand (or 0: none, else its index + 1). */
 static u32 fold_choice(struct xs *x, ir_ref u, ir_ref at)
 {
@@ -776,6 +800,8 @@ static u32 fold_choice(struct xs *x, ir_ref u, ir_ref at)
 		return 0;
 	case NODE_SUB: case NODE_FSUB: case NODE_FDIV:
 		return foldable_load(x, ir_in(ir, u, 1), at, n->type) && ir_in(ir, u, 0) != ir_in(ir, u, 1) ? 2 : 0;
+	case NODE_ZEXT: case NODE_SEXT:
+		return foldable_ext_load(x, ir_in(ir, u, 0), at) ? 1 : 0;
 	default:
 		if (is_int_compare(n->op) && ir_in(ir, u, 0) != ir_in(ir, u, 1)) {
 			struct ctype t = ir_type(ir, ir_in(ir, u, 0));
@@ -802,8 +828,10 @@ static void visit_folding(struct xs *x, struct work *w, ir_ref u, ir_ref at)
 	ir_ref load = ir_in(ir, u, f - 1);
 	x->folded[load] = 1;
 	need_address(x, w, ir_in(ir, load, 2));
-	ir_ref other = ir_in(ir, u, 2 - f);
-	need(x, w, other);
+	if (ir_node(ir, u)->nin > 1) {
+		ir_ref other = ir_in(ir, u, 2 - f);
+		need(x, w, other);
+	}
 }
 
 static void visit_inputs(struct xs *x, struct work *w, ir_ref u)
@@ -1359,6 +1387,106 @@ static void shift(struct xs *x, u16 opc, ir_ref r)
 	m->o[2] = cnt;
 }
 
+/* d = a op b (tied), a new register. */
+static u32 tied_op(struct xs *x, u16 opc, u8 w, u32 a, struct mop b)
+{
+	u32 d = newi(x, w);
+	struct minst *m = emit(x, opc, 3);
+	m->flags = MF_TIED;
+	m->o[0] = mreg(d, w, OF_DEF);
+	m->o[1] = mreg(a, w, OF_USE);
+	m->o[2] = b;
+	return d;
+}
+
+/* An operand for constant c: an immediate if it fits, else a register holding it. */
+static struct mop konst(struct xs *x, i64 c, u8 w)
+{
+	if (fits32(c))
+		return mimm(c, w);
+	u32 r = newi(x, 8);
+	mov(x, mreg(r, 8, OF_DEF), mimm(c, 8));
+	return mreg(r, w, OF_USE);
+}
+
+/* ctz (bsf), clz (bsr, then from the top), popcount (popcnt, or bit-parallel sums), bswap. */
+static void bits(struct xs *x, ir_ref r)
+{
+	const struct ir *ir = x->ir;
+	ir_ref a = ir_in(ir, r, 0);
+	struct ctype at = ir_type(ir, a);
+	u8 w = width(at);
+	u32 v = value(x, a), d = vreg_of(x, r);
+	struct minst *m;
+	switch (op(ir, r)) {
+	case NODE_CTZ:
+	case NODE_CLZ:
+		if (op(ir, r) == NODE_CTZ) {
+			m = emit(x, X_BSF, 2);
+			m->o[0] = mreg(d, w, OF_DEF);
+			m->o[1] = mreg(v, w, OF_USE);
+			return;
+		}
+		{
+			u32 t = newi(x, w);
+			m = emit(x, X_BSR, 2);
+			m->o[0] = mreg(t, w, OF_DEF);
+			m->o[1] = mreg(v, w, OF_USE);
+			m = emit(x, X_XOR, 3); /* (bits - 1) - i, which is (bits - 1) ^ i */
+			m->flags = MF_TIED;
+			m->o[0] = mreg(d, 4, OF_DEF);
+			m->o[1] = mreg(t, 4, OF_USE);
+			m->o[2] = mimm(at.bits - 1, 4);
+		}
+		return;
+	case NODE_POPCNT:
+		if (x->g->popcnt) {
+			m = emit(x, X_POPCNT, 2);
+			m->o[0] = mreg(d, w, OF_DEF);
+			m->o[1] = mreg(v, w, OF_USE);
+			return;
+		}
+		{
+			/* x - ((x >> 1) & 0x55..); (x & 0x33..) + ((x >> 2) & 0x33..); (x + (x >> 4)) & 0x0f..; (x * 0x01..) >> top */
+			bool q = at.bits == 64;
+			i64 m1 = q ? 0x5555555555555555ll : 0x55555555, m2 = q ? 0x3333333333333333ll : 0x33333333;
+			i64 m4 = q ? 0x0f0f0f0f0f0f0f0fll : 0x0f0f0f0f, h = q ? 0x0101010101010101ll : 0x01010101;
+			u32 t = tied_op(x, X_SHR, w, v, mimm(1, 1));
+			t = tied_op(x, X_AND, w, t, konst(x, m1, w));
+			u32 s = tied_op(x, X_SUB, w, v, mreg(t, w, OF_USE));
+			u32 lo = tied_op(x, X_AND, w, s, konst(x, m2, w));
+			u32 hi = tied_op(x, X_SHR, w, s, mimm(2, 1));
+			hi = tied_op(x, X_AND, w, hi, konst(x, m2, w));
+			u32 sum = tied_op(x, X_ADD, w, lo, mreg(hi, w, OF_USE));
+			u32 sh = tied_op(x, X_SHR, w, sum, mimm(4, 1));
+			sum = tied_op(x, X_ADD, w, sum, mreg(sh, w, OF_USE));
+			sum = tied_op(x, X_AND, w, sum, konst(x, m4, w));
+			if (fits32(h)) {
+				u32 p = newi(x, w);
+				m = emit(x, X_IMUL3, 3);
+				m->o[0] = mreg(p, w, OF_DEF);
+				m->o[1] = mreg(sum, w, OF_USE);
+				m->o[2] = mimm(h, w);
+				sum = p;
+			} else {
+				sum = tied_op(x, X_IMUL, w, sum, konst(x, h, w));
+			}
+			m = emit(x, X_SHR, 3);
+			m->flags = MF_TIED;
+			m->o[0] = mreg(d, w, OF_DEF);
+			m->o[1] = mreg(sum, w, OF_USE);
+			m->o[2] = mimm(at.bits - 8, 1);
+		}
+		return;
+	default: /* NODE_BSWAP (32 or 64 bits: 16 is a 32-bit swap shifted, by the parser) */
+		m = emit(x, X_BSWAP, 2);
+		m->flags = MF_TIED;
+		m->o[0] = mreg(d, w, OF_DEF);
+		m->o[1] = mreg(v, w, OF_USE);
+		return;
+	}
+}
+
 static void divide(struct xs *x, ir_ref r, bool sign, bool rem)
 {
 	const struct ir *ir = x->ir;
@@ -1553,6 +1681,18 @@ static void convert(struct xs *x, ir_ref r)
 		return;
 	case NODE_SEXT:
 	case NODE_ZEXT: {
+		if (x->folded[a]) {
+			/* straight from memory: movzx/movsx r, [m] (a 32-bit mov zero-extends) */
+			struct mop mm = memory(x, ir_in(ir, a, 2), (u8)(from.bits / 8));
+			if (n->op == NODE_ZEXT && from.bits == 32) {
+				mov(x, mreg(d, 4, OF_DEF), mm);
+				return;
+			}
+			m = emit(x, n->op == NODE_SEXT ? X_MOVSX : X_MOVZX, 2);
+			m->o[0] = mreg(d, width(to), OF_DEF);
+			m->o[1] = mm;
+			return;
+		}
 		u32 v = value(x, a);
 		if (n->op == NODE_ZEXT && from.bits == 32) {
 			mov(x, mreg(d, 4, OF_DEF), mreg(v, 4, OF_USE)); /* a 32-bit move zero-extends */
@@ -1772,6 +1912,19 @@ static void node(struct xs *x, ir_ref r)
 	case NODE_XOR: binary(x, X_XOR, r); return;
 	case NODE_MUL: {
 		ir_ref c = ir_in(ir, r, 1);
+		i64 cv = ir_is_const(ir, c) ? ir_node(ir, c)->u.value : 0;
+		if (cv > 1 && (cv & (cv - 1)) == 0) {
+			/* x * 2^k: a shift (1 cycle, against imul's 3) */
+			u32 k = 0;
+			while ((1ll << k) != cv)
+				k++;
+			m = emit(x, X_SHL, 3);
+			m->flags = MF_TIED;
+			m->o[0] = mreg(vreg_of(x, r), width(n->type), OF_DEF);
+			m->o[1] = mreg(value(x, ir_in(ir, r, 0)), width(n->type), OF_USE);
+			m->o[2] = mimm(k, 1);
+			return;
+		}
 		if (ir_is_const(ir, c) && fits32(ir_node(ir, c)->u.value)) {
 			u32 a = value(x, ir_in(ir, r, 0));
 			m = emit(x, X_IMUL3, 3);
@@ -1804,6 +1957,9 @@ static void node(struct xs *x, ir_ref r)
 	case NODE_FMUL: binary(x, X_FMUL, r); return;
 	case NODE_FDIV: binary(x, X_FDIV, r); return;
 	case NODE_FNEG: negate_float(x, r); return;
+	case NODE_CTZ: case NODE_CLZ: case NODE_POPCNT: case NODE_BSWAP:
+		bits(x, r);
+		return;
 	case NODE_FSQRT: {
 		u8 w = width(n->type);
 		u32 a = value(x, ir_in(ir, r, 0));
@@ -2109,9 +2265,33 @@ static bool native_cpu(u32 *family, u32 *model, bool *intel)
 	return got_family && got_model;
 }
 
+/* Does this processor (as /proc/cpuinfo lists its flags) have `flag`? */
+static bool native_flag(const char *flag)
+{
+	FILE *f = fopen("/proc/cpuinfo", "r");
+	if (!f)
+		return false;
+	char line[4096];
+	bool has = false;
+	usize n = strlen(flag);
+	while (!has && fgets(line, sizeof(line), f)) {
+		if (strncmp(line, "flags", 5) != 0)
+			continue;
+		for (const char *p = strchr(line, ':'); p && *p; p++)
+			if (p[-1] == ' ' && !strncmp(p, flag, n) && (p[n] == ' ' || p[n] == '\n'))
+				has = true;
+		break;
+	}
+	fclose(f);
+	return has;
+}
+
 static bool x86_tune(struct cg *g, const char *cpu)
 {
 	g->branch_align = false;
+	/* -march: the instructions after the baseline (every model named here, past x86-64 itself, has popcnt) */
+	g->popcnt = g->arch && strcmp(cpu, "x86-64") != 0 && strcmp(cpu, "generic") != 0
+		    && (strcmp(cpu, "native") != 0 || native_flag("popcnt"));
 	if (strcmp(cpu, "native") == 0) {
 		u32 family = 0, model = 0;
 		bool intel;
@@ -2872,6 +3052,19 @@ static void encode(struct emitter *em, struct enc *e, const struct minst *m, u32
 		u8 opc = small ? 0x6b : 0x69;
 		rm_op(e, 0, o[0].size == 8, &opc, 1, o[0].reg, false, &o[1], small ? 1 : 4, false);
 		imm(e, v, small ? 1 : 4);
+		break;
+	}
+	case X_BSF: case X_BSR: case X_POPCNT: {
+		u8 opc[2] = { 0x0f, m->op == X_BSF ? 0xbc : m->op == X_BSR ? 0xbd : 0xb8 };
+		rm_op(e, m->op == X_POPCNT ? 0xf3 : 0, o[0].size == 8, opc, 2, o[0].reg, false, &o[1], 0, false);
+		break;
+	}
+	case X_BSWAP: {
+		u32 hr = hw(o[0].reg);
+		if (o[0].size == 8 || hr >= 8)
+			b8(e, 0x40 | (o[0].size == 8 ? 8 : 0) | (hr >> 3));
+		b8(e, 0x0f);
+		b8(e, (u8)(0xc8 + (hr & 7)));
 		break;
 	}
 	case X_NEG:

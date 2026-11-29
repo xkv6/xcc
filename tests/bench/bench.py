@@ -12,15 +12,22 @@ usage: tests/bench/bench.py [--runs N] [--save FILE] [--compare FILE] [names...]
        (XCC_FLAGS: options for xcc, e.g. -march=native)
 Saved results (JSON) let a later run print the change per benchmark.
 """
-import json, os, resource, subprocess, sys, tempfile, time
+import json, os, re, resource, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 XCC = os.environ.get('XCC', os.path.join(ROOT, 'xcc'))
 CC = os.environ.get('CC', 'gcc')
 XFLAGS = os.environ.get('XCC_FLAGS', '').split()   # e.g. XCC_FLAGS=-march=native
-SRCS = ['xcc', 'mem', 'lexer', 'parser', 'symbol', 'types', 'diag', 'pp', 'ir', 'cg', 'x86', 'elf']
-DEFS = ['-DXCC_INCLUDE_DIR="%s/include"' % ROOT]
+def makefile_sources():
+    # xcc's own sources, as the Makefile lists them (SRC:=a.c\ b.c\ ...)
+    text = open(os.path.join(ROOT, 'Makefile')).read()
+    m = re.search(r'^SRC:=((?:.*\\\n)*.*)$', text, re.M)
+    return [w[:-2] for w in re.findall(r'[\w/]+\.c', m.group(1))]
+
+
+SRCS = makefile_sources()
+DEFS = ['-DXCC_INCLUDE_DIR="%s/include"' % ROOT, '-DXCC_LIB_DIR="%s/lib"' % ROOT]
 
 
 def run(cmd, **kw):

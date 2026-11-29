@@ -114,6 +114,8 @@ enum ir_op {
 	NODE_STACKSAVE,    /* ext: ctrl, mem -> tuple (0: mem, 1: stack position) */
 	NODE_STACKRESTORE, /* ext: ctrl, mem, position -> mem: free what was allocated since the save */
 	NODE_FSQRT,        /* square root of a float (f32/f64), as the instruction does it (no errno) */
+	/* bits (__builtin_*): of an i32/i64 operand; ctz/clz of 0 are undefined (never folded); result i32, bswap the operand's */
+	NODE_CTZ, NODE_CLZ, NODE_POPCNT, NODE_BSWAP,
 	/* a multi-way branch: entry `index` (unsigned, below the table's length: checked before) */
 	NODE_JUMPTABLE,    /* ext: ctrl, index, table (a constant index in ir->tables) -> CProj per target */
 	NODE_COUNT,
@@ -401,6 +403,8 @@ void ir_strength_reduce(struct ir *ir);
 
 /* Remove merges of a single path and empty if/else diamonds. */
 void ir_simplify_control(struct ir *ir);
+/* Jump threading: an If on a Phi of constants and values sends the constant paths straight to their side. */
+void ir_thread_jumps(struct ir *ir);
 
 /* Replace every use of `old` by `replacement`, re-optimize the users, delete `old`. */
 void ir_subsume(struct ir *ir, ir_ref old, ir_ref replacement);

@@ -101,20 +101,13 @@ u64 cg_rodata(struct cg *g, const void *data, u32 size, u32 align)
 
 static u32 popcount64(u64 x)
 {
-	u32 n = 0;
-	for (; x; x &= x - 1)
-		n++;
-	return n;
+	return (u32)__builtin_popcountll(x);
 }
 
+/* (x is not 0) */
 static u32 lowest_bit(u64 x)
 {
-	u32 i = 0;
-	while (!(x & 1)) {
-		x >>= 1;
-		i++;
-	}
-	return i;
+	return (u32)__builtin_ctzll(x);
 }
 
 static bool is_vreg(u32 r)
@@ -493,6 +486,69 @@ static u32 ninputs(const struct ir *ir, ir_ref r)
 	return ir_node(ir, r)->nin;
 }
 
+/*
+ * How far into its block's memory chain a value depends: 1 + the
+ * position of the latest producer its in-block inputs reach (through
+ * values and the memory states of loads), 0 if none. Memoized per block
+ * (`stamp[r] == epoch`: `lp[r]` is known); an iterative depth-first
+ * search (the graph within a block is acyclic: Phis start it).
+ */
+static u32 after_producers(struct cg *g, ir_ref root, u32 b, const u32 *pos, u32 *stamp, u32 epoch, u32 *lp,
+			   ir_ref *stack, u32 *edge, const u8 *kind)
+{
+	const struct ir *ir = g->ir;
+	u32 sp = 0;
+	stack[sp] = root;
+	edge[sp++] = 0;
+	while (sp) {
+		ir_ref r = stack[sp - 1];
+		if (stamp[r] == epoch) {
+			sp--;
+			continue;
+		}
+		u8 o = op_of(ir, r);
+		if (g->block_of[r] != b || (kind[r] != K_FLOAT && kind[r] != K_PINNED) || o == NODE_PHI || o == NODE_PARAM) {
+			lp[r] = 0;
+			stamp[r] = epoch;
+			sp--;
+			continue;
+		}
+		if (is_producer(o)) {
+			lp[r] = pos[r] + 1;
+			stamp[r] = epoch;
+			sp--;
+			continue;
+		}
+		u32 nin = ninputs(ir, r);
+		bool pushed = false;
+		while (edge[sp - 1] < nin) {
+			ir_ref in = ir_in(ir, r, edge[sp - 1]++);
+			if (in && op_of(ir, in) == NODE_PROJ && ir_node(ir, in)->type.kind == IRT_MEM)
+				in = ir_in(ir, in, 0); /* a memory state: its producer */
+			if (in && ir_type(ir, in).kind != IRT_CTRL && stamp[in] != epoch) {
+				stack[sp] = in;
+				edge[sp++] = 0;
+				pushed = true;
+				break;
+			}
+		}
+		if (pushed)
+			continue;
+		u32 v = 0;
+		for (u32 i = 0; i < nin; i++) {
+			ir_ref in = ir_in(ir, r, i);
+			if (in && op_of(ir, in) == NODE_PROJ && ir_node(ir, in)->type.kind == IRT_MEM)
+				in = ir_in(ir, in, 0);
+			if (in && ir_type(ir, in).kind != IRT_CTRL && stamp[in] == epoch && lp[in] > v)
+				v = lp[in];
+		}
+		lp[r] = v;
+		stamp[r] = epoch;
+		sp--;
+	}
+	return lp[root];
+}
+
 static void schedule(struct cg *g)
 {
 	const struct ir *ir = g->ir;
@@ -639,12 +695,14 @@ static void schedule(struct cg *g)
 	 * before the first producer of its block, after its memory state, that
 	 * may write its bytes (an anti-dependence).
 	 */
+	u32 *stamp = xcalloc(count + 1, sizeof(u32)), *lp = xmalloc((count + 1) * sizeof(u32)), epoch = 0;
 	ir_ref *kill_head = alloc(g, count * sizeof(*kill_head)); /* producer -> first load it must follow */
 	ir_ref *kill_next = alloc(g, count * sizeof(*kill_next));
 	ir_ref *chain = xmalloc((count + 1) * sizeof(*chain));
 	u32 *pos = alloc(g, count * sizeof(*pos));
 	for (u32 b = 0; b < nb; b++) {
 		u32 nchain = 0;
+		epoch++; /* (a new block: what after_producers knew is stale) */
 		for (u32 i = 0; i < nmem[b]; i++) {
 			ir_ref r = members[b][i];
 			if (!is_producer(op_of(ir, r)))
@@ -680,6 +738,15 @@ static void schedule(struct cg *g)
 			ir_ref m = ir_in(ir, l, 1);
 			ir_ref mp = op_of(ir, m) == NODE_PROJ ? ir_in(ir, m, 0) : m;
 			u32 from = g->block_of[mp] == b && is_producer(op_of(ir, mp)) ? pos[mp] + 1 : 0;
+			/*
+			 * Nor before a producer its address depends on: the load was
+			 * built after it, so its memory state skipped it only where
+			 * they were proven apart (while a slot was still private:
+			 * the escape it may have later does not matter).
+			 */
+			u32 dep = after_producers(g, ir_in(ir, l, 2), b, pos, stamp, epoch, lp, stack, edge, kind);
+			if (dep > from)
+				from = dep;
 			u32 size = ir_type(ir, l).bits / 8;
 			for (u32 k = from; k < nchain; k++) {
 				if (ir_may_clobber(ir, chain[k], ir_in(ir, l, 2), size)) {
@@ -691,6 +758,8 @@ static void schedule(struct cg *g)
 		}
 	}
 	free(chain);
+	free(stamp);
+	free(lp);
 
 	/*
 	 * The order: Phis and Params, then each producer in memory order (after

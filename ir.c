@@ -88,6 +88,10 @@ static const struct {
 	[NODE_STACKRESTORE] = { "StackRestore", 0 },
 	[NODE_JUMPTABLE] = { "JumpTable", 0 },
 	[NODE_FSQRT] = { "sqrt", OP_GVN | OP_UNARY },
+	[NODE_CTZ] = { "ctz", OP_GVN | OP_UNARY },
+	[NODE_CLZ] = { "clz", OP_GVN | OP_UNARY },
+	[NODE_POPCNT] = { "popcount", OP_GVN | OP_UNARY },
+	[NODE_BSWAP] = { "bswap", OP_GVN | OP_UNARY },
 };
 
 const char *ir_op_name(enum ir_op op)
@@ -413,6 +417,36 @@ bool ir_fold(enum ir_op op, struct ctype from, struct ctype to, i64 x, i64 y, i6
 		break;
 	case NODE_NEG: r = (i64)(0 - ux); break;
 	case NODE_NOT: r = ~x; break;
+	case NODE_CTZ:
+	case NODE_CLZ: {
+		u64 z = zext_bits(x, bits);
+		if (!z)
+			return false; /* undefined */
+		u32 k = 0;
+		if (op == NODE_CTZ)
+			while (!(z >> k & 1))
+				k++;
+		else
+			while (!(z >> (bits - 1 - k) & 1))
+				k++;
+		*out = k;
+		return true;
+	}
+	case NODE_POPCNT: {
+		u64 z = zext_bits(x, bits);
+		u32 k = 0;
+		for (; z; z &= z - 1)
+			k++;
+		*out = k;
+		return true;
+	}
+	case NODE_BSWAP: {
+		u64 z = zext_bits(x, bits), w = 0;
+		for (u32 i = 0; i < bits / 8; i++)
+			w |= (z >> (8 * i) & 0xff) << (bits - 8 - 8 * i);
+		r = (i64)w;
+		break;
+	}
 
 	case NODE_FADD: *out = float_result(to, f32 ? (double)((float)fx + (float)fy) : fx + fy); return true;
 	case NODE_FSUB: *out = float_result(to, f32 ? (double)((float)fx - (float)fy) : fx - fy); return true;
@@ -994,6 +1028,46 @@ static ir_ref build_unary(struct ir *ir, enum ir_op op, struct ctype result, ir_
 	return value_node(ir, op, 1, a, IR_NONE, result);
 }
 
+/*
+ * Is `x` always 0 or 1? Comparisons, 0/1 constants, extensions and
+ * truncations of such values, `& 1`, logical operations of them, and
+ * Phis (`&&`, `||`, `_Bool` variables) of them; `depth` bounds the
+ * search (Phi cycles).
+ */
+static bool is_boolean(const struct ir *ir, ir_ref x, u32 depth)
+{
+	const struct ir_node *n = &ir->nodes[x];
+	if (n->type.kind != IRT_INT)
+		return false;
+	if (ops[n->op].flags & OP_COMPARE)
+		return true;
+	if (n->op == NODE_CONST)
+		return n->u.value == 0 || n->u.value == 1;
+	if (depth == 0)
+		return false;
+	switch (n->op) {
+	case NODE_ZEXT:
+	case NODE_TRUNC:
+		return is_boolean(ir, n->u.in[0], depth - 1);
+	case NODE_AND:
+		return (ir->nodes[n->u.in[1]].op == NODE_CONST && ir->nodes[n->u.in[1]].u.value == 1)
+		       || is_boolean(ir, n->u.in[0], depth - 1) || is_boolean(ir, n->u.in[1], depth - 1);
+	case NODE_OR:
+	case NODE_XOR:
+		return is_boolean(ir, n->u.in[0], depth - 1) && is_boolean(ir, n->u.in[1], depth - 1);
+	case NODE_PHI:
+		for (u32 i = 1; i < n->nin; i++) {
+			ir_ref in = ir_in(ir, x, i);
+			/* (a missing input: a loop's back edge or a label's later goto, not known yet) */
+			if (!in || (in != x && !is_boolean(ir, in, depth - 1)))
+				return false;
+		}
+		return true;
+	default:
+		return false;
+	}
+}
+
 /* Logical negation of an integer comparison, or NODE_DEAD if not invertible. */
 static enum ir_op invert_compare(enum ir_op op, bool *swap)
 {
@@ -1137,6 +1211,13 @@ static ir_ref simplify_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b, 
 			if (inv != NODE_DEAD) /* (a < b) == 0 => b <= a */
 				return swap ? build_binary(ir, inv, ir_in(ir, a, 1), ir_in(ir, a, 0))
 					    : build_binary(ir, inv, ir_in(ir, a, 0), ir_in(ir, a, 1));
+		}
+		if (bc && c == 0 && at.kind == IRT_INT && is_boolean(ir, a, 4)) {
+			/* b != 0 => b, b == 0 => b ^ 1 for a 0/1 value (a _Bool, `&&`...), as the comparison's i32 */
+			ir_ref x = op == NODE_NE ? a : build_binary(ir, NODE_XOR, a, ir_const(ir, at, 1));
+			if (at.bits == 32)
+				return x;
+			return build_unary(ir, at.bits < 32 ? NODE_ZEXT : NODE_TRUNC, IR_I32, x);
 		}
 		return IR_NONE;
 	case NODE_SLT:
@@ -3157,6 +3238,97 @@ void ir_simplify_control(struct ir *ir)
 	for (u32 i = mark; i < ir->ngarbage; i++)
 		kill(ir, ir->garbage[i], IR_NONE);
 	ir->ngarbage = mark;
+}
+
+/*
+ * Jump threading: an If on a Phi of its own Region (`a && b`, `a || b`,
+ * a flag set on some paths), where some inputs are constants: the paths
+ * bringing a constant go straight to the side it selects; the others
+ * keep a smaller If. Only when the Region is used by nothing else (no
+ * other Phi, nothing pinned to it), so no value needs a new merge.
+ */
+static bool thread_one(struct ir *ir, ir_ref iff)
+{
+	ir_ref region = ir_in(ir, iff, 0), phi = ir_in(ir, iff, 1);
+	const struct ir_node *rn = &ir->nodes[region], *pn = &ir->nodes[phi];
+	if (rn->op != NODE_REGION || pn->op != NODE_PHI || ir_in(ir, phi, 0) != region || pn->nout != 1)
+		return false;
+	if (rn->nout != 2 || ir->nodes[iff].nout != 2)
+		return false; /* (the Phi and the If only; the If's two projections) */
+	u32 n = rn->nin, nconst = 0;
+	if (n < 2 || n > 64)
+		return false;
+	for (u32 i = 0; i < n; i++) {
+		ir_ref c = ir_in(ir, region, i), v = ir_in(ir, phi, i + 1);
+		if (!c || !v)
+			return false;
+		nconst += ir->nodes[v].op == NODE_CONST;
+	}
+	if (nconst == 0)
+		return false;
+	ir_ref proj[2] = { IR_NONE, IR_NONE };
+	for (u32 k = 0; k < 2; k++) {
+		ir_ref u = ir->uses[ir->nodes[iff].outoff + k];
+		if (!u || ir->nodes[u].op != NODE_CPROJ || ir->nodes[u].u.in[1] > 1)
+			return false;
+		proj[ir->nodes[u].u.in[1]] = u;
+	}
+	if (!proj[0] || !proj[1])
+		return false;
+	ir_ref uc[64], uv[64], side[2][65];
+	u32 nu = 0, ns[2] = { 0, 0 };
+	for (u32 i = 0; i < n; i++) {
+		ir_ref c = ir_in(ir, region, i), v = ir_in(ir, phi, i + 1);
+		if (ir->nodes[v].op == NODE_CONST) {
+			u32 s = ir->nodes[v].u.value != 0 ? 0 : 1;
+			side[s][ns[s]++] = c;
+		} else {
+			uc[nu] = c;
+			uv[nu++] = v;
+		}
+	}
+	if (!nu && (!ns[0] || !ns[1]))
+		return false; /* (a constant If: folded elsewhere) */
+	ir_ref ctrl[2] = { IR_NONE, IR_NONE };
+	if (nu) {
+		/* the paths still unknown: a smaller If */
+		ir_ref r = nu == 1 ? uc[0] : ir_region(ir, nu, uc);
+		ir_ref v = nu == 1 ? uv[0] : ir_phi(ir, r, ir->nodes[phi].type, nu, uv);
+		ir_ref i2 = ir_if(ir, r, v);
+		for (u32 s = 0; s < 2; s++)
+			side[s][ns[s]++] = ir_cproj(ir, i2, s);
+	}
+	for (u32 s = 0; s < 2; s++)
+		ctrl[s] = ns[s] == 1 ? side[s][0] : ir_region(ir, ns[s], side[s]);
+	for (u32 s = 0; s < 2; s++)
+		replace_control(ir, proj[s], ctrl[s]);
+	destroy(ir, iff);
+	return true;
+}
+
+void ir_thread_jumps(struct ir *ir)
+{
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (ir_ref r = 1; r < ir->count; r++) {
+			if (ir->nodes[r].op != NODE_IF)
+				continue;
+			u32 mark = ir->ngarbage;
+			ir_ref region = ir_in(ir, r, 0);
+			if (!thread_one(ir, r))
+				continue;
+			for (u32 i = mark; i < ir->ngarbage; i++)
+				kill(ir, ir->garbage[i], IR_NONE);
+			ir->ngarbage = mark;
+			if (ir->nodes[region].op == NODE_REGION && ir->nodes[region].nout == 0)
+				destroy(ir, region);
+			for (u32 i = mark; i < ir->ngarbage; i++)
+				kill(ir, ir->garbage[i], IR_NONE);
+			ir->ngarbage = mark;
+			changed = true;
+		}
+	}
 }
 
 /* ---------------------------------------------------------------- */

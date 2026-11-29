@@ -179,6 +179,49 @@ static void test_identities(void)
 	setup(); r = add(x, c(1)); r = sub(r, x); CHECK(is_const(r, 1)); expect_live(r, BASE + 1);
 }
 
+/* A value known to be 0 or 1 (a comparison through _Bool, a Phi of them) compared with 0. */
+static void test_booleans(void)
+{
+	ir_ref r, lt, b, z8;
+	/* (_Bool)(x < y) != 0 => x < y */
+	setup();
+	lt = ir_binary(&ir, NODE_SLT, x, y);
+	b = ir_unary(&ir, NODE_TRUNC, IR_I8, lt);
+	z8 = ir_const(&ir, IR_I8, 0);
+	r = ir_binary(&ir, NODE_NE, b, z8);
+	CHECK(op(r) == NODE_SLT);
+	expect_live(r, BASE + 1);
+	/* (_Bool)(x < y) == 0 => (x < y) ^ 1, as i32 */
+	setup();
+	lt = ir_binary(&ir, NODE_SLT, x, y);
+	b = ir_unary(&ir, NODE_TRUNC, IR_I8, lt);
+	r = ir_binary(&ir, NODE_EQ, b, ir_const(&ir, IR_I8, 0));
+	CHECK(ctype_eq(ir_type(&ir, r), IR_I32) && op(r) != NODE_EQ);
+	drop(r);
+	ir_free(&ir);
+	/* x & 1 is 0 or 1; x & 2 is not */
+	setup();
+	r = ir_binary(&ir, NODE_NE, ir_binary(&ir, NODE_AND, x, c(1)), c(0));
+	CHECK(op(r) == NODE_TRUNC);
+	drop(r);
+	r = ir_binary(&ir, NODE_NE, ir_binary(&ir, NODE_AND, x, c(2)), c(0));
+	CHECK(op(r) == NODE_NE);
+	drop(r);
+	ir_free(&ir);
+	/* a Phi still missing an input (a loop's back edge) is not known */
+	setup();
+	{
+		ir_ref loop = ir_loop(&ir, start);
+		ir_ref vals[2] = { c(0), IR_NONE };
+		ir_ref phi = ir_phi(&ir, loop, IR_I64, 2, vals);
+		ir_keep(&ir, phi);
+		r = ir_binary(&ir, NODE_NE, phi, c(0));
+		CHECK(op(r) == NODE_NE);
+		drop(r);
+	}
+	ir_free(&ir);
+}
+
 static void test_reassociation(void)
 {
 	ir_ref r;
@@ -571,6 +614,7 @@ int main(void)
 	test_folding();
 	test_long_double();
 	test_identities();
+	test_booleans();
 	test_reassociation();
 	test_sharing_and_keep();
 	test_gvn_table_growth();
