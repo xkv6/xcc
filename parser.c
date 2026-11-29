@@ -8400,7 +8400,8 @@ static void emit_globals(struct parser *p)
 		struct global_reloc *relocs = gl->nrelocs <= 16 ? rs : xmalloc(gl->nrelocs * sizeof(*relocs));
 		for (u32 i = 0; i < gl->nrelocs; i++)
 			relocs[i] = (struct global_reloc) { gl->relocs[i].offset, p->symbols[gl->relocs[i].symbol].name,
-							    p->symbols[gl->relocs[i].symbol].length, gl->relocs[i].addend };
+							    p->symbols[gl->relocs[i].symbol].length, gl->relocs[i].addend,
+							    p->symbols[gl->relocs[i].symbol].is_static };
 		u32 align = t->align ? t->align : 1;
 		if (gl->align > align)
 			align = gl->align;

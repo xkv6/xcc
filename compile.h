@@ -29,6 +29,11 @@ struct compile_project {
 	void (*note_call)(void *ctx, const char *name, u32 length);
 	void *ctx;
 	bool frontend_only;        /* no object: only what it exports and calls */
+	/* Front end: each function and object defined, then the symbols it refers to (after optimization). */
+	void (*note_def)(void *ctx, const char *name, u32 length, bool is_static);
+	void (*note_ref)(void *ctx, const char *name, u32 length, bool is_static);
+	/* Objects: only the definitions this says to keep (NULL: all). */
+	bool (*keep)(void *ctx, const char *name, u32 length, bool is_static);
 };
 
 /* Parse a code generation or front end option shared by the driver and build.c's flags. False if not one. */

@@ -97,11 +97,14 @@ bool compile_cpu_known(const char *cpu)
 struct code_output {
 	struct obj obj;
 	struct cg cg;
+	const struct compile_project *proj;
 };
 
 static void code_function(void *ctx, const struct ir *ir, const char *name, u32 name_length, bool is_static)
 {
 	struct code_output *c = ctx;
+	if (c->proj && c->proj->keep && !c->proj->keep(c->proj->ctx, name, name_length, is_static))
+		return; /* (no program of the build uses it) */
 	u32 sym = obj_symbol(&c->obj, name, name_length);
 	c->obj.syms[sym].bind = is_static ? OBJ_LOCAL : OBJ_GLOBAL;
 	cg_function(&c->cg, ir, sym);
@@ -110,6 +113,8 @@ static void code_function(void *ctx, const struct ir *ir, const char *name, u32 
 static void code_global(void *ctx, const struct global_info *g)
 {
 	struct code_output *c = ctx;
+	if (c->proj && c->proj->keep && !c->proj->keep(c->proj->ctx, g->name, g->name_length, g->is_static))
+		return;
 	struct obj *o = &c->obj;
 	enum obj_section_kind s = g->is_thread_local ? (g->data ? SEC_TDATA : SEC_TBSS)
 				  : g->is_readonly ? (g->nrelocs ? SEC_RELRO : SEC_RODATA)
@@ -136,14 +141,30 @@ static void deps_add(struct compile_deps *d, const char *path)
 	d->paths[d->n++] = path;
 }
 
-static void no_function(void *ctx, const struct ir *ir, const char *name, u32 name_length, bool is_static)
+/* The front end alone: what each definition refers to. */
+static void refs_function(void *ctx, const struct ir *ir, const char *name, u32 name_length, bool is_static)
 {
-	(void)ctx, (void)ir, (void)name, (void)name_length, (void)is_static;
+	const struct compile_project *pr = ctx;
+	if (!pr->note_def)
+		return;
+	pr->note_def(pr->ctx, name, name_length, is_static);
+	for (ir_ref r = 1; r < ir->count; r++) {
+		const struct ir_node *n = &ir->nodes[r];
+		if (n->op == NODE_GLOBAL) {
+			const struct ir_symbol *y = &ir->symbols[n->u.value];
+			pr->note_ref(pr->ctx, y->name, y->length, y->is_static);
+		}
+	}
 }
 
-static void no_global(void *ctx, const struct global_info *g)
+static void refs_global(void *ctx, const struct global_info *g)
 {
-	(void)ctx, (void)g;
+	const struct compile_project *pr = ctx;
+	if (!pr->note_def)
+		return;
+	pr->note_def(pr->ctx, g->name, g->name_length, g->is_static);
+	for (u32 i = 0; i < g->nrelocs; i++)
+		pr->note_ref(pr->ctx, g->relocs[i].symbol, g->relocs[i].symbol_length, g->relocs[i].is_static);
 }
 
 bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const struct compile_options *co, const char *src,
@@ -172,10 +193,11 @@ bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const st
 		po.project_ctx = proj->ctx;
 	}
 	if (!r.fatal && proj && proj->frontend_only) {
-		ok &= parse_translation_unit(r.text, r.size, &d, &po, no_function, no_global, NULL);
+		ok &= parse_translation_unit(r.text, r.size, &d, &po, refs_function, refs_global, (void *)proj);
 	} else if (!r.fatal) {
 		struct code_output c;
 		obj_init(&c.obj);
+		c.proj = proj;
 		cg_init(&c.cg, &target_x86_64, &c.obj);
 		c.cg.dump = co->mir;
 		c.cg.no_red_zone = co->no_red_zone;

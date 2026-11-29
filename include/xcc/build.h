@@ -68,6 +68,17 @@ void xcc_target(struct xcc_artifact *a, const char *target);
 void xcc_source(struct xcc_artifact *a, const char *path);
 void xcc_sources(struct xcc_artifact *a, const char *dir);
 
+/*
+ * A library used as source code: `dir` is searched for imports and
+ * includes (dir/geo/vec.xh is `import geo::vec;`), and every .c and .xc
+ * file under it is compiled with the artifact, but only what the
+ * artifact uses of it (functions, objects) is built. The artifact's own
+ * sources are always built whole, and so is a static library that is
+ * installed; one only linked by this build's programs is built as far
+ * as they use it.
+ */
+void xcc_package(struct xcc_artifact *a, const char *dir);
+
 /* Compilation: -I dir, -D name[=value] (value NULL: 1), any compiler option (-march=..., -mno-red-zone, -Wall...). */
 void xcc_include_dir(struct xcc_artifact *a, const char *dir);
 void xcc_define(struct xcc_artifact *a, const char *name, const char *value);

@@ -72,5 +72,20 @@ printf 'double half(double x) { return x / 2; }\n' > src/fp.c
 check "bare: no floating point" "'half' uses floating point, which -mgeneral-regs-only forbids" "$XCC" build
 rm src/fp.c
 
+# library code built only as used: a package (modules) and a static library
+mkdir "$dir/pkg"
+cp -r "$root/tests/build/pkg/build.c" "$root/tests/build/pkg/deps" "$root/tests/build/pkg/lib" "$root/tests/build/pkg/src" "$dir/pkg"
+cd "$dir/pkg" || exit 1
+check "pkg: first build" "4 compiled, 0 cached, 2 linked" "$XCC" build
+check "pkg: it runs" "gcd 6 lcm 12 small 42" "$XCC" build run
+check "pkg: only what is used" "0" sh -c 'nm xcc-out/bin/app | grep -cE "report|primes|banner|helper|big|unused_one"'
+sed 's|	return 0;|	ops::report();\n	return 0;|' src/main.xc > src/main.tmp && mv src/main.tmp src/main.xc
+check "pkg: a new use rebuilds the package" "2 compiled, 2 cached, 1 linked" "$XCC" build
+check "pkg: with what it needs" "mathx report" "$XCC" build run
+check "pkg: its data (its helper is inlined)" "3" sh -c 'nm xcc-out/bin/app | grep -cE "report|primes|banner|helper"'
+sed '/ops::report/d' src/main.xc > src/main.tmp && mv src/main.tmp src/main.xc
+check "pkg: back: all cached" "0 compiled, 4 cached, 1 linked" "$XCC" build
+check "pkg: an installed library is whole" "unused_one" sh -c '"$0" build -Dinstall-lib=true && nm xcc-out/lib/libsmall.a' "$XCC"
+
 echo "build.sh: $pass passed, $fail failed"
 [ $fail -eq 0 ]

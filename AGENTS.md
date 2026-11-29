@@ -115,7 +115,7 @@ Supported language:
 | `tests/ir_test.c` | IR unit tests + differential fuzzer (random expression trees: optimized graph vs. direct evaluation, plus leak check). |
 | `tests/run.sh`, `tests/cases/` | End-to-end golden tests: each `*.c` is compiled (`--dot`) and stdout+stderr+exit status compared with `*.expected`. Cases with a `// xcc-run` line (`run_*.c`) are compiled to a program and run instead: its output is compared (code generation). |
 | `tests/bench/` | Benchmarks of the generated code: small kernels (`*.c`) and xcc compiled by itself; `bench.py` checks outputs against GCC, reports run time, `.text` size, compile time and memory, `--save`/`--compare` a JSON baseline. |
-| `tests/build.sh`, `tests/build/demo/`, `tests/build/bare/` | `xcc build` end to end on a demo project: what is recompiled after which change, options, steps, errors; and a program for no OS (`xcc_kernel`, `.S` entry with raw syscalls, linker script, command step) run on the host (part of `make check`). |
+| `tests/build.sh`, `tests/build/demo/`, `tests/build/bare/`, `tests/build/pkg/` (packages and libraries built only as used) | `xcc build` end to end on a demo project: what is recompiled after which change, options, steps, errors; and a program for no OS (`xcc_kernel`, `.S` entry with raw syscalls, linker script, command step) run on the host (part of `make check`). |
 | `tests/abi.py` | Calling-convention test: random signatures (every scalar, long double, structs/unions of all class mixes, sret, stack and variadic arguments incl. structs), callee and caller compiled by different compilers, both ways; output must match GCC's. |
 | `tests/fuzz.py` (gotos) | Also generates forward gotos out of blocks (`gblock`), backward gotos bounded by a counter (`gloop`) and Duff's devices; the reference evaluator implements them with exceptions. The interpreter also runs `VaStart`/`VaArg` and `Alloca`. |
 | `tests/fuzz.py` (memory) | The generator also emits local arrays (indices kept in bounds), pointers to locals, struct locals and copies, globals (reset by the harness before each call) and calls to earlier functions; the interpreter models memory as persistent states, stack frames per call and static data read back from the dot output. |
@@ -622,6 +622,20 @@ make clean
   `inline_owner`) and keep long double constants as bytes (the constant
   table is per thread); serialization (`ir_saved_serialize`) is field by
   field (struct padding would make the bytes, hence the keys, differ).
+- Only what is used (`reach`, between the phases): summaries also list
+  each definition (function, object, incl. statics and string literals)
+  with the symbols it refers to (functions: Global nodes of the final
+  graph, after inlining; objects: relocations; `refs_function`/
+  `refs_global` in compile.c), and assembly files are assembled in the
+  first phase so their undefined symbols are roots (`undefined_symbols`
+  reads the ELF). Per program: roots are its own sources' external
+  definitions (always built whole: the system or a linker script may
+  want any of them) and assembly's uses; library code (`xcc_package`
+  sources, `pkgsource` records; static libraries of the build that are
+  not installed) gets a keep set (union over the programs linking it,
+  in the object key); compile.c skips what is not in it (`keep`). A
+  library linked by a `-fno-whole-project` program is built whole
+  (`vetoed`).
 - Targets: `xcc_kernel` = an executable with `--target=x86_64-elf
   -mno-red-zone -mgeneral-regs-only`; `xcc_target`, `xcc_linker_script`
   (`-T`, its contents in the link key: file arguments are hashed). A bare

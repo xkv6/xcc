@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <elf.h>
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -302,10 +303,27 @@ struct export {
 	char hash[33];
 };
 
+/* A definition and what it refers to (refs[ref0 .. ref0 + nrefs)), for building only what is used. */
+struct def {
+	char *name;
+	bool is_static;
+	u32 ref0, nrefs;
+};
+
+struct ref {
+	char *name;
+	bool is_static;
+};
+
 struct summary {
 	struct export *ex;
 	u32 nex, capex;
 	struct strv calls;
+	struct def *defs;
+	u32 ndefs, capdefs;
+	struct ref *refs;
+	u32 nrefs, caprefs;
+	struct strv roots;            /* assembly: the symbols it uses (they are used) */
 };
 
 static void summary_free(struct summary *s)
@@ -317,6 +335,13 @@ static void summary_free(struct summary *s)
 	}
 	free(s->ex);
 	strv_free(&s->calls);
+	for (u32 i = 0; i < s->ndefs; i++)
+		free(s->defs[i].name);
+	free(s->defs);
+	for (u32 i = 0; i < s->nrefs; i++)
+		free(s->refs[i].name);
+	free(s->refs);
+	strv_free(&s->roots);
 	memset(s, 0, sizeof(*s));
 }
 
@@ -339,18 +364,65 @@ static void summary_export(struct summary *s, const char *name, u32 length, u8 *
 	hash_hex(&h, e->hash);
 }
 
+static char *dup_n(const char *s, u32 n)
+{
+	char *d = xmalloc(n + 1);
+	memcpy(d, s, n);
+	d[n] = '\0';
+	return d;
+}
+
+static void summary_def(struct summary *s, char *name, bool is_static)
+{
+	if (s->ndefs == s->capdefs) {
+		s->capdefs = s->capdefs ? s->capdefs * 2 : 32;
+		s->defs = xrealloc(s->defs, s->capdefs * sizeof(*s->defs));
+	}
+	s->defs[s->ndefs++] = (struct def) { name, is_static, s->nrefs, 0 };
+}
+
+static void summary_ref(struct summary *s, char *name, bool is_static)
+{
+	if (s->nrefs == s->caprefs) {
+		s->caprefs = s->caprefs ? s->caprefs * 2 : 64;
+		s->refs = xrealloc(s->refs, s->caprefs * sizeof(*s->refs));
+	}
+	s->refs[s->nrefs++] = (struct ref) { name, is_static };
+	s->defs[s->ndefs - 1].nrefs++;
+}
+
+struct job;
+static struct summary *job_summary(void *ctx);
+static const struct table *job_table(void *ctx);
+static const struct strv *job_keep(void *ctx);
+
 /* The callbacks of the front end (per job: no locking). */
 static void on_export(void *ctx, const char *name, u32 length, const struct ir_saved *graph)
 {
 	u8 *bytes;
 	usize size;
 	ir_saved_serialize(graph, &bytes, &size);
-	summary_export(ctx, name, length, bytes, size);
+	summary_export(job_summary(ctx), name, length, bytes, size);
+}
+
+static void on_def(void *ctx, const char *name, u32 length, bool is_static)
+{
+	summary_def(job_summary(ctx), dup_n(name, length), is_static);
+}
+
+static void on_ref(void *ctx, const char *name, u32 length, bool is_static)
+{
+	struct summary *s = job_summary(ctx);
+	struct def *d = &s->defs[s->ndefs - 1];
+	for (u32 i = d->ref0; i < d->ref0 + d->nrefs; i++)
+		if (s->refs[i].is_static == is_static && strlen(s->refs[i].name) == length && memcmp(s->refs[i].name, name, length) == 0)
+			return;
+	summary_ref(s, dup_n(name, length), is_static);
 }
 
 static void on_call(void *ctx, const char *name, u32 length)
 {
-	struct summary *s = ctx;
+	struct summary *s = job_summary(ctx);
 	for (u32 i = 0; i < s->calls.n; i++)
 		if (strlen(s->calls.v[i]) == length && memcmp(s->calls.v[i], name, length) == 0)
 			return;
@@ -383,6 +455,19 @@ static bool summary_write(const char *path, const struct summary *s)
 		u32 len = (u32)strlen(s->calls.v[i]);
 		fwrite(&len, 4, 1, f);
 		fwrite(s->calls.v[i], 1, len, f);
+	}
+	/* definitions: (static, name length, name, references), each reference (static, length, name) */
+	fwrite(&s->ndefs, 4, 1, f);
+	for (u32 i = 0; i < s->ndefs; i++) {
+		const struct def *d = &s->defs[i];
+		u32 v[3] = { d->is_static, (u32)strlen(d->name), d->nrefs };
+		fwrite(v, 4, 3, f);
+		fwrite(d->name, 1, v[1], f);
+		for (u32 k = d->ref0; k < d->ref0 + d->nrefs; k++) {
+			u32 w[2] = { s->refs[k].is_static, (u32)strlen(s->refs[k].name) };
+			fwrite(w, 4, 2, f);
+			fwrite(s->refs[k].name, 1, w[1], f);
+		}
 	}
 	return fclose(f) == 0;
 }
@@ -434,6 +519,28 @@ static bool summary_read(const char *path, struct summary *s)
 		strv_add(&s->calls, name);
 		free(name);
 	}
+	if (ok)
+		TAKE(&n, 4);
+	for (u32 i = 0; ok && i < n; i++) {
+		u32 v[3];
+		TAKE(v, 12);
+		if (!ok || v[1] > size - at) {
+			ok = false;
+			break;
+		}
+		summary_def(s, dup_n((const char *)data + at, v[1]), v[0] != 0);
+		at += v[1];
+		for (u32 k = 0; ok && k < v[2]; k++) {
+			u32 w[2];
+			TAKE(w, 8);
+			if (!ok || w[1] > size - at) {
+				ok = false;
+				break;
+			}
+			summary_ref(s, dup_n((const char *)data + at, w[1]), w[0] != 0);
+			at += w[1];
+		}
+	}
 #undef TAKE
 	free(data);
 	if (!ok)
@@ -473,8 +580,76 @@ static const struct export *table_find(const struct table *t, const char *name, 
 
 static const struct ir_saved *on_external(void *ctx, const char *name, u32 length)
 {
-	const struct export *e = table_find(ctx, name, length);
+	const struct table *t = job_table(ctx);
+	const struct export *e = t ? table_find(t, name, length) : NULL;
 	return e ? e->graph : NULL;
+}
+
+/* In a sorted list of names? */
+static bool strv_find(const struct strv *v, const char *name, u32 length)
+{
+	u32 lo = 0, hi = v->n;
+	while (lo < hi) {
+		u32 mid = (lo + hi) / 2;
+		const char *m = v->v[mid];
+		int c = strncmp(m, name, length);
+		if (c == 0)
+			c = m[length] ? 1 : 0;
+		if (c == 0)
+			return true;
+		if (c < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return false;
+}
+
+static bool on_keep(void *ctx, const char *name, u32 length, bool is_static)
+{
+	(void)is_static;
+	return strv_find(job_keep(ctx), name, length);
+}
+
+/* The symbols an object file uses without defining them (assembly: what it needs of the C code). */
+static void undefined_symbols(const char *path, struct strv *out)
+{
+	size_t n;
+	u8 *d = (u8 *)read_all(path, &n);
+	if (!d)
+		return;
+	Elf64_Ehdr eh;
+	if (n < sizeof(eh) || memcmp(d, ELFMAG, SELFMAG) != 0 || d[EI_CLASS] != ELFCLASS64) {
+		free(d);
+		return;
+	}
+	memcpy(&eh, d, sizeof(eh));
+	for (u32 i = 0; i < eh.e_shnum; i++) {
+		Elf64_Shdr sh, str;
+		u64 at = eh.e_shoff + (u64)i * sizeof(sh);
+		if (at + sizeof(sh) > n)
+			break;
+		memcpy(&sh, d + at, sizeof(sh));
+		if (sh.sh_type != SHT_SYMTAB || sh.sh_link >= eh.e_shnum)
+			continue;
+		u64 sat = eh.e_shoff + (u64)sh.sh_link * sizeof(str);
+		if (sat + sizeof(str) > n)
+			break;
+		memcpy(&str, d + sat, sizeof(str));
+		for (u64 k = 1; k < sh.sh_size / sizeof(Elf64_Sym); k++) {
+			Elf64_Sym y;
+			u64 yat = sh.sh_offset + k * sizeof(y);
+			if (yat + sizeof(y) > n)
+				break;
+			memcpy(&y, d + yat, sizeof(y));
+			if (y.st_shndx != SHN_UNDEF || !y.st_name || str.sh_offset + y.st_name >= n)
+				continue;
+			const char *name = (const char *)d + str.sh_offset + y.st_name;
+			if (memchr(name, '\0', n - (str.sh_offset + y.st_name)))
+				strv_add(out, name);
+		}
+	}
+	free(d);
 }
 
 struct job {
@@ -489,6 +664,7 @@ struct job {
 	const struct strv *includes, *defines; /* (for assembly) */
 	bool quiet;                   /* its diagnostics were printed by the summary already */
 	const struct table *table;    /* the graphs it may inline (objects of whole projects) */
+	const struct strv *keep;      /* the definitions to compile (sorted; NULL: all) */
 	/* out */
 	char *obj;                    /* the cached object's path */
 	struct summary sum;           /* (frontend) */
@@ -496,6 +672,21 @@ struct job {
 	char *diagnostics;            /* what the compilation printed */
 	size_t ndiag;
 };
+
+static struct summary *job_summary(void *ctx)
+{
+	return &((struct job *)ctx)->sum;
+}
+
+static const struct table *job_table(void *ctx)
+{
+	return ((struct job *)ctx)->table;
+}
+
+static const struct strv *job_keep(void *ctx)
+{
+	return ((struct job *)ctx)->keep;
+}
 
 static bool manifest_hit(struct job *j)
 {
@@ -627,30 +818,32 @@ static bool assemble(struct job *j, const char *tmp, FILE *diag, struct compile_
 
 static void compile_job(struct job *j, struct pp_cache *cache, u32 index)
 {
-	if (j->frontend && j->assembly) {
-		j->ok = j->cached = true; /* (no summary: nothing to inline) */
-		return;
-	}
 	if (manifest_hit(j)) {
 		j->ok = j->cached = true;
+		if (j->assembly)
+			undefined_symbols(j->obj, &j->sum.roots);
 		return;
 	}
 	FILE *diag = open_memstream(&j->diagnostics, &j->ndiag);
 	char *tmp = format(CACHE "/tmp/%s-%u.o", j->key, index);
 	struct compile_deps deps = { 0 };
 	char *depfile_text = NULL;
-	struct compile_project proj = { 0 };
+	struct compile_project proj = { .ctx = j };
 	if (j->frontend) {
-		proj = (struct compile_project) { NULL, on_export, on_call, &j->sum, true };
-	} else if (j->table) {
-		proj.external_graph = on_external;
-		proj.ctx = (void *)j->table;
+		proj.export_graph = on_export;
+		proj.note_call = on_call;
+		proj.note_def = on_def;
+		proj.note_ref = on_ref;
+		proj.frontend_only = true;
+	} else {
+		proj.external_graph = j->table ? on_external : NULL;
+		proj.keep = j->keep ? on_keep : NULL;
 	}
 	if (j->assembly)
 		j->ok = assemble(j, tmp, diag ? diag : stderr, &deps, &depfile_text);
 	else
 		j->ok = compile_file(cache, j->ppo, j->co, j->src, tmp, diag ? diag : stderr, &deps,
-				     j->frontend || j->table ? &proj : NULL);
+				     j->frontend || j->table || j->keep ? &proj : NULL);
 	if (j->ok && j->frontend && !summary_write(tmp, &j->sum))
 		j->ok = false;
 	if (diag)
@@ -683,6 +876,8 @@ static void compile_job(struct job *j, struct pp_cache *cache, u32 index)
 		snprintf(m + len, cap - len, "obj %s\n", objkey);
 		j->obj = j->frontend ? format(CACHE "/s/%s", objkey) : format(CACHE "/o/%s.o", objkey);
 		char *mpath = format(CACHE "/m/%s", j->key);
+		if (j->assembly)
+			undefined_symbols(tmp, &j->sum.roots);
 		if (rename(tmp, j->obj) != 0 || !write_file(mpath, m)) {
 			fprintf(stderr, "xcc build: cannot write the cache (%s): %s\n", j->obj, strerror(errno));
 			j->ok = false;
@@ -712,6 +907,11 @@ struct artifact {
 	struct summary *sums;      /* per source (whole projects) */
 	u8 *summarized;            /* per source: 1 summary cached, 2 made now */
 	struct table table;        /* its graphs and its libraries' */
+	u8 *pkg;                   /* per source: library code (xcc_package): built only as used */
+	struct strv *keeps;        /* per source: the definitions used (if filtered) */
+	u8 *filtered;              /* per source: only the definitions in keeps are built */
+	bool linked_by_program;    /* (a library: some program of the build links it) */
+	bool vetoed;               /* (a library: something links it whose use is unknown) */
 	char *output;
 	bool failed;
 };
@@ -833,12 +1033,22 @@ static bool read_graph(const char *path, struct graph *g)
 		if (idx >= g->na)
 			continue;
 		struct artifact *a = &g->a[idx];
+		if (strcmp(k, "pkgsource") == 0 && nf >= 3) {
+			strv_add(&a->sources, f[2]);
+			a->pkg = xrealloc(a->pkg, a->sources.n);
+			a->pkg[a->sources.n - 1] = 1;
+			continue;
+		}
+		if (strcmp(k, "source") == 0 && nf >= 3) {
+			strv_add(&a->sources, f[2]);
+			a->pkg = xrealloc(a->pkg, a->sources.n);
+			a->pkg[a->sources.n - 1] = 0;
+			continue;
+		}
 		if (strcmp(k, "install") == 0)
 			a->install = true;
 		else if (nf < 3)
 			continue;
-		else if (strcmp(k, "source") == 0)
-			strv_add(&a->sources, f[2]);
 		else if (strcmp(k, "include") == 0)
 			strv_add(&a->includes, f[2]);
 		else if (strcmp(k, "define") == 0)
@@ -872,6 +1082,11 @@ static void free_graph(struct graph *g)
 			free(a->objs[k]);
 		for (u32 k = 0; a->sums && k < a->sources.n; k++)
 			summary_free(&a->sums[k]);
+		for (u32 k = 0; a->keeps && k < a->sources.n; k++)
+			strv_free(&a->keeps[k]);
+		free(a->keeps);
+		free(a->filtered);
+		free(a->pkg);
 		strv_free(&a->sources); /* (after what is per source) */
 		strv_free(&a->includes);
 		strv_free(&a->defines);
@@ -1006,7 +1221,7 @@ static void summary_key(const struct artifact *a, const char *src, char out[33])
 static void object_key(const struct artifact *a, u32 k, char out[33])
 {
 	job_key(a, a->sources.v[k], out);
-	if (!a->sums || a->co.no_whole_project)
+	if (!a->sums || a->co.no_whole_project || is_assembly(a->sources.v[k]))
 		return;
 	const struct summary *s = &a->sums[k];
 	struct hash h;
@@ -1014,6 +1229,13 @@ static void object_key(const struct artifact *a, u32 k, char out[33])
 	hash_str(&h, out);
 	hash_str(&h, "whole project");
 	bool any = false;
+	if (a->filtered && a->filtered[k]) {
+		/* (what is built of it: another program starting to use a function rebuilds it) */
+		hash_str(&h, "keep");
+		for (u32 i = 0; i < a->keeps[k].n; i++)
+			hash_str(&h, a->keeps[k].v[i]);
+		any = true;
+	}
 	for (u32 i = 0; i < s->calls.n; i++) {
 		const struct export *e = table_find(&a->table, s->calls.v[i], (u32)strlen(s->calls.v[i]));
 		if (e) {
@@ -1069,6 +1291,164 @@ static void make_table(struct graph *g, u32 ai)
 		i = j;
 	}
 	t->n = w;
+}
+
+/*
+ * Building only what is used. Per executable: its own sources are built
+ * whole (any of their external definitions may be what the system or a
+ * linker script expects: they are the roots, with what assembly files
+ * use); library code (its libraries' sources, its packages) only as far
+ * as the roots reach through the definitions' references. A library's
+ * keep set is the union over the programs linking it; one installed,
+ * linked by a program whose code is not summarized, or by no program, is
+ * built whole.
+ */
+struct node {
+	char *key;                 /* name, or "\1artifact:source\1name" for a static */
+	u32 a, k, d;               /* artifact, source, definition */
+};
+
+static int node_order(const void *x, const void *y)
+{
+	return strcmp(((const struct node *)x)->key, ((const struct node *)y)->key);
+}
+
+static char *node_key(u32 a, u32 k, const char *name, bool is_static)
+{
+	return is_static ? format("\1%u:%u\1%s", a, k, name) : dup_str(name);
+}
+
+static i64 node_find(const struct node *v, u32 n, const char *key)
+{
+	u32 lo = 0, hi = n;
+	while (lo < hi) {
+		u32 mid = (lo + hi) / 2;
+		int c = strcmp(v[mid].key, key);
+		if (c == 0)
+			return mid;
+		if (c < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return -1;
+}
+
+static int cmp_str(const void *x, const void *y)
+{
+	return strcmp(*(char *const *)x, *(char *const *)y);
+}
+
+static void reach_program(struct graph *g, u32 xi)
+{
+	u32 *order = xmalloc((g->na + 1) * sizeof(u32));
+	u8 *seen = xcalloc(g->na + 1, 1);
+	u32 nl = 0;
+	order[nl++] = xi;
+	seen[xi] = 1;
+	collect_links(g, xi, order, &nl, seen);
+	bool known = true;
+	for (u32 i = 0; i < nl; i++)
+		known &= !g->a[order[i]].co.no_whole_project && g->a[order[i]].sums != NULL;
+	if (!known) {
+		for (u32 i = 1; i < nl; i++)
+			g->a[order[i]].vetoed = true;
+		free(order);
+		free(seen);
+		return;
+	}
+	struct node *v = NULL;
+	u32 nv = 0;
+	for (u32 i = 0; i < nl; i++) {
+		struct artifact *a = &g->a[order[i]];
+		for (u32 k = 0; k < a->sources.n; k++)
+			for (u32 d = 0; d < a->sums[k].ndefs; d++) {
+				const struct def *df = &a->sums[k].defs[d];
+				*GROW_ONE(v, nv) = (struct node) { node_key(order[i], k, df->name, df->is_static), order[i], k, d };
+			}
+	}
+	if (nv)
+		qsort(v, nv, sizeof(*v), node_order);
+	u8 *mark = xcalloc(nv + 1, 1);
+	u32 *work = xmalloc((nv + 1) * sizeof(u32)), nw = 0;
+#define REACH(idx) do { i64 r_ = (idx); if (r_ >= 0 && !mark[r_]) { mark[r_] = 1; work[nw++] = (u32)r_; } } while (0)
+	for (u32 i = 0; i < nv; i++) {
+		const struct artifact *a = &g->a[v[i].a];
+		const struct def *df = &a->sums[v[i].k].defs[v[i].d];
+		if (v[i].a == xi && !a->pkg[v[i].k] && !df->is_static)
+			REACH(i);
+	}
+	for (u32 i = 0; i < nl; i++) {
+		const struct artifact *a = &g->a[order[i]];
+		for (u32 k = 0; k < a->sources.n; k++)
+			for (u32 r = 0; r < a->sums[k].roots.n; r++)
+				REACH(node_find(v, nv, a->sums[k].roots.v[r]));
+	}
+	while (nw) {
+		const struct node *nd = &v[work[--nw]];
+		const struct summary *s = &g->a[nd->a].sums[nd->k];
+		const struct def *df = &s->defs[nd->d];
+		for (u32 r = df->ref0; r < df->ref0 + df->nrefs; r++) {
+			char *key = node_key(nd->a, nd->k, s->refs[r].name, s->refs[r].is_static);
+			REACH(node_find(v, nv, key));
+			free(key);
+		}
+	}
+#undef REACH
+	for (u32 i = 0; i < nv; i++) {
+		struct artifact *a = &g->a[v[i].a];
+		if (mark[i] && (v[i].a != xi || a->pkg[v[i].k]))
+			strv_add(&a->keeps[v[i].k], a->sums[v[i].k].defs[v[i].d].name);
+		free(v[i].key);
+	}
+	/* (its packages are filtered; its libraries are, unless something else vetoes) */
+	struct artifact *x = &g->a[xi];
+	for (u32 k = 0; k < x->sources.n; k++)
+		if (x->pkg[k] && !is_assembly(x->sources.v[k]))
+			x->filtered[k] = 1;
+	for (u32 i = 1; i < nl; i++)
+		g->a[order[i]].linked_by_program = true;
+	free(v);
+	free(mark);
+	free(work);
+	free(order);
+	free(seen);
+}
+
+static void reach(struct graph *g)
+{
+	for (u32 i = 0; i < g->na; i++) {
+		struct artifact *a = &g->a[i];
+		if (!a->needed)
+			continue;
+		a->keeps = xcalloc(a->sources.n + 1, sizeof(*a->keeps));
+		a->filtered = xcalloc(a->sources.n + 1, 1);
+	}
+	for (u32 i = 0; i < g->na; i++)
+		if (g->a[i].needed && g->a[i].exe)
+			reach_program(g, i);
+	for (u32 i = 0; i < g->na; i++) {
+		struct artifact *a = &g->a[i];
+		if (!a->needed)
+			continue;
+		if (!a->exe && !a->install && !a->vetoed && a->linked_by_program && !a->co.no_whole_project)
+			for (u32 k = 0; k < a->sources.n; k++)
+				a->filtered[k] = !is_assembly(a->sources.v[k]);
+		for (u32 k = 0; k < a->sources.n; k++) {
+			struct strv *s = &a->keeps[k];
+			if (s->n)
+				qsort(s->v, s->n, sizeof(*s->v), cmp_str);
+			u32 w = 0;
+			for (u32 r = 0; r < s->n; r++) {
+				if (w && strcmp(s->v[w - 1], s->v[r]) == 0) {
+					free(s->v[r]);
+					continue;
+				}
+				s->v[w++] = s->v[r];
+			}
+			s->n = w;
+		}
+	}
 }
 
 static bool prepare(struct artifact *a)
@@ -1465,16 +1845,19 @@ int project_main(int argc, char **argv)
 				j->src = a->sources.v[k];
 				j->ppo = &a->ppo;
 				j->co = &a->co;
-				j->frontend = phase == 0;
 				j->assembly = is_assembly(j->src);
+				j->frontend = phase == 0 && !j->assembly; /* (assembly: the object at once, for what it uses) */
 				j->includes = &a->includes;
 				j->defines = &a->defines;
 				j->quiet = phase == 1 && a->summarized[k] == 2; /* (what the summary printed) */
-				if (phase == 0)
+				if (j->assembly)
+					job_key(a, j->src, j->key);
+				else if (phase == 0)
 					summary_key(a, j->src, j->key);
 				else
 					object_key(a, k, j->key);
 				j->table = phase == 1 && !a->co.no_whole_project ? &a->table : NULL;
+				j->keep = phase == 1 && a->filtered && a->filtered[k] ? &a->keeps[k] : NULL;
 			}
 		}
 		run_jobs(&pool, jobs);
@@ -1494,8 +1877,11 @@ int project_main(int argc, char **argv)
 					a->summarized[k] = j->cached ? 1 : 2;
 					free(j->obj);
 				} else {
-					j->cached ? ncached++ : ncompiled++;
+					/* (assembly was assembled with the summaries) */
+					bool made = j->assembly && a->summarized && a->summarized[k] ? a->summarized[k] == 2 : !j->cached;
+					made ? ncompiled++ : ncached++;
 					a->objs[k] = j->obj;
+					summary_free(&j->sum);
 				}
 				free(j->diagnostics);
 			}
@@ -1506,6 +1892,8 @@ int project_main(int argc, char **argv)
 			fprintf(stderr, "xcc build: %u file%s failed to compile\n", nfailed, nfailed == 1 ? "" : "s");
 			goto done;
 		}
+		if (phase == 0)
+			reach(&g);
 	}
 
 	/* 4. archives, then links (a library before what links it: the graph's order is the order of definition) */

@@ -39,6 +39,7 @@ struct global_reloc {
 	const char *symbol;
 	u32 symbol_length;
 	i64 addend;
+	bool is_static;               /* the symbol has internal linkage */
 };
 
 /* An object with static storage that is defined (or a string literal). */

@@ -13,7 +13,7 @@
  *     linkart <i> <library i>           linkflag <i> <flag>     install <i>
  *     step <s> <name> <description>     stepbuild <s> <i>       stepdep <s> <step s>
  *     steprun <s> <i> <args...>         option <name> <description> <fallback> <value>
- *     script <i> <path>                 stepcmd <s> <argv...>
+ *     script <i> <path>                 stepcmd <s> <argv...>      pkgsource <i> <path>
  */
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
@@ -151,6 +151,53 @@ void xcc_sources(struct xcc_artifact *a, const char *dir)
 		free(names[i]);
 	}
 	free(names);
+}
+
+static bool is_source(const char *name)
+{
+	size_t len = strlen(name);
+	return (len >= 3 && strcmp(name + len - 2, ".c") == 0) || (len >= 4 && strcmp(name + len - 3, ".xc") == 0);
+}
+
+/* Every C and eXtended C source under `dir`, sorted, as library code. */
+static void package_sources(struct xcc_artifact *a, const char *dir)
+{
+	DIR *d = opendir(dir);
+	if (!d) {
+		fprintf(stderr, "build: cannot open the directory '%s'\n", dir);
+		exit(1);
+	}
+	char **names = NULL;
+	size_t n = 0, cap = 0;
+	for (struct dirent *e; (e = readdir(d));) {
+		if (e->d_name[0] == '.')
+			continue;
+		if (n == cap) {
+			cap = cap ? 2 * cap : 16;
+			names = must(realloc(names, cap * sizeof(*names)));
+		}
+		names[n] = must(malloc(strlen(dir) + strlen(e->d_name) + 2));
+		sprintf(names[n++], "%s/%s", dir, e->d_name);
+	}
+	closedir(d);
+	qsort(names, n, sizeof(*names), by_name);
+	for (size_t i = 0; i < n; i++) {
+		DIR *sub = opendir(names[i]);
+		if (sub) {
+			closedir(sub);
+			package_sources(a, names[i]);
+		} else if (is_source(names[i])) {
+			record(a->b, "pkgsource", a->index, names[i], NULL);
+		}
+		free(names[i]);
+	}
+	free(names);
+}
+
+void xcc_package(struct xcc_artifact *a, const char *dir)
+{
+	xcc_include_dir(a, dir);
+	package_sources(a, dir);
 }
 
 void xcc_include_dir(struct xcc_artifact *a, const char *dir)
