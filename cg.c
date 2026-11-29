@@ -2229,6 +2229,111 @@ static void split_calls(struct cg *g)
 	free(cross);
 }
 
+/*
+ * Reloads of values still in a register: within a block, after a spill
+ * store [S] <- R (or a reload R <- [S]), R holds S's value until R is
+ * written (an operand that may be written, a call's clobbers); a reload
+ * of S then becomes a register move (or nothing). Only spill slots: no
+ * pointer reaches them (locals in frame slots may be written through
+ * one).
+ */
+static bool spill_slot_mem(const struct mop *o, const u8 *is_spill)
+{
+	return o->kind == MO_MEM && o->slot && !o->reg && !o->index && !o->sym && !o->imm && is_spill[o->slot - 1];
+}
+
+static void forward_reloads(struct cg *g)
+{
+	u32 nslots = g->nslots;
+	if (!nslots)
+		return;
+	u8 *is_spill = xcalloc(nslots + 1, 1);
+	bool any = false;
+	for (u32 i = 0; i < g->nvregs; i++)
+		if (g->vregs[i].slot && g->vregs[i].slot - 1 < nslots) {
+			is_spill[g->vregs[i].slot - 1] = 1;
+			any = true;
+		}
+	if (!any) {
+		free(is_spill);
+		return;
+	}
+	u32 *holder = xcalloc(nslots + 1, sizeof(u32)); /* slot -> physical register + 1 */
+	u32 *touched = xmalloc((nslots + 1) * sizeof(u32)), ntouched = 0;
+	u8 *listed = xcalloc(nslots + 1, 1); /* (in touched: each slot once per block) */
+	u64 floats = g->t->allocatable[RC_FLOAT];
+	for (u32 b = 0; b < g->nblocks; b++) {
+		struct mblock *mb = &g->blocks[b];
+		for (u32 i = 0; i < ntouched; i++) {
+			holder[touched[i]] = 0;
+			listed[touched[i]] = 0;
+		}
+		ntouched = 0;
+		u8 *gone = xcalloc(mb->ninsts + 1, 1);
+		for (u32 x = 0; x < mb->ninsts; x++) {
+			struct minst *m = &mb->insts[x];
+			if (m->nops == 2 && m->op != MOP_PHI && m->o[1].kind == MO_REG && spill_slot_mem(&m->o[0], is_spill)
+					&& m->o[1].reg) {
+				/* a spill store: S now in that register */
+				u32 sl = m->o[0].slot - 1;
+				if (!listed[sl]) {
+					listed[sl] = 1;
+					touched[ntouched++] = sl;
+				}
+				holder[sl] = m->o[1].reg + 1;
+				continue;
+			}
+			if (m->nops == 2 && m->op != MOP_PHI && m->o[0].kind == MO_REG && m->o[0].reg && spill_slot_mem(&m->o[1], is_spill)) {
+				u32 sl = m->o[1].slot - 1, d = m->o[0].reg;
+				u32 h = holder[sl];
+				if (h && h - 1 != d) {
+					/* the value is in register h - 1: move it (the reload becomes a register copy) */
+					u32 r = h - 1;
+					u8 cls = r < 64 && (floats >> r & 1) ? RC_FLOAT : RC_INT;
+					struct mop dst = m->o[0], src = m->o[0];
+					src.reg = r;
+					src.flags = OF_USE;
+					g->t->move(g, m, dst, src, cls);
+				} else if (h && h - 1 == d) {
+					gone[x] = 1; /* already there */
+				}
+				/* the destination is written: what it held before is not held any more */
+				for (u32 i = 0; i < ntouched; i++)
+					if (holder[touched[i]] == d + 1 && touched[i] != sl)
+						holder[touched[i]] = 0;
+				if (!listed[sl]) {
+					listed[sl] = 1;
+					touched[ntouched++] = sl;
+				}
+				if (!h)
+					holder[sl] = d + 1;
+				continue;
+			}
+			/* anything else: what it may write is no longer known to hold a slot */
+			u64 written = m->clobbers;
+			for (u32 k = 0; k < m->nops; k++) {
+				const struct mop *o = &m->o[k];
+				if (o->kind == MO_REG && o->reg && o->reg < 64 && ((o->flags & OF_DEF) || !(o->flags & OF_USE)))
+					written |= 1ull << o->reg;
+			}
+			if (written)
+				for (u32 i = 0; i < ntouched; i++)
+					if (holder[touched[i]] && holder[touched[i]] - 1 < 64 && (written >> (holder[touched[i]] - 1) & 1))
+						holder[touched[i]] = 0;
+		}
+		u32 w = 0;
+		for (u32 x = 0; x < mb->ninsts; x++)
+			if (!gone[x])
+				mb->insts[w++] = mb->insts[x];
+		mb->ninsts = w;
+		free(gone);
+	}
+	free(is_spill);
+	free(holder);
+	free(touched);
+	free(listed);
+}
+
 static void regalloc(struct cg *g)
 {
 	split_critical_edges(g);
@@ -2267,6 +2372,7 @@ static void regalloc(struct cg *g)
 	}
 	free(spill);
 	lower_moves(g);
+	forward_reloads(g);
 }
 
 /* ---------------------------------------------------------------- */

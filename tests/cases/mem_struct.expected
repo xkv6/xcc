@@ -94,7 +94,7 @@ subgraph cluster_2 {
 label="use";
 f2_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f2_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f2_2 -> f2_31 [color=red]
+f2_2 -> f2_22 [color=red]
 f2_3 [shape=rect style=rounded label="Proj 0:mem"]
 f2_3 -> f2_1 [color=red]
 f2_4 [shape=rect style=rounded label="Param 0:i32"]
@@ -151,7 +151,10 @@ f2_21 -> f2_1 [color=red]
 f2_21 -> f2_16 [color=blue]
 f2_21 -> f2_17
 f2_21 -> f2_20
-f2_22 [shape=rect style=rounded label="&dist2:i64"]
+f2_22 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f2_22 -> f2_1 [color=red]
+f2_22 -> f2_26 [color=blue]
+f2_22 -> f2_37
 f2_23 [shape=rect style=rounded label="Slot 3 [8]:i64"]
 f2_24 [shape=rect style=filled fillcolor=lightblue label="Copy:mem"]
 f2_24 -> f2_1 [color=red]
@@ -166,23 +169,43 @@ f2_26 -> f2_24 [color=blue]
 f2_26 -> f2_25
 f2_26 -> f2_15
 f2_26 -> f2_6
-f2_27 [shape=rect style=filled fillcolor=lightblue label="Call"]
+f2_27 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
 f2_27 -> f2_1 [color=red]
-f2_27 -> f2_26 [color=blue]
-f2_27 -> f2_22
-f2_27 -> f2_8
+f2_27 -> f2_24 [color=blue]
 f2_27 -> f2_23
-f2_27 -> f2_25
-f2_28 [shape=rect style=rounded label="Proj 0"]
-f2_28 -> f2_27 [color=red]
-f2_29 [shape=rect style=rounded label="Proj 1:mem"]
-f2_29 -> f2_27 [color=red]
-f2_30 [shape=rect style=rounded label="Proj 2:i32"]
-f2_30 -> f2_27 [color=red]
-f2_31 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f2_31 -> f2_28 [color=red]
-f2_31 -> f2_29 [color=blue]
+f2_28 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
+f2_28 -> f2_1 [color=red]
+f2_28 -> f2_26 [color=blue]
+f2_28 -> f2_25
+f2_29 [shape=rect style=rounded label="-:i32"]
+f2_29 -> f2_27
+f2_29 -> f2_28
+f2_30 [shape=rect style=rounded label="+:i64"]
+f2_30 -> f2_23
+f2_30 -> f2_9
+f2_31 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
+f2_31 -> f2_1 [color=red]
+f2_31 -> f2_24 [color=blue]
 f2_31 -> f2_30
+f2_32 [shape=rect style=rounded label="+:i64"]
+f2_32 -> f2_25
+f2_32 -> f2_9
+f2_33 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
+f2_33 -> f2_1 [color=red]
+f2_33 -> f2_26 [color=blue]
+f2_33 -> f2_32
+f2_34 [shape=rect style=rounded label="-:i32"]
+f2_34 -> f2_31
+f2_34 -> f2_33
+f2_35 [shape=rect style=rounded label="*:i32"]
+f2_35 -> f2_29
+f2_35 -> f2_29
+f2_36 [shape=rect style=rounded label="*:i32"]
+f2_36 -> f2_34
+f2_36 -> f2_34
+f2_37 [shape=rect style=rounded label="+:i32"]
+f2_37 -> f2_35
+f2_37 -> f2_36
 }
 }
 exit: 0

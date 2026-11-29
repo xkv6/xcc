@@ -71,47 +71,14 @@ subgraph cluster_2 {
 label="use";
 f2_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f2_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f2_2 -> f2_18 [color=red]
+f2_2 -> f2_7 [color=red]
 f2_3 [shape=rect style=rounded label="Proj 0:mem"]
 f2_3 -> f2_1 [color=red]
-f2_4 [shape=rect style=rounded label="&apply:i64"]
-f2_5 [shape=rect style=rounded label="&twice:i64"]
-f2_6 [shape=rect style=rounded label="#5:i32"]
-f2_7 [shape=rect style=rounded label="#1:i32"]
-f2_8 [shape=rect style=filled fillcolor=lightblue label="Call"]
-f2_8 -> f2_1 [color=red]
-f2_8 -> f2_3 [color=blue]
-f2_8 -> f2_4
-f2_8 -> f2_7
-f2_8 -> f2_5
-f2_8 -> f2_6
-f2_9 [shape=rect style=rounded label="Proj 0"]
-f2_9 -> f2_8 [color=red]
-f2_10 [shape=rect style=rounded label="Proj 1:mem"]
-f2_10 -> f2_8 [color=red]
-f2_11 [shape=rect style=rounded label="Proj 2:i32"]
-f2_11 -> f2_8 [color=red]
-f2_12 [shape=rect style=rounded label="#2:i32"]
-f2_13 [shape=rect style=filled fillcolor=lightblue label="Call"]
-f2_13 -> f2_9 [color=red]
-f2_13 -> f2_10 [color=blue]
-f2_13 -> f2_4
-f2_13 -> f2_12
-f2_13 -> f2_5
-f2_13 -> f2_7
-f2_14 [shape=rect style=rounded label="Proj 0"]
-f2_14 -> f2_13 [color=red]
-f2_15 [shape=rect style=rounded label="Proj 1:mem"]
-f2_15 -> f2_13 [color=red]
-f2_16 [shape=rect style=rounded label="Proj 2:i32"]
-f2_16 -> f2_13 [color=red]
-f2_17 [shape=rect style=rounded label="+:i32"]
-f2_17 -> f2_11
-f2_17 -> f2_16
-f2_18 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f2_18 -> f2_14 [color=red]
-f2_18 -> f2_15 [color=blue]
-f2_18 -> f2_17
+f2_4 [shape=rect style=rounded label="#24:i32"]
+f2_7 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f2_7 -> f2_1 [color=red]
+f2_7 -> f2_3 [color=blue]
+f2_7 -> f2_4
 }
 }
 exit: 0

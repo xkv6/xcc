@@ -540,6 +540,11 @@ make clean
   rest (`known_contents` in `ir_copy`); the object is then write-only.
   The source of a struct copy is not escaped (its contents move, not its
   address).
+- After allocation (`forward_reloads`): within a block, a reload of a
+  spill slot whose value is still in the register it was stored from (or
+  reloaded into) becomes a register move, or nothing. Only spill slots
+  (no pointer reaches them); any operand that may be written and calls'
+  clobbers end what a register is known to hold.
 - x86 isel: `x * 2^k` is a shift; a load used only by an extension is
   read by it (`movzx r, [m]`); Copy/Clear addresses fold into operands.
 - Rematerializable values (addresses, float constants) are scheduled like
@@ -572,7 +577,8 @@ make clean
   variables of their own. Invariance is asked on demand
   (`sr_invariant`, memoized in the marks).
 - Inlining (`ir_save`/`ir_inline`): after a function is finished, its
-  graph is saved if small (`INLINE_LIMIT` live nodes, `-finline-limit=`;
+  graph is saved if small (`INLINE_LIMIT` operations, `inline_cost`:
+  constants, projections, Regions and Phis are free; `-finline-limit=`;
   not variadic, no alloca) and instantiated at later direct prototyped
   calls through the normal constructors (so it folds with the
   arguments: constant Ifs take one way, calls made direct are inlined in

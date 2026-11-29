@@ -2234,9 +2234,25 @@ static bool saved_payload_input(u8 op)
 	return op == NODE_PARAM || op == NODE_PROJ || op == NODE_CPROJ;
 }
 
+/* What inlining a graph costs: its operations, not the nodes that make no code (constants, projections, merges). */
+static u32 inline_cost(const struct ir *ir)
+{
+	u32 cost = 0;
+	for (ir_ref r = 1; r < ir->count; r++) {
+		switch (ir->nodes[r].op) {
+		case NODE_DEAD: case NODE_CONST: case NODE_PROJ: case NODE_CPROJ: case NODE_REGION: case NODE_PHI:
+		case NODE_PARAM: case NODE_START: case NODE_STOP: case NODE_RETURN:
+			break;
+		default:
+			cost++;
+		}
+	}
+	return cost;
+}
+
 struct ir_saved *ir_save(const struct ir *ir, u32 max_nodes)
 {
-	if (ir->is_variadic || ir->live > max_nodes)
+	if (ir->is_variadic || inline_cost(ir) > max_nodes)
 		return NULL;
 	u32 *map = xmalloc((ir->count + 1) * sizeof(u32));
 	u32 nn = 0, nins = 0;
