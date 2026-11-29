@@ -135,7 +135,7 @@ void obj_reloc(struct obj *o, enum obj_section_kind s, u64 offset, u32 sym, u32 
 		sec->caprelocs = sec->caprelocs ? sec->caprelocs * 2 : 64;
 		sec->relocs = xrealloc(sec->relocs, sec->caprelocs * sizeof(*sec->relocs));
 	}
-	sec->relocs[sec->nrelocs++] = (struct obj_reloc) { offset, sym, type, addend };
+	sec->relocs[sec->nrelocs++] = (struct obj_reloc) { offset, sym, type, addend, 0 };
 }
 
 /* ---------------------------------------------------------------- */
@@ -206,6 +206,185 @@ static const struct {
 	[SEC_TBSS] = { ".tbss", NULL, SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS },
 };
 
+struct fn_range {
+	u64 start, end;
+	u32 sym;
+	u64 to;            /* its new offset */
+	bool live;
+};
+
+static int range_order(const void *x, const void *y)
+{
+	const struct fn_range *a = x, *b = y;
+	return a->start < b->start ? -1 : a->start > b->start;
+}
+
+/* The function containing .text offset `at` (or -1). */
+static i64 range_of(const struct fn_range *r, u32 n, u64 at)
+{
+	u32 lo = 0, hi = n;
+	while (lo < hi) {
+		u32 mid = (lo + hi) / 2;
+		if (at < r[mid].start)
+			hi = mid;
+		else if (at >= r[mid].end)
+			lo = mid + 1;
+		else
+			return mid;
+	}
+	return -1;
+}
+
+void obj_drop_unused_functions(struct obj *o)
+{
+	struct obj_section *t = &o->sec[SEC_TEXT];
+	u32 n = 0;
+	for (u32 i = 0; i < o->nsyms; i++)
+		n += o->syms[i].section == SEC_TEXT && o->syms[i].type == OBJ_FUNC;
+	if (!n)
+		return;
+	struct fn_range *r = xmalloc(n * sizeof(*r));
+	u32 *range_of_sym = xmalloc((o->nsyms + 1) * sizeof(u32));
+	n = 0;
+	for (u32 i = 0; i < o->nsyms; i++) {
+		range_of_sym[i] = UINT32_MAX;
+		const struct obj_symbol *y = &o->syms[i];
+		if (y->section == SEC_TEXT && y->type == OBJ_FUNC)
+			r[n++] = (struct fn_range) { y->value, y->value + y->size, i, 0, y->bind == OBJ_GLOBAL };
+	}
+	qsort(r, n, sizeof(*r), range_order);
+	for (u32 k = 0; k < n; k++)
+		range_of_sym[r[k].sym] = k;
+	u32 text_sym = o->section_sym[SEC_TEXT] ? o->section_sym[SEC_TEXT] - 1 : UINT32_MAX;
+	/* roots: what the other sections refer to */
+	u32 *work = xmalloc((n + 1) * sizeof(u32)), nw = 0;
+	for (u32 k = 0; k < n; k++)
+		if (r[k].live)
+			work[nw++] = k;
+	for (u32 s = 0; s < SEC_COUNT; s++) {
+		if (s == SEC_TEXT)
+			continue;
+		for (u32 i = 0; i < o->sec[s].nrelocs; i++) {
+			const struct obj_reloc *x = &o->sec[s].relocs[i];
+			u32 k = range_of_sym[x->symbol];
+			if (x->symbol == text_sym)
+				continue; /* (a jump table: kept by the function using it, below) */
+			if (k != UINT32_MAX && !r[k].live) {
+				r[k].live = true;
+				work[nw++] = k;
+			}
+		}
+	}
+	/* through the functions' own relocations (sorted by offset within .text? not needed: by range) */
+	u32 *first = xcalloc(n + 1, sizeof(u32)), *count = xcalloc(n + 1, sizeof(u32));
+	u32 *order = xmalloc((t->nrelocs + 1) * sizeof(u32));
+	for (u32 i = 0; i < t->nrelocs; i++) {
+		i64 k = range_of(r, n, t->relocs[i].offset);
+		if (k >= 0)
+			count[k]++;
+	}
+	for (u32 k = 1; k <= n; k++)
+		first[k] = first[k - 1] + count[k - 1];
+	memset(count, 0, (n + 1) * sizeof(u32));
+	for (u32 i = 0; i < t->nrelocs; i++) {
+		i64 k = range_of(r, n, t->relocs[i].offset);
+		if (k >= 0)
+			order[first[k] + count[k]++] = i;
+	}
+	while (nw) {
+		u32 k = work[--nw];
+		for (u32 j = 0; j < count[k]; j++) {
+			const struct obj_reloc *x = &t->relocs[order[first[k] + j]];
+			u32 g = range_of_sym[x->symbol];
+			if (g != UINT32_MAX && !r[g].live) {
+				r[g].live = true;
+				work[nw++] = g;
+			}
+		}
+	}
+	u32 dead = 0;
+	for (u32 k = 0; k < n; k++)
+		dead += !r[k].live;
+	if (dead) {
+		/* compact: live functions keep their order and alignment (16) */
+		u8 *data = xmalloc(t->size + 16);
+		u64 at = 0, prev = 0;
+		for (u32 k = 0; k < n; k++) {
+			/* bytes between functions (padding) go with the function before */
+			u64 end = k + 1 < n ? r[k + 1].start : t->size;
+			(void)prev;
+			if (!r[k].live)
+				continue;
+			u64 align = 16;
+			u64 pad = (align - at % align) % align;
+			memset(data + at, 0xcc, pad);
+			at += pad;
+			r[k].to = at;
+			memcpy(data + at, t->data + r[k].start, end - r[k].start);
+			at += end - r[k].start;
+		}
+		/* relocations: those in dead functions go, the others move */
+		u32 w = 0;
+		for (u32 i = 0; i < t->nrelocs; i++) {
+			struct obj_reloc x = t->relocs[i];
+			i64 k = range_of(r, n, x.offset);
+			if (k < 0 || !r[k].live)
+				continue;
+			x.offset = x.offset - r[k].start + r[k].to;
+			if (x.symbol == text_sym) {
+				i64 tk = range_of(r, n, (u64)x.addend);
+				if (tk >= 0)
+					x.addend = x.addend - (i64)r[tk].start + (i64)r[tk].to;
+			}
+			t->relocs[w++] = x;
+		}
+		t->nrelocs = w;
+		/* jump tables (in .rodata) point into .text: follow, or drop with a dead function */
+		for (u32 s = 0; s < SEC_COUNT; s++) {
+			if (s == SEC_TEXT)
+				continue;
+			struct obj_section *sec = &o->sec[s];
+			u32 v = 0;
+			for (u32 i = 0; i < sec->nrelocs; i++) {
+				struct obj_reloc x = sec->relocs[i];
+				if (x.symbol == text_sym && x.owner) {
+					/* (jump table entries: into their function, which moved or went) */
+					u32 tk = range_of_sym[x.owner - 1];
+					if (tk != UINT32_MAX && !r[tk].live)
+						continue;
+					if (tk != UINT32_MAX)
+						x.addend = x.addend - (i64)r[tk].start + (i64)r[tk].to;
+				}
+				sec->relocs[v++] = x;
+			}
+			sec->nrelocs = v;
+		}
+		for (u32 k = 0; k < n; k++) {
+			struct obj_symbol *y = &o->syms[r[k].sym];
+			if (r[k].live) {
+				y->value = r[k].to;
+			} else {
+				/* gone: an undefined local would be wrong; it is nothing now */
+				y->section = SEC_UNDEF;
+				y->size = 0;
+				y->value = 0;
+				y->bind = OBJ_LOCAL;
+				y->type = OBJ_DEAD;
+			}
+		}
+		free(t->data);
+		t->data = data;
+		t->size = at;
+		t->cap = t->size + 16;
+	}
+	free(r);
+	free(range_of_sym);
+	free(work);
+	free(first);
+	free(count);
+	free(order);
+}
+
 bool elf_write(const struct obj *o, u16 machine, const char *path)
 {
 	struct buf file = { 0 }, shstr = { 0 }, str = { 0 };
@@ -244,7 +423,7 @@ bool elf_write(const struct obj *o, u16 machine, const char *path)
 	u32 n = 0;
 	for (int pass = 0; pass < 2; pass++)
 		for (u32 i = 0; i < nsyms; i++)
-			if ((o->syms[i].bind == OBJ_LOCAL) == (pass == 0))
+			if ((o->syms[i].bind == OBJ_LOCAL) == (pass == 0) && o->syms[i].type != OBJ_DEAD)
 				order[n++] = i;
 	u32 first_global = 1;
 	for (u32 k = 0; k < n; k++) {

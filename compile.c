@@ -212,6 +212,8 @@ bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const st
 		}
 		bool parsed = ok && parse_translation_unit(r.text, r.size, &d, &po, code_function, code_global, &c);
 		ok &= parsed;
+		if (ok)
+			obj_drop_unused_functions(&c.obj);
 		if (ok && !elf_write(&c.obj, c.cg.t->elf_machine, obj)) {
 			fprintf(diag_out, "xcc: error: cannot write '%s': %s\n", obj, strerror(errno));
 			ok = false;

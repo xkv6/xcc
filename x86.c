@@ -3648,12 +3648,14 @@ static void x86_emit(struct cg *g, u32 sym)
 			patch32(&em, em.fix[i].at, g->blocks[em.fix[i].block].offset);
 	}
 	free(em.fix);
-	/* jump table entry i: target - table = .text + target offset - (entry - 4i) */
+	/* jump table entry i: target - table = .text + target offset - (entry - 4i) (the function's: it moves with it) */
 	for (u32 t = 0; t < em.ntables; t++) {
 		const struct minst *m = em.tables[t].m;
-		for (u32 i = 0; i + 3 < m->nops; i++)
+		for (u32 i = 0; i + 3 < m->nops; i++) {
 			obj_reloc(g->obj, SEC_RODATA, em.tables[t].at + 4 * i, obj_section_symbol(g->obj, SEC_TEXT), R_X86_64_PC32,
 				  (i64)g->blocks[m->o[3 + i].imm].offset + 4 * (i64)i);
+			g->obj->sec[SEC_RODATA].relocs[g->obj->sec[SEC_RODATA].nrelocs - 1].owner = sym + 1;
+		}
 	}
 	free(em.tables);
 	u64 end = here(&em);

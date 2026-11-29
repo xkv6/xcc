@@ -26,6 +26,7 @@ struct obj_reloc {
 	u32 symbol;        /* obj symbol index */
 	u32 type;          /* target relocation type */
 	i64 addend;
+	u32 owner;         /* a reference into a function's code (jump tables): that function's symbol + 1, else 0 */
 };
 
 struct obj_section {
@@ -37,7 +38,7 @@ struct obj_section {
 };
 
 enum { OBJ_LOCAL, OBJ_GLOBAL };
-enum { OBJ_NOTYPE, OBJ_FUNC, OBJ_OBJECT, OBJ_TLS, OBJ_SECTION };
+enum { OBJ_NOTYPE, OBJ_FUNC, OBJ_OBJECT, OBJ_TLS, OBJ_SECTION, OBJ_DEAD /* dropped: not written */ };
 
 struct obj_symbol {
 	const char *name;  /* owned (a copy) */
@@ -70,6 +71,15 @@ void obj_define(struct obj *o, u32 sym, enum obj_section_kind s, u64 value, u64 
 /* Append bytes (aligned first); returns their offset. `data` NULL: zeros (or nothing, in bss). */
 u64 obj_append(struct obj *o, enum obj_section_kind s, const void *data, u64 size, u32 align);
 void obj_reloc(struct obj *o, enum obj_section_kind s, u64 offset, u32 sym, u32 type, i64 addend);
+
+/*
+ * Drop the local functions nothing reaches (static and static inline
+ * functions of headers that were never called): reachable from the
+ * global functions and from the other sections' relocations, through
+ * the functions' relocations. .text is compacted; relocations against
+ * .text itself (jump tables) follow their targets or go with them.
+ */
+void obj_drop_unused_functions(struct obj *o);
 
 /* Write an ELF64 little-endian relocatable file for machine `machine` (EM_*). False on I/O errors. */
 bool elf_write(const struct obj *o, u16 machine, const char *path);

@@ -527,6 +527,13 @@ make clean
   skipped the producer only where they were proven apart (a slot still
   private then; `ir_may_clobber` sees its final escape). Ignoring that
   made a cycle that dropped a Clear's order (`run_sched_antidep.c`).
+- Unreferenced local functions (static, header `static inline`s) are
+  dropped from the object before it is written
+  (`obj_drop_unused_functions`): reachable from global functions and
+  other sections' relocations, through the functions' own; .text is
+  compacted. Jump table relocations (against .text) carry their
+  function (`obj_reloc.owner`) to move or go with it; dropped symbols are
+  `OBJ_DEAD`, not written.
 - x86 isel: `x * 2^k` is a shift; a load used only by an extension is
   read by it (`movzx r, [m]`); Copy/Clear addresses fold into operands.
 - Rematerializable values (addresses, float constants) are scheduled like
