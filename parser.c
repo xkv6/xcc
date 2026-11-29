@@ -2233,7 +2233,7 @@ static void store_to(struct parser *p, ir_ref addr, type_id t, struct value v)
 		return;
 	struct types *ts = &p->types;
 	if (type_is_record(ts, t)) {
-		ir_escape(&p->ir, v.node); /* the source is now reachable through the copy */
+		/* (the contents are copied, not the source's address: pointers in them escaped when stored) */
 		set_mem(p, ir_copy(&p->ir, p->ctrl, p->mem, addr, v.node, type_get(ts, t)->size));
 		return;
 	}

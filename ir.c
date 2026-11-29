@@ -1533,10 +1533,112 @@ ir_ref ir_store(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, ir_ref valu
 	return r;
 }
 
+/* A field of a small object whose contents are known: bytes [offset, offset + size) hold `value`. */
+struct known_field {
+	u32 offset, size;
+	ir_ref value;
+};
+
+/*
+ * The bytes [0, size) of stack object `slot` in memory state `mem`, if
+ * that state is a Clear of it followed only by stores into it (an
+ * initialized struct, a compound literal): the stored fields (the rest
+ * is zero). Walking back the chain sees every write in between, so no
+ * escape can hide one.
+ */
+static bool known_contents(const struct ir *ir, ir_ref mem, ir_ref slot, u32 size, struct known_field *f, u32 *nf, u32 max)
+{
+	*nf = 0;
+	for (u32 steps = 0; steps < 2 * max; steps++) {
+		const struct ir_node *n = &ir->nodes[mem];
+		if (n->op == NODE_CLEAR) {
+			struct base_offset b = decompose(ir, ir_in(ir, mem, 2));
+			return b.base == slot && b.known && b.offset <= 0 && ir_is_const(ir, ir_in(ir, mem, 3))
+			       && const_value(ir, ir_in(ir, mem, 3)) + b.offset >= (i64)size;
+		}
+		if (n->op != NODE_STORE || (n->flags & IRF_VOLATILE))
+			return false;
+		struct base_offset b = decompose(ir, ir_in(ir, mem, 2));
+		ir_ref v = ir_in(ir, mem, 3);
+		struct ctype t = ir->nodes[v].type;
+		if (b.base != slot || !b.known || (t.kind != IRT_INT && t.kind != IRT_FLOAT) || t.bits == 80)
+			return false;
+		u32 w = t.bits / 8;
+		if (b.offset < 0 || (u64)b.offset + w > size) {
+			if (b.offset + (i64)w <= 0 || b.offset >= (i64)size) {
+				mem = ir_in(ir, mem, 1); /* outside the copied bytes */
+				continue;
+			}
+			return false;
+		}
+		/* (walking back: a store under a later one is overwritten, if wholly; partly: give up) */
+		bool hidden = false;
+		for (u32 i = 0; i < *nf; i++) {
+			bool overlap = (u32)b.offset < f[i].offset + f[i].size && f[i].offset < (u32)b.offset + w;
+			if (overlap && f[i].offset <= (u32)b.offset && (u32)b.offset + w <= f[i].offset + f[i].size)
+				hidden = true;
+			else if (overlap)
+				return false;
+		}
+		if (!hidden) {
+			if (*nf == max)
+				return false;
+			f[(*nf)++] = (struct known_field) { (u32)b.offset, w, v };
+		}
+		mem = ir_in(ir, mem, 1);
+	}
+	return false;
+}
+
 ir_ref ir_copy(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref dst, ir_ref src, u32 size)
 {
 	if (!size || dst == src)
 		return mem;
+	/*
+	 * A copy of a small object just initialized (u[n] = (struct use){ a,
+	 * b, c }): its fields stored where they go, the object itself is then
+	 * write-only (removed at the end).
+	 */
+	struct base_offset sb = decompose(ir, src), db = decompose(ir, dst);
+	struct known_field f[8];
+	u32 nf;
+	if (size <= 32 && ir->nodes[sb.base].op == NODE_SLOT && sb.known && sb.offset == 0 && db.base != sb.base
+			&& known_contents(ir, mem, sb.base, size, f, &nf, 8)) {
+		u8 covered[32] = { 0 };
+		for (u32 i = 0; i < nf; i++)
+			memset(covered + f[i].offset, 1, f[i].size);
+		ir_keep(ir, dst);
+		ir_keep(ir, ctrl);
+		for (u32 i = 0; i < nf; i++) {
+			ir_ref a = f[i].offset ? ir_binary(ir, NODE_ADD, dst, ir_const(ir, IR_I64, f[i].offset)) : dst;
+			mem = ir_store(ir, ctrl, mem, a, f[i].value, false);
+		}
+		/* the bytes no field holds: zero, as the Clear left them */
+		for (u32 at = 0; at < size;) {
+			if (covered[at]) {
+				at++;
+				continue;
+			}
+			u32 w = 1;
+			while (w < 8 && at % (2 * w) == 0 && at + 2 * w <= size) {
+				bool all = true;
+				for (u32 k = at; k < at + 2 * w; k++)
+					all &= !covered[k];
+				if (!all)
+					break;
+				w *= 2;
+			}
+			struct ctype t = { IRT_INT, (u8)(8 * w) };
+			ir_ref a = at ? ir_binary(ir, NODE_ADD, dst, ir_const(ir, IR_I64, at)) : dst;
+			mem = ir_store(ir, ctrl, mem, a, ir_const(ir, t, 0), false);
+			at += w;
+		}
+		ir_unkeep(ir, ctrl);
+		ir_unkeep(ir, dst);
+		ir_kill_if_unused(ir, dst);
+		ir_kill_if_unused(ir, src);
+		return mem;
+	}
 	ir_ref ins[5] = { ctrl, mem, dst, src, ir_const(ir, IR_I64, size) };
 	return ext_node(ir, NODE_COPY, IR_MEM, 5, ins);
 }

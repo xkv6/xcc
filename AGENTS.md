@@ -534,6 +534,12 @@ make clean
   compacted. Jump table relocations (against .text) carry their
   function (`obj_reloc.owner`) to move or go with it; dropped symbols are
   `OBJ_DEAD`, not written.
+- A Copy of a small object (up to 32 bytes) whose memory state is a
+  Clear of it then stores into it (an initialized struct, a compound
+  literal) becomes those stores at the destination, plus zeros for the
+  rest (`known_contents` in `ir_copy`); the object is then write-only.
+  The source of a struct copy is not escaped (its contents move, not its
+  address).
 - x86 isel: `x * 2^k` is a shift; a load used only by an extension is
   read by it (`movzx r, [m]`); Copy/Clear addresses fold into operands.
 - Rematerializable values (addresses, float constants) are scheduled like

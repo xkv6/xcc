@@ -8,7 +8,7 @@ subgraph cluster_0 {
 label="make";
 f0_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f0_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f0_2 -> f0_15 [color=red]
+f0_2 -> f0_17 [color=red]
 f0_3 [shape=rect style=rounded label="Proj 0:mem"]
 f0_3 -> f0_1 [color=red]
 f0_4 [shape=rect style=rounded label="Param 0:i64"]
@@ -17,37 +17,24 @@ f0_5 [shape=rect style=rounded label="Param 1:i32"]
 f0_5 -> f0_1 [color=red]
 f0_6 [shape=rect style=rounded label="Param 2:i32"]
 f0_6 -> f0_1 [color=red]
-f0_7 [shape=rect style=rounded label="Slot 0 [8]:i64"]
-f0_8 [shape=rect style=rounded label="#8:i64"]
-f0_9 [shape=rect style=filled fillcolor=lightblue label="Clear:mem"]
-f0_9 -> f0_1 [color=red]
-f0_9 -> f0_3 [color=blue]
-f0_9 -> f0_7
-f0_9 -> f0_8
 f0_10 [shape=rect style=rounded label="#4:i64"]
-f0_11 [shape=rect style=rounded label="+:i64"]
-f0_11 -> f0_7
-f0_11 -> f0_10
-f0_12 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
-f0_12 -> f0_1 [color=red]
-f0_12 -> f0_9 [color=blue]
-f0_12 -> f0_11
-f0_12 -> f0_6
-f0_13 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
-f0_13 -> f0_1 [color=red]
-f0_13 -> f0_12 [color=blue]
-f0_13 -> f0_7
-f0_13 -> f0_5
-f0_14 [shape=rect style=filled fillcolor=lightblue label="Copy:mem"]
+f0_14 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
 f0_14 -> f0_1 [color=red]
-f0_14 -> f0_13 [color=blue]
+f0_14 -> f0_3 [color=blue]
 f0_14 -> f0_4
-f0_14 -> f0_7
-f0_14 -> f0_8
-f0_15 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f0_15 -> f0_1 [color=red]
-f0_15 -> f0_14 [color=blue]
+f0_14 -> f0_5
+f0_15 [shape=rect style=rounded label="+:i64"]
 f0_15 -> f0_4
+f0_15 -> f0_10
+f0_16 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
+f0_16 -> f0_1 [color=red]
+f0_16 -> f0_14 [color=blue]
+f0_16 -> f0_15
+f0_16 -> f0_6
+f0_17 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f0_17 -> f0_1 [color=red]
+f0_17 -> f0_16 [color=blue]
+f0_17 -> f0_4
 }
 subgraph cluster_1 {
 label="dist2";
@@ -107,107 +94,95 @@ subgraph cluster_2 {
 label="use";
 f2_1 [shape=rect style=filled fillcolor=lemonchiffon1 label="Start"]
 f2_2 [shape=rect style=filled fillcolor=lemonchiffon1 label="Stop"]
-f2_2 -> f2_34 [color=red]
+f2_2 -> f2_31 [color=red]
 f2_3 [shape=rect style=rounded label="Proj 0:mem"]
 f2_3 -> f2_1 [color=red]
 f2_4 [shape=rect style=rounded label="Param 0:i32"]
 f2_4 -> f2_1 [color=red]
 f2_5 [shape=rect style=rounded label="Slot 0 [8]:i64"]
-f2_6 [shape=rect style=filled fillcolor=lightblue label="Clear:mem"]
-f2_6 -> f2_1 [color=red]
-f2_6 -> f2_16 [color=blue]
-f2_6 -> f2_5
-f2_6 -> f2_10
+f2_6 [shape=rect style=rounded label="#8:i64"]
 f2_7 [shape=rect style=rounded label="Slot 1 [8]:i64"]
 f2_8 [shape=rect style=rounded label="#2:i32"]
-f2_9 [shape=rect style=rounded label="Slot 2 [8]:i64"]
-f2_10 [shape=rect style=rounded label="#8:i64"]
-f2_11 [shape=rect style=filled fillcolor=lightblue label="Clear:mem"]
-f2_11 -> f2_1 [color=red]
-f2_11 -> f2_3 [color=blue]
+f2_9 [shape=rect style=rounded label="#4:i64"]
+f2_10 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
+f2_10 -> f2_1 [color=red]
+f2_10 -> f2_3 [color=blue]
+f2_10 -> f2_7
+f2_10 -> f2_4
+f2_11 [shape=rect style=rounded label="+:i64"]
+f2_11 -> f2_7
 f2_11 -> f2_9
-f2_11 -> f2_10
-f2_12 [shape=rect style=rounded label="#4:i64"]
-f2_13 [shape=rect style=rounded label="+:i64"]
-f2_13 -> f2_9
-f2_13 -> f2_12
-f2_14 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
+f2_12 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
+f2_12 -> f2_1 [color=red]
+f2_12 -> f2_10 [color=blue]
+f2_12 -> f2_11
+f2_12 -> f2_8
+f2_13 [shape=rect style=filled fillcolor=lightblue label="Clear:mem"]
+f2_13 -> f2_1 [color=red]
+f2_13 -> f2_12 [color=blue]
+f2_13 -> f2_5
+f2_13 -> f2_6
+f2_14 [shape=rect style=filled fillcolor=lightblue label="Copy:mem"]
 f2_14 -> f2_1 [color=red]
-f2_14 -> f2_11 [color=blue]
-f2_14 -> f2_13
-f2_14 -> f2_8
-f2_15 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
-f2_15 -> f2_1 [color=red]
-f2_15 -> f2_14 [color=blue]
-f2_15 -> f2_9
-f2_15 -> f2_4
+f2_14 -> f2_13 [color=blue]
+f2_14 -> f2_5
+f2_14 -> f2_7
+f2_14 -> f2_6
+f2_15 [shape=rect style=rounded label="Slot 2 [8]:i64"]
 f2_16 [shape=rect style=filled fillcolor=lightblue label="Copy:mem"]
 f2_16 -> f2_1 [color=red]
-f2_16 -> f2_15 [color=blue]
-f2_16 -> f2_7
-f2_16 -> f2_9
-f2_16 -> f2_10
-f2_17 [shape=rect style=filled fillcolor=lightblue label="Copy:mem"]
-f2_17 -> f2_1 [color=red]
-f2_17 -> f2_6 [color=blue]
-f2_17 -> f2_5
-f2_17 -> f2_7
-f2_17 -> f2_10
-f2_18 [shape=rect style=rounded label="Slot 3 [8]:i64"]
-f2_19 [shape=rect style=filled fillcolor=lightblue label="Copy:mem"]
-f2_19 -> f2_1 [color=red]
-f2_19 -> f2_17 [color=blue]
-f2_19 -> f2_18
-f2_19 -> f2_5
-f2_19 -> f2_10
-f2_20 [shape=rect style=rounded label="+:i64"]
+f2_16 -> f2_14 [color=blue]
+f2_16 -> f2_15
+f2_16 -> f2_5
+f2_16 -> f2_6
+f2_17 [shape=rect style=rounded label="+:i64"]
+f2_17 -> f2_15
+f2_17 -> f2_9
+f2_18 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
+f2_18 -> f2_1 [color=red]
+f2_18 -> f2_16 [color=blue]
+f2_18 -> f2_17
+f2_19 [shape=rect style=rounded label="#1:i32"]
+f2_20 [shape=rect style=rounded label="+:i32"]
 f2_20 -> f2_18
-f2_20 -> f2_12
-f2_21 [shape=rect style=filled fillcolor=lightblue label="Load:i32"]
+f2_20 -> f2_19
+f2_21 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
 f2_21 -> f2_1 [color=red]
-f2_21 -> f2_19 [color=blue]
+f2_21 -> f2_16 [color=blue]
+f2_21 -> f2_17
 f2_21 -> f2_20
-f2_22 [shape=rect style=rounded label="#1:i32"]
-f2_23 [shape=rect style=rounded label="+:i32"]
-f2_23 -> f2_21
-f2_23 -> f2_22
-f2_24 [shape=rect style=filled fillcolor=lightblue label="Store:mem"]
+f2_22 [shape=rect style=rounded label="&dist2:i64"]
+f2_23 [shape=rect style=rounded label="Slot 3 [8]:i64"]
+f2_24 [shape=rect style=filled fillcolor=lightblue label="Copy:mem"]
 f2_24 -> f2_1 [color=red]
-f2_24 -> f2_19 [color=blue]
-f2_24 -> f2_20
+f2_24 -> f2_21 [color=blue]
 f2_24 -> f2_23
-f2_25 [shape=rect style=rounded label="&dist2:i64"]
-f2_26 [shape=rect style=rounded label="Slot 4 [8]:i64"]
-f2_27 [shape=rect style=filled fillcolor=lightblue label="Copy:mem"]
+f2_24 -> f2_5
+f2_24 -> f2_6
+f2_25 [shape=rect style=rounded label="Slot 4 [8]:i64"]
+f2_26 [shape=rect style=filled fillcolor=lightblue label="Copy:mem"]
+f2_26 -> f2_1 [color=red]
+f2_26 -> f2_24 [color=blue]
+f2_26 -> f2_25
+f2_26 -> f2_15
+f2_26 -> f2_6
+f2_27 [shape=rect style=filled fillcolor=lightblue label="Call"]
 f2_27 -> f2_1 [color=red]
-f2_27 -> f2_24 [color=blue]
-f2_27 -> f2_26
-f2_27 -> f2_5
-f2_27 -> f2_10
-f2_28 [shape=rect style=rounded label="Slot 5 [8]:i64"]
-f2_29 [shape=rect style=filled fillcolor=lightblue label="Copy:mem"]
-f2_29 -> f2_1 [color=red]
-f2_29 -> f2_27 [color=blue]
-f2_29 -> f2_28
-f2_29 -> f2_18
-f2_29 -> f2_10
-f2_30 [shape=rect style=filled fillcolor=lightblue label="Call"]
-f2_30 -> f2_1 [color=red]
-f2_30 -> f2_29 [color=blue]
-f2_30 -> f2_25
-f2_30 -> f2_8
-f2_30 -> f2_26
-f2_30 -> f2_28
-f2_31 [shape=rect style=rounded label="Proj 0"]
-f2_31 -> f2_30 [color=red]
-f2_32 [shape=rect style=rounded label="Proj 1:mem"]
-f2_32 -> f2_30 [color=red]
-f2_33 [shape=rect style=rounded label="Proj 2:i32"]
-f2_33 -> f2_30 [color=red]
-f2_34 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
-f2_34 -> f2_31 [color=red]
-f2_34 -> f2_32 [color=blue]
-f2_34 -> f2_33
+f2_27 -> f2_26 [color=blue]
+f2_27 -> f2_22
+f2_27 -> f2_8
+f2_27 -> f2_23
+f2_27 -> f2_25
+f2_28 [shape=rect style=rounded label="Proj 0"]
+f2_28 -> f2_27 [color=red]
+f2_29 [shape=rect style=rounded label="Proj 1:mem"]
+f2_29 -> f2_27 [color=red]
+f2_30 [shape=rect style=rounded label="Proj 2:i32"]
+f2_30 -> f2_27 [color=red]
+f2_31 [shape=rect style=filled fillcolor=lemonchiffon1 label="Return"]
+f2_31 -> f2_28 [color=red]
+f2_31 -> f2_29 [color=blue]
+f2_31 -> f2_30
 }
 }
 exit: 0
