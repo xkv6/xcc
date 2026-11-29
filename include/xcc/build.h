@@ -64,13 +64,18 @@ struct xcc_artifact *xcc_kernel(struct xcc_build *b, const char *name);
 /* Its target: "x86_64-linux" (the default) or "x86_64-elf" (no operating system: freestanding, -nostdlib). */
 void xcc_target(struct xcc_artifact *a, const char *target);
 
-/* Its sources: one file, or every .c, .xc, .S and .s file of a directory (not recursive). Assembly goes to the system's cc. */
+/*
+ * Its sources: one file, or every .c, .xc, .S and .s file of a directory
+ * (not recursive). Assembly goes to the system's cc. Modules its files
+ * import (found in the include directories) are compiled with it, as
+ * library code: only what is used of them.
+ */
 void xcc_source(struct xcc_artifact *a, const char *path);
 void xcc_sources(struct xcc_artifact *a, const char *dir);
 
 /*
  * A library used as source code: `dir` is searched for imports and
- * includes (dir/geo/vec.xh is `import geo::vec;`), and every .c and .xc
+ * includes (dir/geo/vec.xc is `import geo::vec;`), and every .c and .xc
  * file under it is compiled with the artifact, but only what the
  * artifact uses of it (functions, objects) is built. The artifact's own
  * sources are always built whole, and so is a static library that is

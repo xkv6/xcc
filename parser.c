@@ -231,7 +231,7 @@ struct alias {
 };
 
 struct parser {
-	/* eXtended C modules: per diag file, its module (SYM_NONE) and kind (0: not known yet, 1: C, 2: .xc/.xh) */
+	/* eXtended C modules: per diag file, its module (SYM_NONE) and kind (0: not known yet, 1: C, 2: .xc) */
 	u32 *file_module;
 	u8 *file_kind;
 	u32 capfiles;
@@ -761,7 +761,7 @@ static bool extended_file(struct parser *p, u32 file)
 	if (!p->file_kind[file]) {
 		const char *name = file < p->d->nfiles ? p->d->files[file].name : p->d->filename;
 		usize n = name ? strlen(name) : 0;
-		p->file_kind[file] = n > 3 && name[n - 3] == '.' && name[n - 2] == 'x' && (name[n - 1] == 'c' || name[n - 1] == 'h') ? 2 : 1;
+		p->file_kind[file] = n > 3 && strcmp(name + n - 3, ".xc") == 0 ? 2 : 1;
 	}
 	return p->file_kind[file] == 2;
 }
@@ -773,6 +773,37 @@ static u32 module_at(struct parser *p, u32 offset)
 		return SYM_NONE;
 	u32 f = file_at(p, offset);
 	return f < p->capfiles ? p->file_module[f] : SYM_NONE;
+}
+
+/*
+ * Is this offset in a module another file imports (not the translation
+ * unit's own file)? There only declarations count: function bodies and
+ * initializers are skipped, static definitions (private) ignored.
+ */
+static bool imported_at(struct parser *p, u32 offset)
+{
+	if (!p->has_modules)
+		return false;
+	u32 f = file_at(p, offset);
+	return f != 0 && extended_file(p, f);
+}
+
+/* An initializer in an imported module, as tokens only: up to the next ',' or ';' outside brackets. */
+static void skip_import_initializer(struct parser *p)
+{
+	if (!match(p, TOKEN_EQ))
+		return;
+	u32 depth = 0;
+	while (!match_peek(p, TOKEN_END)) {
+		enum token_type t = p->tok.type;
+		if (depth == 0 && (t == TOKEN_COMMA || t == TOKEN_SEMICOLON))
+			return;
+		if (t == TOKEN_LPAREN || t == TOKEN_LSQUARE || t == TOKEN_LCURLY)
+			depth++;
+		else if ((t == TOKEN_RPAREN || t == TOKEN_RSQUARE || t == TOKEN_RCURLY) && depth)
+			depth--;
+		advance(p);
+	}
 }
 
 static bool is_qualified(struct parser *p, struct token t)
@@ -791,7 +822,7 @@ static u32 qualified_symbol(struct parser *p, struct token t, bool absolute)
 	u32 end = t.offset + t.length, at = t.offset, sym = SYM_NONE;
 	u32 file = file_at(p, t.offset);
 	if (!extended_file(p, file)) {
-		error_tok(p, t, "qualified names are eXtended C (only in .xc and .xh files)");
+		error_tok(p, t, "qualified names are eXtended C (only in .xc files)");
 	}
 	bool first = true;
 	while (at < end) {
@@ -882,7 +913,7 @@ static const char *global_name(struct parser *p, struct token name, u32 *length)
 	return keep_name(p, buf, *length);
 }
 
-/* `module a::b;` (this file's declarations are a::b::...) or `import a::b [as x];` (the preprocessor read a/b.xh). */
+/* `module a::b;` (this file's declarations are a::b::...) or `import a::b [as x];` (the preprocessor read a/b.xc: its declarations follow). */
 static bool parse_module_statement(struct parser *p)
 {
 	if (!match_peek(p, TOKEN_IDENTIFIER) || !(spelled(p, p->tok, "module") || spelled(p, p->tok, "import")))
@@ -8333,6 +8364,19 @@ static void parse_init_declarators(struct parser *p, struct declspec *ds_in, boo
 					warning_at(p, ds.offset, d.name.offset - ds.offset, "'%s' type qualifier on return type has no effect",
 						   rt->quals & Q_CONST ? "const" : "volatile");
 				bool definition = match_peek(p, TOKEN_LCURLY);
+				if (file_scope && imported_at(p, d.name.offset)) {
+					/* an imported module's function: its prototype (a static one is private) */
+					if (ds.storage != SC_STATIC)
+						declare_function(p, &d, false, false);
+					free(d.params);
+					if (definition) {
+						skip_group(p);
+						return;
+					}
+					if (!match(p, TOKEN_COMMA))
+						break;
+					continue;
+				}
 				if (definition && (!file_scope || !first || !d.is_function)) {
 					error_tok(p, p->tok, !file_scope ? "function definition is not allowed here"
 							     : !first ? "expected ';' after top level declarator"
@@ -8365,6 +8409,14 @@ static void parse_init_declarators(struct parser *p, struct declspec *ds_in, boo
 			if (type_is_void(ts, d.type)) {
 				error_tok(p, d.name, "variable has incomplete type 'void'");
 				skip_initializer(p);
+			} else if (file_scope && imported_at(p, d.name.offset)) {
+				/* an imported module's object: declared extern (a static one is private) */
+				skip_import_initializer(p);
+				if (ds.storage != SC_STATIC) {
+					struct declspec ext = ds;
+					ext.storage = SC_EXTERN;
+					declare_static_object(p, &ext, &d, file_scope);
+				}
 			} else if (file_scope || ds.storage == SC_STATIC || ds.storage == SC_EXTERN) {
 				declare_static_object(p, &ds, &d, file_scope);
 			} else if (!declare_auto_object(p, &ds, &d)) {

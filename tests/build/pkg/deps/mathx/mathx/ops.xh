@@ -1,5 +1,0 @@
-module mathx::ops;
-int gcd(int a, int b);
-int lcm(int a, int b);
-void report(void);              /* (never used by the app) */
-extern const int primes[8];     /* (data only report uses) */

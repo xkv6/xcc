@@ -1,0 +1,8 @@
+tests/cases/diag_module_name.xc:3:1: error: 'tests/cases/modules/cyc/unnamed.xc' has no 'module cyc::unnamed;' line
+    3 | import cyc::unnamed;
+      | ^~~~~~~~~~~~~~~~~~~~
+In file included from tests/cases/diag_module_name.xc:4:
+tests/cases/modules/cyc/wrong.xc:1:1: error: module 'cyc::other' is imported as 'cyc::wrong' (from its path)
+    1 | module cyc::other;
+      | ^~~~~~~~~~~~~~~~~~
+exit: 1

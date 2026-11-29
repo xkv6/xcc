@@ -82,8 +82,8 @@ Supported language:
   `#line`, `#error`/`#warning`, `#pragma once`, `_Pragma`, predefined
   macros for x86-64 Linux). `__GNUC__` is *not* defined, so glibc's headers
   use their standard C paths; they compile.
-- **eXtended C** (`.xc` sources, `.xh` module interfaces; `.c`/`.h`
-  stay C11): modules, see "eXtended C" below.
+- **eXtended C** (`.xc` files; `.c`/`.h` stay C11): modules, one file
+  each, see "eXtended C" below.
 - Not yet: `_Atomic`, `_Complex`, `_BitInt`, `#pragma pack` (other
   pragmas are ignored), debug information, targets other than x86-64
   Linux.
@@ -562,20 +562,33 @@ make clean
 
 ## eXtended C: modules (read before touching names or `import`)
 
-- `module a::b;` in a file puts its file-scope declarations (functions,
-  objects, typedefs, tags, enumerators) in module `a::b`; C headers it
-  `#include`s stay plain C (`printf` is `printf`). `import a::b [as x];`
-  makes `a::b::name` (or `x::name`) usable; there is no `using`.
-  Unqualified names in a module's file find a local first, then the
-  module's own name, then file scope. Link names are mangled
-  `a__b__name`, so C can call them.
-- Preprocessor (`module_line`): in `.xc`/`.xh` files, an `import` line
-  includes `a/b.xh` (searched like `"a/b.xh"`, once per translation
-  unit, fatal if missing) right after the statement, which stays in the
-  text for the parser; `module a::b;` in a `.xc` includes its own
-  interface (keeping its macros). An imported module's own macros are
-  dropped at its end (`src.saved_macros`); its C headers' macros stay,
-  like their include guards.
+- A module is one `.xc` file, `a/b.xc` for `a::b`, which starts with
+  `module a::b;` (required: compiled on its own it must know its name;
+  checked against the import path). Its file-scope declarations
+  (functions, objects, typedefs, tags, enumerators) are `a::b::...`;
+  C headers it `#include`s stay plain C (`printf` is `printf`). Non-static
+  is public, static private. `import a::b [as x];` makes `a::b::name`
+  (or `x::name`) usable; there is no `using`. Unqualified names in a
+  module's file find a local first, then the module's own name, then
+  file scope. Link names are mangled `a__b__name`, so C can call them.
+  Import cycles are errors.
+- Preprocessor (`module_line`): in `.xc` files, an `import` line reads
+  `a/b.xc` (searched like `"a/b.xc"`, once per translation unit, fatal
+  if missing; a module on the include stack is a cycle) right after the
+  statement, which stays in the text for the parser. The module's own
+  macros are dropped at its end (`src.saved_macros`); its C headers'
+  macros stay, like their include guards. `src.module`/`named`: the
+  module line must come and match.
+- Parser: in an imported module (`imported_at`: an `.xc` diag file
+  other than file 0, the translation unit's own) only declarations
+  count: a function definition declares its prototype and its body is
+  skipped (`skip_group`), an object's initializer is skipped as tokens
+  (`skip_import_initializer`) and it is declared extern, static
+  definitions are not declared at all.
+- Programs need the modules they import: the driver compiles the `.xc`
+  files a file read (`compile_deps`) when it links; `xcc build` adds them
+  to the artifact as library code (`add_imports`, from the summaries'
+  `imports`; the first phase repeats for them).
 - Lexer: `a::b::c` (blanks allowed around `::`) is one
   TOKEN_IDENTIFIER spanning the text (`::` is one pp punctuator, as in
   C23). Parser: `is_qualified`, `qualified_symbol` (first part: the

@@ -7,4 +7,7 @@ tests/cases/diag_modules.xc:6:1: error: a file has one module statement
 tests/cases/diag_modules.xc:10:9: error: use of undeclared identifier 'vec::nope'
    10 | 	return vec::nope(1) + geo::vec::SQUARE(2);
       | 	       ^~~~~~~~~
+tests/cases/diag_modules.xc:15:9: error: use of undeclared identifier 'vec::count'
+   15 | 	return vec::count();      /* private (static) */
+      | 	       ^~~~~~~~~~
 exit: 1

@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 /* (POSIX 2008 with XSI: realpath) */
 #include <errno.h>
 #include <inttypes.h>
 #include <spawn.h>
@@ -268,8 +268,14 @@ int main(int argc, char **argv)
 	bool code = !only_pp && !dot_mode;
 	struct strs objects = { 0 };
 	char **temps = xcalloc(files.n + 1, sizeof(*temps));
+	u32 nfiles_given = files.n;
 
 	for (u32 i = 0; i < files.n; i++) {
+		if (code && !compile_only && i >= nfiles_given) {
+			/* (a module imported by the files: a program needs it too) */
+			temps = xrealloc(temps, (files.n + 1) * sizeof(*temps));
+			temps[i] = NULL;
+		}
 		if (code) {
 			/* the object file: given, next to the source (-c), or temporary (linking) */
 			char *path;
@@ -299,8 +305,27 @@ int main(int argc, char **argv)
 				close(fd);
 				temps[i] = path;
 			}
-			bool compiled = compile_file(&cache, &ppo, &co, files.v[i], path, stderr, NULL, NULL);
+			struct compile_deps fdeps = { 0 };
+			bool compiled = compile_file(&cache, &ppo, &co, files.v[i], path, stderr, compile_only ? NULL : &fdeps, NULL);
 			ok &= compiled;
+			/* linking a program: the modules it imports are compiled with it (each once) */
+			for (u32 k = 1; k < fdeps.n; k++) {
+				const char *dep = fdeps.paths[k];
+				usize dn = strlen(dep);
+				if (dn < 3 || strcmp(dep + dn - 3, ".xc") != 0)
+					continue;
+				char *real = realpath(dep, NULL);
+				bool known = false;
+				for (u32 f = 0; f < files.n && !known; f++) {
+					char *other = realpath(files.v[f], NULL);
+					known = other && real && strcmp(other, real) == 0;
+					free(other);
+				}
+				free(real);
+				if (!known)
+					strs_add(&files, dep);
+			}
+			free(fdeps.paths);
 			if (compiled)
 				strs_add(&objects, path);
 			if (compile_only)

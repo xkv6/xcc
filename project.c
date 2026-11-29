@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 /* (POSIX 2008 with XSI: realpath) */
 #include <errno.h>
 #include <inttypes.h>
 #include <stdarg.h>
@@ -324,6 +324,7 @@ struct summary {
 	struct ref *refs;
 	u32 nrefs, caprefs;
 	struct strv roots;            /* assembly: the symbols it uses (they are used) */
+	struct strv imports;          /* the modules it imports (their files: compiled with the artifact) */
 };
 
 static void summary_free(struct summary *s)
@@ -342,6 +343,7 @@ static void summary_free(struct summary *s)
 		free(s->refs[i].name);
 	free(s->refs);
 	strv_free(&s->roots);
+	strv_free(&s->imports);
 	memset(s, 0, sizeof(*s));
 }
 
@@ -469,6 +471,12 @@ static bool summary_write(const char *path, const struct summary *s)
 			fwrite(s->refs[k].name, 1, w[1], f);
 		}
 	}
+	fwrite(&s->imports.n, 4, 1, f);
+	for (u32 i = 0; i < s->imports.n; i++) {
+		u32 len = (u32)strlen(s->imports.v[i]);
+		fwrite(&len, 4, 1, f);
+		fwrite(s->imports.v[i], 1, len, f);
+	}
 	return fclose(f) == 0;
 }
 
@@ -540,6 +548,20 @@ static bool summary_read(const char *path, struct summary *s)
 			summary_ref(s, dup_n((const char *)data + at, w[1]), w[0] != 0);
 			at += w[1];
 		}
+	}
+	if (ok)
+		TAKE(&n, 4);
+	for (u32 i = 0; ok && i < n; i++) {
+		u32 len = 0;
+		TAKE(&len, 4);
+		if (!ok || len > size - at) {
+			ok = false;
+			break;
+		}
+		char *name = dup_n((const char *)data + at, len);
+		at += len;
+		strv_add(&s->imports, name);
+		free(name);
 	}
 #undef TAKE
 	free(data);
@@ -844,6 +866,11 @@ static void compile_job(struct job *j, struct pp_cache *cache, u32 index)
 	else
 		j->ok = compile_file(cache, j->ppo, j->co, j->src, tmp, diag ? diag : stderr, &deps,
 				     j->frontend || j->table || j->keep ? &proj : NULL);
+	for (u32 i = 1; j->ok && j->frontend && i < deps.n; i++) {
+		usize n = strlen(deps.paths[i]);
+		if (n > 3 && strcmp(deps.paths[i] + n - 3, ".xc") == 0)
+			strv_add(&j->sum.imports, deps.paths[i]);
+	}
 	if (j->ok && j->frontend && !summary_write(tmp, &j->sum))
 		j->ok = false;
 	if (diag)
@@ -910,6 +937,7 @@ struct artifact {
 	u8 *pkg;                   /* per source: library code (xcc_package): built only as used */
 	struct strv *keeps;        /* per source: the definitions used (if filtered) */
 	u8 *filtered;              /* per source: only the definitions in keeps are built */
+	u32 summarized_to;         /* sources summarized so far (imports add more) */
 	bool linked_by_program;    /* (a library: some program of the build links it) */
 	bool vetoed;               /* (a library: something links it whose use is unknown) */
 	char *output;
@@ -1451,6 +1479,64 @@ static void reach(struct graph *g)
 	}
 }
 
+/*
+ * The modules the artifact's files import that no source of it (or of a
+ * library it links) is: they become its sources, as library code (built
+ * only as used). Returns how many were added (they need summaries too).
+ */
+static u32 add_imports(struct graph *g)
+{
+	u32 added = 0;
+	for (u32 i = 0; i < g->na; i++) {
+		struct artifact *a = &g->a[i];
+		if (!a->needed || a->co.no_whole_project)
+			continue;
+		u32 *order = xmalloc((g->na + 1) * sizeof(u32));
+		u8 *seen = xcalloc(g->na + 1, 1);
+		u32 nl = 0;
+		order[nl++] = i;
+		seen[i] = 1;
+		collect_links(g, i, order, &nl, seen);
+		u32 n = a->sources.n;
+		for (u32 k = a->summarized_to; k < n; k++) {
+			for (u32 m = 0; m < a->sums[k].imports.n; m++) {
+				const char *path = a->sums[k].imports.v[m];
+				char *real = realpath(path, NULL);
+				bool known = false;
+				for (u32 l = 0; l < nl && !known; l++) {
+					const struct artifact *x = &g->a[order[l]];
+					for (u32 s = 0; s < x->sources.n && !known; s++) {
+						char *other = realpath(x->sources.v[s], NULL);
+						known = real && other && strcmp(real, other) == 0;
+						free(other);
+					}
+				}
+				free(real);
+				if (known)
+					continue;
+				strv_add(&a->sources, path);
+				a->pkg = xrealloc(a->pkg, a->sources.n);
+				a->pkg[a->sources.n - 1] = 1;
+				added++;
+			}
+		}
+		a->summarized_to = n;
+		if (a->sources.n != n) {
+			a->objs = xrealloc(a->objs, (a->sources.n + 1) * sizeof(char *));
+			a->sums = xrealloc(a->sums, (a->sources.n + 1) * sizeof(*a->sums));
+			a->summarized = xrealloc(a->summarized, a->sources.n + 1);
+			for (u32 k = n; k <= a->sources.n; k++) {
+				a->objs[k] = NULL;
+				memset(&a->sums[k], 0, sizeof(a->sums[k]));
+				a->summarized[k] = 0;
+			}
+		}
+		free(order);
+		free(seen);
+	}
+	return added;
+}
+
 static bool prepare(struct artifact *a)
 {
 	memset(&a->co, 0, sizeof(a->co));
@@ -1829,7 +1915,7 @@ int project_main(int argc, char **argv)
 		a->sums = xcalloc(a->sources.n + 1, sizeof(*a->sums));
 		a->summarized = xcalloc(a->sources.n + 1, 1);
 	}
-	for (u32 phase = 0; phase < 2; phase++) {
+	for (int phase = 0; phase < 2; phase++) {
 		struct pool pool = { .cache = &cache, .verbose = verbose && phase == 1 };
 		pthread_mutex_init(&pool.lock, NULL);
 		for (u32 i = 0; i < g.na; i++) {
@@ -1838,7 +1924,7 @@ int project_main(int argc, char **argv)
 				continue;
 			if (phase == 1 && !a->co.no_whole_project)
 				make_table(&g, i);
-			for (u32 k = 0; k < a->sources.n; k++) {
+			for (u32 k = phase == 0 ? a->summarized_to : 0; k < a->sources.n; k++) {
 				struct job *j = GROW_ONE(pool.jobs, pool.njobs);
 				memset(j, 0, sizeof(*j));
 				j->artifact = i;
@@ -1866,7 +1952,7 @@ int project_main(int argc, char **argv)
 			struct artifact *a = &g.a[i];
 			if (!a->needed || (phase == 0 && a->co.no_whole_project))
 				continue;
-			for (u32 k = 0; k < a->sources.n; k++, n++) {
+			for (u32 k = phase == 0 ? a->summarized_to : 0; k < a->sources.n; k++, n++) {
 				struct job *j = &pool.jobs[n];
 				if (!j->ok) {
 					nfailed++;
@@ -1891,6 +1977,10 @@ int project_main(int argc, char **argv)
 		if (nfailed) {
 			fprintf(stderr, "xcc build: %u file%s failed to compile\n", nfailed, nfailed == 1 ? "" : "s");
 			goto done;
+		}
+		if (phase == 0 && add_imports(&g)) {
+			phase = -1; /* (summaries of the modules found) */
+			continue;
 		}
 		if (phase == 0)
 			reach(&g);

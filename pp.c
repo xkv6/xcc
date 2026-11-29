@@ -302,6 +302,9 @@ struct src {
 	u32 guard_name, guard_cond;
 	i32 *saved_macros; /* a module: the macros before it (its own are dropped at its end) */
 	u32 nsaved;
+	char *module;      /* an imported module: its name as imported ("a::b"), until its module line is seen */
+	u32 import_pos, import_len; /* (the import, in the parent: for messages) */
+	bool named;        /* its module line was seen */
 };
 
 enum { C_TRUE, C_SEEKING, C_DONE };
@@ -2382,6 +2385,12 @@ static void finish_src(struct pp *pp)
 		}
 		pthread_mutex_unlock(&pp->cache->lock);
 	}
+	if (s->module) {
+		if (!s->named)
+			report(pp, DIAG_ERROR, pp->srcs[pp->nsrcs - 2].file, s->import_pos, s->import_len,
+			       "'%s' has no 'module %s;' line", s->f->path, s->module);
+		free(s->module);
+	}
 	if (s->saved_macros) {
 		/* a module exports no macros: those it defined itself go (those of the C headers it included stay, like their guards) */
 		for (u32 i = 0; i < pp->nnames; i++) {
@@ -2399,26 +2408,28 @@ static void finish_src(struct pp *pp)
 	}
 }
 
-/* eXtended C files (.xc, .xh): `import a::b [as x];` and `module a::b;` lines. */
+/* eXtended C files (.xc): `import a::b [as x];` and `module a::b;` lines. */
 static bool is_extended(const struct src *s)
 {
 	if (!s->f)
 		return false;
 	usize n = strlen(s->f->path);
-	return n > 3 && s->f->path[n - 3] == '.' && s->f->path[n - 2] == 'x' && (s->f->path[n - 1] == 'c' || s->f->path[n - 1] == 'h');
+	return n > 3 && strcmp(s->f->path + n - 3, ".xc") == 0;
 }
 
 /*
- * `import a::b [as x];` includes the module's interface a/b.xh (searched
- * like "a/b.xh", once per translation unit) after the statement, which
- * the parser reads too; so does `module a::b;` in a source file (its own
- * interface, if there is one). The rest of the line is not touched.
+ * `import a::b [as x];` reads the module a/b.xc (searched like
+ * "a/b.xc", once per translation unit) right after the statement, which
+ * the parser reads too: it takes only the module's declarations. A
+ * module names itself with `module a::b;` (checked against the import);
+ * an import of a module being imported is a cycle. The rest of the line
+ * is not touched.
  */
 static void module_line(struct pp *pp, struct src *s, struct ptok kw)
 {
 	bool import = tok_is(&kw, "import");
-	char path[1024];
-	u32 n = 0;
+	char path[1024], name[1024];
+	u32 n = 0, nn = 0;
 	bool ok = true;
 	struct ptok t = lex_from(pp, s, true);
 	for (;;) {
@@ -2427,13 +2438,18 @@ static void module_line(struct pp *pp, struct src *s, struct ptok kw)
 			break;
 		}
 		memcpy(path + n, t.text, t.len);
+		memcpy(name + nn, t.text, t.len);
 		n += t.len;
+		nn += t.len;
 		t = lex_from(pp, s, true);
 		if (!tok_is(&t, "::"))
 			break;
 		path[n++] = '/';
+		name[nn++] = ':';
+		name[nn++] = ':';
 		t = lex_from(pp, s, true);
 	}
+	name[nn] = '\0';
 	if (ok && import && tok_is(&t, "as")) {
 		t = lex_from(pp, s, true);
 		ok = t.kind == PT_IDENT;
@@ -2443,9 +2459,15 @@ static void module_line(struct pp *pp, struct src *s, struct ptok kw)
 		/* (the parser reports it, with the statement) */
 		return;
 	}
-	if (!import && s->f && s->f->path[strlen(s->f->path) - 1] == 'h')
-		return; /* an interface naming its module */
-	memcpy(path + n, ".xh", 4);
+	if (!import) {
+		/* a module naming itself: as it was imported? */
+		if (s->module && !s->named && strcmp(s->module, name) != 0)
+			report(pp, DIAG_ERROR, s->file, kw.pos, t.pos + 1 - kw.pos, "module '%s' is imported as '%s' (from its path)",
+			       name, s->module);
+		s->named = true;
+		return;
+	}
+	memcpy(path + n, ".xc", 4);
 	n += 3;
 	char *found;
 	u32 dir;
@@ -2456,25 +2478,36 @@ static void module_line(struct pp *pp, struct src *s, struct ptok kw)
 	}
 	struct pp_file *f = cache_get(pp->cache, found);
 	free(found);
+	for (u32 i = 0; i < pp->nsrcs; i++) {
+		if (pp->srcs[i].f == f) {
+			report(pp, DIAG_FATAL, s->file, kw.pos, t.pos + 1 - kw.pos, "import cycle: '%s' is already being imported%s", name,
+			       i == 0 ? " (it is the file being compiled)" : "");
+			return;
+		}
+	}
 	u32 idx = cache_index(pp->cache, f);
 	mark_included(pp, idx, false);
 	if (pp->included[idx])
 		return;
 	mark_included(pp, idx, true);
+	u32 import_pos = kw.pos, import_len = t.pos + 1 - kw.pos;
 	flush(pp, s, t.pos + 1);
 	u32 line = s->c.line;
 	u32 file = diag_add_file(pp->d, f->path, f->text, f->size, (i32)s->file, line);
 	u32 inc = new_include(pp, file, (i32)s->inc, line);
 	pp->incs[inc].path = f->path;
+	i32 *saved = xmalloc((pp->nnames + 1) * sizeof(i32));
+	for (u32 i = 0; i < pp->nnames; i++)
+		saved[i] = pp->names[i].macro;
+	u32 nsaved = pp->nnames;
 	push_src(pp, f, f->text, f->size, file, inc, dir, false);
-	if (import) {
-		/* (its implementation, `module a::b;`, keeps them: the same module) */
-		i32 *saved = xmalloc((pp->nnames + 1) * sizeof(i32));
-		for (u32 i = 0; i < pp->nnames; i++)
-			saved[i] = pp->names[i].macro;
-		top(pp)->saved_macros = saved;
-		top(pp)->nsaved = pp->nnames;
-	}
+	struct src *m = top(pp);
+	m->saved_macros = saved;
+	m->nsaved = nsaved;
+	m->module = xmalloc(nn + 1);
+	memcpy(m->module, name, nn + 1);
+	m->import_pos = import_pos;
+	m->import_len = import_len;
 }
 
 /* Process the top source to its end (and the files it includes). */
@@ -2727,6 +2760,11 @@ bool pp_run(struct pp_cache *c, const struct pp_options *o, const char *path, st
 	*(struct arena *)out->arena = pp.arena;
 
 	tv_free(&(struct tokvec) { pp.pend, pp.npend, pp.cappend });
+	for (u32 i = 0; i < pp.nsrcs; i++) {
+		/* (left by a fatal error) */
+		free(pp.srcs[i].saved_macros);
+		free(pp.srcs[i].module);
+	}
 	free(pp.srcs);
 	free(pp.conds);
 	free(pp.names);

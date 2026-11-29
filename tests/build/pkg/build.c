@@ -11,6 +11,7 @@ void build(struct xcc_build *b)
 	xcc_sources(app, "src");
 	xcc_include_dir(app, "lib");
 	xcc_package(app, "deps/mathx");
+	xcc_include_dir(app, "mods");  /* (modules imported from here are compiled with it, as used) */
 	xcc_link_artifact(app, lib);
 	xcc_install(app);
 	struct xcc_step *run = xcc_step(b, "run", "run it");

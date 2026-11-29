@@ -1,0 +1,6 @@
+In file included from tests/cases/diag_module_cycle.xc:3:
+In file included from tests/cases/modules/cyc/a.xc:2:
+tests/cases/modules/cyc/b.xc:2:1: fatal error: import cycle: 'cyc::a' is already being imported
+    2 | import cyc::a;
+      | ^~~~~~~~~~~~~~
+exit: 1

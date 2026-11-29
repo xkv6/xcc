@@ -1,6 +1,8 @@
 module mathx::ops;
 #include <stdio.h>
 
+void report(void);             /* (never used by the app) */
+
 const int primes[8] = { 2, 3, 5, 7, 11, 13, 17, 19 };
 static const char *banner = "mathx report";
 

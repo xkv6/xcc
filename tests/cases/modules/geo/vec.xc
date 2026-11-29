@@ -1,9 +1,15 @@
-/* Its implementation: the interface (with its macros) is read first. */
+/* A module: one file. Importers see its declarations; static is private. */
 module geo::vec;
+#include <stdio.h>          /* (plain C: printf stays printf) */
+#define SQUARE(x) ((x) * (x)) /* (a module's macros stay inside it) */
 
-int calls;
+struct v2 { int x, y; };
+typedef struct v2 v2;
+enum axis { X_AXIS, Y_AXIS };
 
-static int count(void) /* geo__vec__count, internal */
+int calls = 0;
+
+static int count(void) /* geo__vec__count, private */
 {
 	return ++calls;
 }

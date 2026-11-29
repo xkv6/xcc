@@ -1,6 +1,6 @@
-// xcc-flags: -Itests/cases/modules tests/cases/modules/geo/vec.xc
+// xcc-flags: -Itests/cases/modules
 // xcc-run
-/* eXtended C modules: qualified names, aliases, nested and repeated imports, no macro leaks. */
+/* eXtended C modules: qualified names, aliases, nested and repeated imports, no macro leaks; the imported modules are compiled and linked with the program. */
 import geo::vec as vec;
 import geo::shape;
 import geo::vec;
@@ -28,4 +28,9 @@ int main(void)
 	vec::print(geo::shape::corner(r));
 	printf(" calls %d\n", vec::calls);
 	return 0;
+}
+
+int private_use(void)
+{
+	return 0; /* (geo::shape::unit and geo::vec::count are private: see diag_modules) */
 }
