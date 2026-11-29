@@ -30,6 +30,8 @@ void build(struct xcc_build *b)
 		snprintf(flag, sizeof(flag), "-march=%s", cpu);
 		xcc_flag(xcc, flag);
 	}
+	if (!xcc_option_bool(b, "whole-project", "inline across the source files", true))
+		xcc_flag(xcc, "-fno-whole-project");
 	xcc_install(xcc);
 
 	struct xcc_artifact *ir_test = xcc_executable(b, "ir_test");

@@ -17,6 +17,16 @@ struct compile_options {
 	bool mir, stats;           /* --mir, --stats (to the diagnostics stream) */
 	bool no_red_zone, frame_pointer;
 	const char *cpu;           /* -march=/-mtune=, or NULL */
+	bool no_whole_project;     /* -fno-whole-project: xcc build inlines nothing from other files */
+};
+
+/* Whole projects: the other translation units' graphs, and what this one exports and calls (see struct options). */
+struct compile_project {
+	const struct ir_saved *(*external_graph)(void *ctx, const char *name, u32 length);
+	void (*export_graph)(void *ctx, const char *name, u32 length, const struct ir_saved *graph);
+	void (*note_call)(void *ctx, const char *name, u32 length);
+	void *ctx;
+	bool frontend_only;        /* no object: only what it exports and calls */
 };
 
 /* Parse a code generation or front end option shared by the driver and build.c's flags. False if not one. */
@@ -33,7 +43,7 @@ struct compile_deps {
  * receives the files the preprocessor read.
  */
 bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const struct compile_options *co, const char *src,
-		  const char *obj, FILE *diag_out, struct compile_deps *deps);
+		  const char *obj, FILE *diag_out, struct compile_deps *deps, const struct compile_project *proj);
 
 /* The system include directories (xcc's own headers first). */
 const char *const *compile_system_dirs(u32 *n);

@@ -36,6 +36,10 @@ bool compile_option(struct compile_options *o, const char *a)
 		o->frame_pointer = false;
 	else if (strncmp(a, "-march=", 7) == 0 || strncmp(a, "-mtune=", 7) == 0)
 		o->cpu = a + 7; /* (the same for now: no instruction set extension is used) */
+	else if (strcmp(a, "-fno-whole-project") == 0)
+		o->no_whole_project = true;
+	else if (strcmp(a, "-fwhole-project") == 0)
+		o->no_whole_project = false;
 	else if (strcmp(a, "--mir") == 0)
 		o->mir = true;
 	else if (strcmp(a, "--stats") == 0)
@@ -109,8 +113,18 @@ static void deps_add(struct compile_deps *d, const char *path)
 	d->paths[d->n++] = path;
 }
 
+static void no_function(void *ctx, const struct ir *ir, const char *name, u32 name_length, bool is_static)
+{
+	(void)ctx, (void)ir, (void)name, (void)name_length, (void)is_static;
+}
+
+static void no_global(void *ctx, const struct global_info *g)
+{
+	(void)ctx, (void)g;
+}
+
 bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const struct compile_options *co, const char *src,
-		  const char *obj, FILE *diag_out, struct compile_deps *deps)
+		  const char *obj, FILE *diag_out, struct compile_deps *deps, const struct compile_project *proj)
 {
 	struct diag d;
 	struct pp_result r;
@@ -124,7 +138,16 @@ bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const st
 			if (!r.includes[i].skipped && r.includes[i].path)
 				deps_add(deps, r.includes[i].path);
 	}
-	if (!r.fatal) {
+	struct options po = co->parse;
+	if (proj) {
+		po.external_graph = proj->external_graph;
+		po.export_graph = proj->export_graph;
+		po.note_call = proj->note_call;
+		po.project_ctx = proj->ctx;
+	}
+	if (!r.fatal && proj && proj->frontend_only) {
+		ok &= parse_translation_unit(r.text, r.size, &d, &po, no_function, no_global, NULL);
+	} else if (!r.fatal) {
 		struct code_output c;
 		obj_init(&c.obj);
 		cg_init(&c.cg, &target_x86_64, &c.obj);
@@ -135,7 +158,7 @@ bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const st
 			fprintf(diag_out, "xcc: error: unknown processor '%s' in -march=/-mtune=\n", co->cpu);
 			ok = false;
 		}
-		bool parsed = ok && parse_translation_unit(r.text, r.size, &d, &co->parse, code_function, code_global, &c);
+		bool parsed = ok && parse_translation_unit(r.text, r.size, &d, &po, code_function, code_global, &c);
 		ok &= parsed;
 		if (ok && !elf_write(&c.obj, c.cg.t->elf_machine, obj)) {
 			fprintf(diag_out, "xcc: error: cannot write '%s': %s\n", obj, strerror(errno));

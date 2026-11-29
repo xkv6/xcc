@@ -282,7 +282,7 @@ int main(int argc, char **argv)
 				close(fd);
 				temps[i] = path;
 			}
-			bool compiled = compile_file(&cache, &ppo, &co, files.v[i], path, stderr, NULL);
+			bool compiled = compile_file(&cache, &ppo, &co, files.v[i], path, stderr, NULL, NULL);
 			ok &= compiled;
 			if (compiled)
 				strs_add(&objects, path);

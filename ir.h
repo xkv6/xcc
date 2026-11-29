@@ -239,6 +239,9 @@ struct ir {
 	const struct ir_saved *(*inline_lookup)(void *ctx, u32 sym);
 	void *inline_ctx;
 	u32 inline_depth;
+	const void *inline_owner;  /* the translation unit (saved graphs of others remap their symbols) */
+	/* Another translation unit's symbol here, by name (declared if new); UINT32_MAX if it cannot be (a static of that name). */
+	u32 (*symbol_lookup)(void *ctx, const char *name, u32 length, bool is_function, bool is_tls);
 	/* Called by ir_subsume() before `old` is deleted, so that holders of
 	 * plain refs (the parser's variable bindings) can follow the move. */
 	void (*on_subsume)(void *ctx, ir_ref old, ir_ref replacement);
@@ -378,6 +381,11 @@ struct ir_saved;
 struct ir_saved *ir_save(const struct ir *ir, u32 max_nodes);
 void ir_saved_free(struct ir_saved *s);
 u32 ir_saved_size(const struct ir_saved *s);
+/* Usable by other translation units (no symbol of internal linkage)? */
+bool ir_saved_exportable(const struct ir_saved *s);
+/* A saved graph as bytes (for the build cache, for other threads), and back (NULL if malformed). */
+void ir_saved_serialize(const struct ir_saved *s, u8 **data, usize *size);
+struct ir_saved *ir_saved_deserialize(const u8 *data, usize size, usize *used);
 bool ir_inline(struct ir *ir, const struct ir_saved *s, ir_ref ctrl, ir_ref mem, u32 nargs, const ir_ref *args,
 	       ir_ref *out_ctrl, ir_ref *out_mem, ir_ref *out_value);
 

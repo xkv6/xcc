@@ -34,9 +34,15 @@ printf '/* a comment */\n' >> src/util.h
 check "header changed: its users" "3 compiled, 0 cached, 2 linked" "$XCC" build
 printf '/* a comment */\n' >> src/util/norm.c
 check "one source changed" "1 compiled, 2 cached, 2 linked" "$XCC" build
+# whole project: main.c inlines util_square (another file): changing it recompiles both
+printf '#include "util.h"\nint util_square(int x) { return x * x + 1; }\n' > src/util/square.c
+check "an inlined function changed: its callers too" "2 compiled, 1 cached, 2 linked" "$XCC" build
+check "the callers see it" "hello world 50 5.0" "$XCC" build run
+printf '#include "util.h"\n/* only a comment */\nint util_square(int x) { return x * x + 1; }\n' > src/util/square.c
+check "same graph: only its own file" "1 compiled, 2 cached, 2 linked" "$XCC" build
 check "an option: the app's source" "1 compiled, 2 cached, 1 linked" "$XCC" build -Dgreeting=hi
-check "the option's effect" "hi world 49 5.0" "$XCC" build run -Dgreeting=hi
-check "a bool option" "hi, world! 49 5.0" "$XCC" build run -Dgreeting=hi -Dloud=true
+check "the option's effect" "hi world 50 5.0" "$XCC" build run -Dgreeting=hi
+check "a bool option" "hi, world! 50 5.0" "$XCC" build run -Dgreeting=hi -Dloud=true
 check "back to the default: cached" "0 compiled, 3 cached, 1 linked" "$XCC" build
 check "help lists the steps" "build and run the app" "$XCC" build --help
 check "help lists the options" "-Dgreeting" "$XCC" build --help

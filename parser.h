@@ -13,6 +13,15 @@ struct options {
 	bool no_builtin;  /* -fno-builtin: library functions are plain calls (no inline sqrt) */
 	bool no_inline;   /* -fno-inline: no function is inlined */
 	u32 inline_limit; /* -finline-limit=N: the largest function inlined (graph nodes; 0: the default) */
+	/*
+	 * Whole projects (xcc build): the graphs of other translation units'
+	 * functions to inline (by name; NULL: none), and what this one offers
+	 * and calls. Any of them may be NULL.
+	 */
+	const struct ir_saved *(*external_graph)(void *ctx, const char *name, u32 length);
+	void (*export_graph)(void *ctx, const char *name, u32 length, const struct ir_saved *graph);
+	void (*note_call)(void *ctx, const char *name, u32 length);
+	void *project_ctx;
 };
 
 /*

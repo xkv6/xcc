@@ -287,6 +287,196 @@ static struct file_info file_now(const char *path)
  */
 static char compiler_id[33];
 
+/*
+ * Whole projects: before the objects, each file's summary (front end
+ * only): the graphs of its functions other files may inline, and the
+ * functions it calls. An artifact's table (its files' and its libraries'
+ * graphs, by name) is what its objects are then compiled with; an
+ * object's key includes the graphs it may use.
+ */
+struct export {
+	char *name;
+	u8 *bytes;                    /* the serialized graph */
+	usize size;
+	struct ir_saved *graph;       /* (deserialized for the table) */
+	char hash[33];
+};
+
+struct summary {
+	struct export *ex;
+	u32 nex, capex;
+	struct strv calls;
+};
+
+static void summary_free(struct summary *s)
+{
+	for (u32 i = 0; i < s->nex; i++) {
+		free(s->ex[i].name);
+		free(s->ex[i].bytes);
+		ir_saved_free(s->ex[i].graph);
+	}
+	free(s->ex);
+	strv_free(&s->calls);
+	memset(s, 0, sizeof(*s));
+}
+
+static void summary_export(struct summary *s, const char *name, u32 length, u8 *bytes, usize size)
+{
+	if (s->nex == s->capex) {
+		s->capex = s->capex ? s->capex * 2 : 16;
+		s->ex = xrealloc(s->ex, s->capex * sizeof(*s->ex));
+	}
+	struct export *e = &s->ex[s->nex++];
+	memset(e, 0, sizeof(*e));
+	e->name = xmalloc(length + 1);
+	memcpy(e->name, name, length);
+	e->name[length] = '\0';
+	e->bytes = bytes;
+	e->size = size;
+	struct hash h;
+	hash_init(&h);
+	hash_bytes(&h, bytes, size);
+	hash_hex(&h, e->hash);
+}
+
+/* The callbacks of the front end (per job: no locking). */
+static void on_export(void *ctx, const char *name, u32 length, const struct ir_saved *graph)
+{
+	u8 *bytes;
+	usize size;
+	ir_saved_serialize(graph, &bytes, &size);
+	summary_export(ctx, name, length, bytes, size);
+}
+
+static void on_call(void *ctx, const char *name, u32 length)
+{
+	struct summary *s = ctx;
+	for (u32 i = 0; i < s->calls.n; i++)
+		if (strlen(s->calls.v[i]) == length && memcmp(s->calls.v[i], name, length) == 0)
+			return;
+	char *n = xmalloc(length + 1);
+	memcpy(n, name, length);
+	n[length] = '\0';
+	strv_add(&s->calls, n);
+	free(n);
+}
+
+/* As a file: counts, then (name length, name, size, bytes) per graph, (length, name) per call. */
+static bool summary_write(const char *path, const struct summary *s)
+{
+	FILE *f = fopen(path, "wb");
+	if (!f)
+		return false;
+	u32 n = s->nex;
+	fwrite(&n, 4, 1, f);
+	for (u32 i = 0; i < s->nex; i++) {
+		u32 len = (u32)strlen(s->ex[i].name);
+		u64 size = s->ex[i].size;
+		fwrite(&len, 4, 1, f);
+		fwrite(s->ex[i].name, 1, len, f);
+		fwrite(&size, 8, 1, f);
+		fwrite(s->ex[i].bytes, 1, s->ex[i].size, f);
+	}
+	n = s->calls.n;
+	fwrite(&n, 4, 1, f);
+	for (u32 i = 0; i < s->calls.n; i++) {
+		u32 len = (u32)strlen(s->calls.v[i]);
+		fwrite(&len, 4, 1, f);
+		fwrite(s->calls.v[i], 1, len, f);
+	}
+	return fclose(f) == 0;
+}
+
+static bool summary_read(const char *path, struct summary *s)
+{
+	size_t size;
+	u8 *data = (u8 *)read_all(path, &size);
+	if (!data)
+		return false;
+	usize at = 0;
+	bool ok = true;
+#define TAKE(dst, n) do { if (size - at < (n)) { ok = false; break; } memcpy((dst), data + at, (n)); at += (n); } while (0)
+	u32 n = 0;
+	TAKE(&n, 4);
+	for (u32 i = 0; ok && i < n; i++) {
+		u32 len = 0;
+		u64 gsize = 0;
+		TAKE(&len, 4);
+		if (!ok || len > size - at) {
+			ok = false;
+			break;
+		}
+		const char *name = (const char *)data + at;
+		at += len;
+		TAKE(&gsize, 8);
+		if (!ok || gsize > size - at) {
+			ok = false;
+			break;
+		}
+		u8 *bytes = xmalloc(gsize + 1);
+		memcpy(bytes, data + at, gsize);
+		at += gsize;
+		summary_export(s, name, len, bytes, gsize);
+	}
+	if (ok)
+		TAKE(&n, 4);
+	for (u32 i = 0; ok && i < n; i++) {
+		u32 len = 0;
+		TAKE(&len, 4);
+		if (!ok || len > size - at) {
+			ok = false;
+			break;
+		}
+		char *name = xmalloc(len + 1);
+		memcpy(name, data + at, len);
+		name[len] = '\0';
+		at += len;
+		strv_add(&s->calls, name);
+		free(name);
+	}
+#undef TAKE
+	free(data);
+	if (!ok)
+		summary_free(s);
+	return ok;
+}
+
+/* An artifact's graphs by name (a name defined twice: neither). */
+struct table {
+	struct export **e;
+	u32 n;
+};
+
+static int export_order(const void *x, const void *y)
+{
+	return strcmp((*(struct export *const *)x)->name, (*(struct export *const *)y)->name);
+}
+
+static const struct export *table_find(const struct table *t, const char *name, u32 length)
+{
+	u32 lo = 0, hi = t->n;
+	while (lo < hi) {
+		u32 mid = (lo + hi) / 2;
+		const char *m = t->e[mid]->name;
+		int c = strncmp(m, name, length);
+		if (c == 0)
+			c = m[length] ? 1 : 0;
+		if (c == 0)
+			return t->e[mid];
+		if (c < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return NULL;
+}
+
+static const struct ir_saved *on_external(void *ctx, const char *name, u32 length)
+{
+	const struct export *e = table_find(ctx, name, length);
+	return e ? e->graph : NULL;
+}
+
 struct job {
 	/* in */
 	u32 artifact;
@@ -294,8 +484,12 @@ struct job {
 	char key[33];                 /* the manifest */
 	const struct pp_options *ppo;
 	const struct compile_options *co;
+	bool frontend;                /* a summary, not an object */
+	bool quiet;                   /* its diagnostics were printed by the summary already */
+	const struct table *table;    /* the graphs it may inline (objects of whole projects) */
 	/* out */
 	char *obj;                    /* the cached object's path */
+	struct summary sum;           /* (frontend) */
 	bool ok, cached;
 	char *diagnostics;            /* what the compilation printed */
 	size_t ndiag;
@@ -337,8 +531,8 @@ static bool manifest_hit(struct job *j)
 	free(text);
 	if (!ok || !objkey[0])
 		return false;
-	char *obj = format(CACHE "/o/%s.o", objkey);
-	if (!exists(obj)) {
+	char *obj = j->frontend ? format(CACHE "/s/%s", objkey) : format(CACHE "/o/%s.o", objkey);
+	if (!exists(obj) || (j->frontend && !summary_read(obj, &j->sum))) {
 		free(obj);
 		return false;
 	}
@@ -355,7 +549,17 @@ static void compile_job(struct job *j, struct pp_cache *cache, u32 index)
 	FILE *diag = open_memstream(&j->diagnostics, &j->ndiag);
 	char *tmp = format(CACHE "/tmp/%s-%u.o", j->key, index);
 	struct compile_deps deps = { 0 };
-	j->ok = compile_file(cache, j->ppo, j->co, j->src, tmp, diag ? diag : stderr, &deps);
+	struct compile_project proj = { 0 };
+	if (j->frontend) {
+		proj = (struct compile_project) { NULL, on_export, on_call, &j->sum, true };
+	} else if (j->table) {
+		proj.external_graph = on_external;
+		proj.ctx = (void *)j->table;
+	}
+	j->ok = compile_file(cache, j->ppo, j->co, j->src, tmp, diag ? diag : stderr, &deps,
+			     j->frontend || j->table ? &proj : NULL);
+	if (j->ok && j->frontend && !summary_write(tmp, &j->sum))
+		j->ok = false;
 	if (diag)
 		fclose(diag);
 	if (j->ok) {
@@ -384,7 +588,7 @@ static void compile_job(struct job *j, struct pp_cache *cache, u32 index)
 		char objkey[33];
 		hash_hex(&h, objkey);
 		snprintf(m + len, cap - len, "obj %s\n", objkey);
-		j->obj = format(CACHE "/o/%s.o", objkey);
+		j->obj = j->frontend ? format(CACHE "/s/%s", objkey) : format(CACHE "/o/%s.o", objkey);
 		char *mpath = format(CACHE "/m/%s", j->key);
 		if (rename(tmp, j->obj) != 0 || !write_file(mpath, m)) {
 			fprintf(stderr, "xcc build: cannot write the cache (%s): %s\n", j->obj, strerror(errno));
@@ -411,6 +615,9 @@ struct artifact {
 	struct compile_options co;
 	struct pp_options ppo;
 	char **objs;               /* per source */
+	struct summary *sums;      /* per source (whole projects) */
+	u8 *summarized;            /* per source: 1 summary cached, 2 made now */
+	struct table table;        /* its graphs and its libraries' */
 	char *output;
 	bool failed;
 };
@@ -559,7 +766,9 @@ static void free_graph(struct graph *g)
 		free(a->name);
 		for (u32 k = 0; a->objs && k < a->sources.n; k++)
 			free(a->objs[k]);
-		strv_free(&a->sources);
+		for (u32 k = 0; a->sums && k < a->sources.n; k++)
+			summary_free(&a->sums[k]);
+		strv_free(&a->sources); /* (after what is per source) */
 		strv_free(&a->includes);
 		strv_free(&a->defines);
 		strv_free(&a->flags);
@@ -567,6 +776,9 @@ static void free_graph(struct graph *g)
 		strv_free(&a->linkflags);
 		free(a->links);
 		free(a->objs);
+		free(a->sums);
+		free(a->summarized);
+		free(a->table.e);
 		free(a->output);
 	}
 	free(g->a);
@@ -606,7 +818,7 @@ static void report(struct pool *p, struct job *j)
 	pthread_mutex_lock(&p->lock);
 	if (p->verbose && !j->cached)
 		fprintf(stderr, "xcc: compiled %s\n", j->src);
-	if (j->ndiag)
+	if (j->ndiag && !j->quiet)
 		fwrite(j->diagnostics, 1, j->ndiag, stderr);
 	pthread_mutex_unlock(&p->lock);
 }
@@ -672,6 +884,86 @@ static void job_key(const struct artifact *a, const char *src, char out[33])
 	struct file_info f = file_now(src);
 	hash_str(&h, f.ok ? f.hash : "missing");
 	hash_hex(&h, out);
+}
+
+/* A summary's manifest key: the object's plain key, as a summary. */
+static void summary_key(const struct artifact *a, const char *src, char out[33])
+{
+	char k[33];
+	job_key(a, src, k);
+	struct hash h;
+	hash_init(&h);
+	hash_str(&h, k);
+	hash_str(&h, "summary");
+	hash_hex(&h, out);
+}
+
+/* An object's key: the plain one, with the graphs of the table it calls (if any: else the plain key). */
+static void object_key(const struct artifact *a, u32 k, char out[33])
+{
+	job_key(a, a->sources.v[k], out);
+	if (!a->sums || a->co.no_whole_project)
+		return;
+	const struct summary *s = &a->sums[k];
+	struct hash h;
+	hash_init(&h);
+	hash_str(&h, out);
+	hash_str(&h, "whole project");
+	bool any = false;
+	for (u32 i = 0; i < s->calls.n; i++) {
+		const struct export *e = table_find(&a->table, s->calls.v[i], (u32)strlen(s->calls.v[i]));
+		if (e) {
+			hash_str(&h, e->name);
+			hash_str(&h, e->hash);
+			any = true;
+		}
+	}
+	if (any)
+		hash_hex(&h, out);
+}
+
+static void collect_links(const struct graph *g, u32 a, u32 *order, u32 *n, u8 *seen);
+
+/* Artifact `ai`'s table: the graphs of its files and of the libraries it links (a name defined twice: none). */
+static void make_table(struct graph *g, u32 ai)
+{
+	struct artifact *a = &g->a[ai];
+	u32 *order = xmalloc((g->na + 1) * sizeof(u32));
+	u8 *seen = xcalloc(g->na + 1, 1);
+	u32 nl = 0;
+	order[nl++] = ai;
+	seen[ai] = 1;
+	collect_links(g, ai, order, &nl, seen);
+	struct table *t = &a->table;
+	for (u32 i = 0; i < nl; i++) {
+		struct artifact *x = &g->a[order[i]];
+		for (u32 k = 0; x->sums && k < x->sources.n; k++) {
+			for (u32 e = 0; e < x->sums[k].nex; e++) {
+				struct export *ex = &x->sums[k].ex[e];
+				if (!ex->graph) {
+					usize used;
+					ex->graph = ir_saved_deserialize(ex->bytes, ex->size, &used);
+					if (!ex->graph)
+						continue;
+				}
+				t->e = xrealloc(t->e, (t->n + 1) * sizeof(*t->e));
+				t->e[t->n++] = ex;
+			}
+		}
+	}
+	free(order);
+	free(seen);
+	qsort(t->e, t->n, sizeof(*t->e), export_order);
+	u32 w = 0;
+	for (u32 i = 0; i < t->n;) {
+		u32 j = i + 1;
+		while (j < t->n && strcmp(t->e[j]->name, t->e[i]->name) == 0)
+			j++;
+		if (j == i + 1)
+			t->e[w++] = t->e[i];
+		i = j;
+	}
+	t->n = w;
 }
 
 static bool prepare(struct artifact *a)
@@ -964,7 +1256,7 @@ int project_main(int argc, char **argv)
 	}
 	pthread_mutex_init(&files.lock, NULL);
 	identify_compiler();
-	if (!mkdir_p(CACHE "/o") || !mkdir_p(CACHE "/m") || !mkdir_p(CACHE "/tmp")) {
+	if (!mkdir_p(CACHE "/o") || !mkdir_p(CACHE "/m") || !mkdir_p(CACHE "/s") || !mkdir_p(CACHE "/tmp")) {
 		fprintf(stderr, "xcc build: cannot create " CACHE "/: %s\n", strerror(errno));
 		return 1;
 	}
@@ -1026,37 +1318,55 @@ int project_main(int argc, char **argv)
 		if (g.a[i].needed)
 			need(&g, i);
 
-	/* 3. the compilations, all at once */
-	struct pool pool = { .cache = &cache, .verbose = verbose };
-	pthread_mutex_init(&pool.lock, NULL);
+	/*
+	 * 3. The compilations, all at once, in two phases for whole projects:
+	 * every file's summary (front end only: the graphs it exports, the
+	 * functions it calls), then the objects, each with its artifact's
+	 * table of graphs.
+	 */
+	u32 ncompiled = 0, ncached = 0, nfailed = 0;
 	for (u32 i = 0; i < g.na; i++) {
 		struct artifact *a = &g.a[i];
 		if (!a->needed)
 			continue;
-		if (!prepare(a)) {
-			pthread_mutex_destroy(&pool.lock);
+		if (!prepare(a))
 			goto done;
-		}
 		if (!a->sources.n)
 			fprintf(stderr, "xcc build: warning: '%s' has no sources\n", a->name);
 		a->objs = xcalloc(a->sources.n + 1, sizeof(char *));
-		for (u32 k = 0; k < a->sources.n; k++) {
-			struct job *j = GROW_ONE(pool.jobs, pool.njobs);
-			memset(j, 0, sizeof(*j));
-			j->artifact = i;
-			j->src = a->sources.v[k];
-			j->ppo = &a->ppo;
-			j->co = &a->co;
-			job_key(a, j->src, j->key);
-		}
+		a->sums = xcalloc(a->sources.n + 1, sizeof(*a->sums));
+		a->summarized = xcalloc(a->sources.n + 1, 1);
 	}
-	run_jobs(&pool, jobs);
-	u32 ncompiled = 0, ncached = 0, nfailed = 0;
-	{
+	for (u32 phase = 0; phase < 2; phase++) {
+		struct pool pool = { .cache = &cache, .verbose = verbose && phase == 1 };
+		pthread_mutex_init(&pool.lock, NULL);
+		for (u32 i = 0; i < g.na; i++) {
+			struct artifact *a = &g.a[i];
+			if (!a->needed || (phase == 0 && a->co.no_whole_project))
+				continue;
+			if (phase == 1 && !a->co.no_whole_project)
+				make_table(&g, i);
+			for (u32 k = 0; k < a->sources.n; k++) {
+				struct job *j = GROW_ONE(pool.jobs, pool.njobs);
+				memset(j, 0, sizeof(*j));
+				j->artifact = i;
+				j->src = a->sources.v[k];
+				j->ppo = &a->ppo;
+				j->co = &a->co;
+				j->frontend = phase == 0;
+				j->quiet = phase == 1 && a->summarized[k] == 2; /* (what the summary printed) */
+				if (phase == 0)
+					summary_key(a, j->src, j->key);
+				else
+					object_key(a, k, j->key);
+				j->table = phase == 1 && !a->co.no_whole_project ? &a->table : NULL;
+			}
+		}
+		run_jobs(&pool, jobs);
 		u32 n = 0;
 		for (u32 i = 0; i < g.na; i++) {
 			struct artifact *a = &g.a[i];
-			if (!a->needed)
+			if (!a->needed || (phase == 0 && a->co.no_whole_project))
 				continue;
 			for (u32 k = 0; k < a->sources.n; k++, n++) {
 				struct job *j = &pool.jobs[n];
@@ -1064,17 +1374,23 @@ int project_main(int argc, char **argv)
 					nfailed++;
 					a->failed = true;
 				}
-				j->cached ? ncached++ : ncompiled++;
-				a->objs[k] = j->obj;
+				if (phase == 0) {
+					a->sums[k] = j->sum;
+					a->summarized[k] = j->cached ? 1 : 2;
+					free(j->obj);
+				} else {
+					j->cached ? ncached++ : ncompiled++;
+					a->objs[k] = j->obj;
+				}
 				free(j->diagnostics);
 			}
 		}
-	}
-	free(pool.jobs);
-	pthread_mutex_destroy(&pool.lock);
-	if (nfailed) {
-		fprintf(stderr, "xcc build: %u file%s failed to compile\n", nfailed, nfailed == 1 ? "" : "s");
-		goto done;
+		free(pool.jobs);
+		pthread_mutex_destroy(&pool.lock);
+		if (nfailed) {
+			fprintf(stderr, "xcc build: %u file%s failed to compile\n", nfailed, nfailed == 1 ? "" : "s");
+			goto done;
+		}
 	}
 
 	/* 4. archives, then links (a library before what links it: the graph's order is the order of definition) */

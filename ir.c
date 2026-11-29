@@ -113,6 +113,8 @@ void ir_init(struct ir *ir)
 	ir->inline_lookup = NULL;
 	ir->inline_ctx = NULL;
 	ir->inline_depth = 0;
+	ir->inline_owner = NULL;
+	ir->symbol_lookup = NULL;
 	ir->tables = NULL;
 	ir->table_entries = NULL;
 	ir->ntables = ir->captables = ir->ntable_entries = ir->captable_entries = 0;
@@ -2020,6 +2022,7 @@ struct ir_saved {
 	struct ir_saved_node *n;
 	u32 nn;
 	u32 *ins;
+	u32 nins;
 	u32 start;          /* index of Start */
 	u32 nparams;
 	struct ir_slot *slots;
@@ -2034,6 +2037,13 @@ struct ir_saved {
 	u32 ntables;
 	u32 *entries;
 	u32 nentries;
+	/* the global symbols it refers to (a Global's payload indexes this): by name, for another translation unit */
+	struct ir_saved_sym { char *name; u32 length, index; bool is_function, is_tls, is_static; } *syms;
+	u32 nsyms;
+	u8 (*f80)[10];      /* long double constants' bytes (a Const f80's payload indexes this: per-thread tables differ) */
+	u32 nf80;
+	const void *owner;  /* the translation unit it was saved in (there, symbol indices are kept) */
+	bool exportable;    /* refers to no symbol of internal linkage: usable by other translation units */
 };
 
 static bool saved_payload_input(u8 op)
@@ -2064,6 +2074,7 @@ struct ir_saved *ir_save(const struct ir *ir, u32 max_nodes)
 	s->n = xmalloc((nn + 1) * sizeof(*s->n));
 	s->ins = xmalloc((nins + 1) * sizeof(u32));
 	s->nn = nn;
+	s->nins = nins;
 	u32 at = 0;
 	for (ir_ref r = 1; r < ir->count; r++) {
 		if (map[r] == UINT32_MAX)
@@ -2084,7 +2095,32 @@ struct ir_saved *ir_save(const struct ir *ir, u32 max_nodes)
 			s->start = map[r];
 		if (n->op == NODE_PARAM && n->u.in[1] + 1 > s->nparams)
 			s->nparams = n->u.in[1] + 1;
+		if (n->op == NODE_GLOBAL) {
+			/* by its entry in the saved symbols */
+			u32 k = 0;
+			while (k < s->nsyms && s->syms[k].index != (u32)n->u.value)
+				k++;
+			if (k == s->nsyms) {
+				const struct ir_symbol *sym = &ir->symbols[n->u.value];
+				s->syms = xrealloc(s->syms, (s->nsyms + 1) * sizeof(*s->syms));
+				char *name = xmalloc(sym->length + 1);
+				memcpy(name, sym->name, sym->length);
+				name[sym->length] = '\0';
+				s->syms[s->nsyms++] = (struct ir_saved_sym) { name, sym->length, (u32)n->u.value, sym->is_function,
+									    sym->is_thread_local, sym->is_static };
+			}
+			d->payload = k;
+		}
+		if (n->op == NODE_CONST && n->type.kind == IRT_FLOAT && n->type.bits == 80) {
+			s->f80 = xrealloc(s->f80, (s->nf80 + 1) * sizeof(*s->f80));
+			ir_float_bytes(n->type, n->u.value, s->f80[s->nf80]);
+			d->payload = s->nf80++;
+		}
 	}
+	s->owner = ir->inline_owner;
+	s->exportable = true;
+	for (u32 k = 0; k < s->nsyms; k++)
+		s->exportable &= !s->syms[k].is_static;
 	free(map);
 #define COPY_TABLE(dst, ndst, src, nsrc) do { (ndst) = (nsrc); (dst) = xmalloc(((nsrc) + 1) * sizeof(*(dst))); \
 		if (nsrc) memcpy((dst), (src), (nsrc) * sizeof(*(dst))); } while (0)
@@ -2103,6 +2139,276 @@ u32 ir_saved_size(const struct ir_saved *s)
 	return s->nn;
 }
 
+bool ir_saved_exportable(const struct ir_saved *s)
+{
+	return s->exportable;
+}
+
+/*
+ * Serialized: "XG01", then each table as a count and its elements as they
+ * are in memory (the cache is per compiler binary: the layouts match),
+ * then the symbols as (length, index, flags, name).
+ */
+struct sbuf {
+	u8 *p;
+	usize n, cap;
+};
+
+static void sb_put(struct sbuf *b, const void *data, usize n)
+{
+	while (b->n + n > b->cap) {
+		b->cap = b->cap ? b->cap * 2 : 1024;
+		b->p = xrealloc(b->p, b->cap);
+	}
+	if (n)
+		memcpy(b->p + b->n, data, n);
+	b->n += n;
+}
+
+static void sb_u32(struct sbuf *b, u32 v)
+{
+	sb_put(b, &v, 4);
+}
+
+static void sb_u64(struct sbuf *b, u64 v)
+{
+	sb_put(b, &v, 8);
+}
+
+/* (field by field: structs have padding, whose bytes are not the same from one run to the next) */
+static void sb_ctype(struct sbuf *b, struct ctype t)
+{
+	sb_u32(b, (u32)t.kind | (u32)t.bits << 8);
+}
+
+static void sb_arg(struct sbuf *b, const struct ir_arg *a)
+{
+	sb_u32(b, a->kind);
+	sb_ctype(b, a->type);
+	sb_u32(b, a->size);
+	sb_u32(b, a->align);
+	sb_u32(b, a->fields);
+	sb_u32(b, a->nfields);
+}
+
+void ir_saved_serialize(const struct ir_saved *s, u8 **data, usize *size)
+{
+	struct sbuf b = { 0 };
+	sb_put(&b, "XG02", 4);
+	sb_u32(&b, s->start);
+	sb_u32(&b, s->nparams);
+	sb_u32(&b, s->nn);
+	for (u32 i = 0; i < s->nn; i++) {
+		const struct ir_saved_node *n = &s->n[i];
+		sb_u32(&b, (u32)n->op | (u32)n->flags << 8);
+		sb_ctype(&b, n->type);
+		sb_u32(&b, n->nin);
+		sb_u32(&b, n->in);
+		sb_u64(&b, (u64)n->payload);
+	}
+	sb_u32(&b, s->nins);
+	sb_put(&b, s->ins, (usize)s->nins * 4);
+	sb_u32(&b, s->nslots);
+	for (u32 i = 0; i < s->nslots; i++) {
+		sb_u32(&b, s->slots[i].size);
+		sb_u32(&b, s->slots[i].align);
+		sb_u32(&b, s->slots[i].escaped);
+	}
+	sb_u32(&b, s->nsigs);
+	for (u32 i = 0; i < s->nsigs; i++) {
+		const struct ir_sig *g = &s->sigs[i];
+		sb_arg(&b, &g->ret);
+		sb_u32(&b, g->params);
+		sb_u32(&b, g->nparams);
+		sb_u32(&b, g->nfixed);
+		sb_u32(&b, (u32)g->variadic | (u32)g->sret << 1);
+	}
+	sb_u32(&b, s->nargs);
+	for (u32 i = 0; i < s->nargs; i++)
+		sb_arg(&b, &s->args[i]);
+	sb_u32(&b, s->nfields);
+	for (u32 i = 0; i < s->nfields; i++) {
+		sb_u32(&b, s->fields[i].offset);
+		sb_ctype(&b, s->fields[i].type);
+	}
+	sb_u32(&b, s->ntables);
+	for (u32 i = 0; i < s->ntables; i++) {
+		sb_u32(&b, s->tables[i].first);
+		sb_u32(&b, s->tables[i].n);
+		sb_u32(&b, s->tables[i].ntargets);
+	}
+	sb_u32(&b, s->nentries);
+	sb_put(&b, s->entries, (usize)s->nentries * 4);
+	sb_u32(&b, s->nf80);
+	sb_put(&b, s->f80, (usize)s->nf80 * 10);
+	sb_u32(&b, s->nsyms);
+	for (u32 k = 0; k < s->nsyms; k++) {
+		const struct ir_saved_sym *y = &s->syms[k];
+		sb_u32(&b, y->length);
+		sb_u32(&b, y->index);
+		sb_u32(&b, (u32)y->is_function | (u32)y->is_tls << 1 | (u32)y->is_static << 2);
+		sb_put(&b, y->name, y->length);
+	}
+	*data = b.p;
+	*size = b.n;
+}
+
+struct rbuf {
+	const u8 *p;
+	usize n, at;
+	bool bad;
+};
+
+static bool rb_get(struct rbuf *r, void *out, usize n)
+{
+	if (r->bad || r->n - r->at < n) {
+		r->bad = true;
+		return false;
+	}
+	if (n)
+		memcpy(out, r->p + r->at, n);
+	r->at += n;
+	return true;
+}
+
+static u32 rb_u32(struct rbuf *r)
+{
+	u32 v = 0;
+	rb_get(r, &v, 4);
+	return v;
+}
+
+static struct ctype rb_ctype(struct rbuf *r)
+{
+	u32 v = rb_u32(r);
+	return (struct ctype) { (u8)(v & 0xff), (u8)(v >> 8) };
+}
+
+static struct ir_arg rb_arg(struct rbuf *r)
+{
+	struct ir_arg a;
+	memset(&a, 0, sizeof(a));
+	a.kind = (u8)rb_u32(r);
+	a.type = rb_ctype(r);
+	a.size = rb_u32(r);
+	a.align = rb_u32(r);
+	a.fields = rb_u32(r);
+	a.nfields = rb_u32(r);
+	return a;
+}
+
+/* A count, and room for it (checked against what is left: a corrupt file cannot ask for much). */
+static u32 rb_count(struct rbuf *r, usize each)
+{
+	u32 n = rb_u32(r);
+	if (r->bad || (usize)n * each > r->n - r->at) {
+		r->bad = true;
+		return 0;
+	}
+	return n;
+}
+
+struct ir_saved *ir_saved_deserialize(const u8 *data, usize size, usize *used)
+{
+	struct rbuf r = { data, size, 0, false };
+	char magic[4];
+	if (!rb_get(&r, magic, 4) || memcmp(magic, "XG02", 4) != 0)
+		return NULL;
+	struct ir_saved *s = xcalloc(1, sizeof(*s));
+	s->start = rb_u32(&r);
+	s->nparams = rb_u32(&r);
+	s->nn = rb_count(&r, 24);
+	s->n = xcalloc(s->nn + 1, sizeof(*s->n));
+	for (u32 i = 0; i < s->nn; i++) {
+		struct ir_saved_node *n = &s->n[i];
+		u32 v = rb_u32(&r);
+		n->op = (u8)(v & 0xff);
+		n->flags = (u8)(v >> 8);
+		n->type = rb_ctype(&r);
+		n->nin = rb_u32(&r);
+		n->in = rb_u32(&r);
+		u64 pl = 0;
+		rb_get(&r, &pl, 8);
+		n->payload = (i64)pl;
+	}
+	s->nins = rb_count(&r, 4);
+	s->ins = xmalloc(((usize)s->nins + 1) * 4);
+	rb_get(&r, s->ins, (usize)s->nins * 4);
+	s->nslots = rb_count(&r, 12);
+	s->slots = xcalloc(s->nslots + 1, sizeof(*s->slots));
+	for (u32 i = 0; i < s->nslots; i++) {
+		s->slots[i].size = rb_u32(&r);
+		s->slots[i].align = rb_u32(&r);
+		s->slots[i].escaped = rb_u32(&r) != 0;
+	}
+	s->nsigs = rb_count(&r, 40);
+	s->sigs = xcalloc(s->nsigs + 1, sizeof(*s->sigs));
+	for (u32 i = 0; i < s->nsigs; i++) {
+		struct ir_sig *g = &s->sigs[i];
+		g->ret = rb_arg(&r);
+		g->params = rb_u32(&r);
+		g->nparams = rb_u32(&r);
+		g->nfixed = rb_u32(&r);
+		u32 f = rb_u32(&r);
+		g->variadic = f & 1;
+		g->sret = f >> 1 & 1;
+	}
+	s->nargs = rb_count(&r, 24);
+	s->args = xcalloc(s->nargs + 1, sizeof(*s->args));
+	for (u32 i = 0; i < s->nargs; i++)
+		s->args[i] = rb_arg(&r);
+	s->nfields = rb_count(&r, 8);
+	s->fields = xcalloc(s->nfields + 1, sizeof(*s->fields));
+	for (u32 i = 0; i < s->nfields; i++) {
+		s->fields[i].offset = rb_u32(&r);
+		s->fields[i].type = rb_ctype(&r);
+	}
+	s->ntables = rb_count(&r, 12);
+	s->tables = xcalloc(s->ntables + 1, sizeof(*s->tables));
+	for (u32 i = 0; i < s->ntables; i++) {
+		s->tables[i].first = rb_u32(&r);
+		s->tables[i].n = rb_u32(&r);
+		s->tables[i].ntargets = rb_u32(&r);
+	}
+	s->nentries = rb_count(&r, 4);
+	s->entries = xmalloc(((usize)s->nentries + 1) * 4);
+	rb_get(&r, s->entries, (usize)s->nentries * 4);
+	s->nf80 = rb_count(&r, 10);
+	s->f80 = xmalloc(((usize)s->nf80 + 1) * 10);
+	rb_get(&r, s->f80, (usize)s->nf80 * 10);
+	u32 ns = rb_u32(&r);
+	if (ns > size)
+		r.bad = true;
+	s->syms = xcalloc(ns + 1, sizeof(*s->syms));
+	for (u32 k = 0; k < ns && !r.bad; k++) {
+		struct ir_saved_sym *y = &s->syms[k];
+		y->length = rb_u32(&r);
+		y->index = rb_u32(&r);
+		u32 f = rb_u32(&r);
+		y->is_function = f & 1;
+		y->is_tls = f >> 1 & 1;
+		y->is_static = f >> 2 & 1;
+		if (y->length > size) {
+			r.bad = true;
+			break;
+		}
+		y->name = xmalloc(y->length + 1);
+		rb_get(&r, y->name, y->length);
+		y->name[y->length] = '\0';
+		s->nsyms = k + 1;
+	}
+	if (r.bad) {
+		ir_saved_free(s);
+		return NULL;
+	}
+	s->owner = NULL;
+	s->exportable = true;
+	for (u32 k = 0; k < s->nsyms; k++)
+		s->exportable &= !s->syms[k].is_static;
+	*used = r.at;
+	return s;
+}
+
 void ir_saved_free(struct ir_saved *s)
 {
 	if (!s)
@@ -2115,6 +2421,10 @@ void ir_saved_free(struct ir_saved *s)
 	free(s->fields);
 	free(s->tables);
 	free(s->entries);
+	for (u32 k = 0; k < s->nsyms; k++)
+		free(s->syms[k].name);
+	free(s->syms);
+	free(s->f80);
 	free(s);
 }
 
@@ -2152,6 +2462,7 @@ struct inliner {
 	const ir_ref *args;
 	u32 *slot_map;      /* saved slot -> new slot node (lazily) */
 	ir_ref *sub_ctrl, *sub_mem, *sub_val; /* per saved Call inlined in turn: what its projections are */
+	u32 *sym_map;       /* saved symbol -> this translation unit's */
 	ir_ref *rets;       /* (ctrl, mem, value) per live Return */
 	u32 nrets;
 };
@@ -2186,9 +2497,14 @@ static ir_ref inl_node(struct inliner *in, u32 i)
 	case NODE_PARAM:
 		return inl_keep(in, i, in->args[n->payload]);
 	case NODE_CONST:
+		if (n->type.kind == IRT_FLOAT && n->type.bits == 80) {
+			long double d = 0;
+			memcpy(&d, s->f80[n->payload], 10);
+			return inl_keep(in, i, ir_const(ir, n->type, ir_float_bits(n->type, d)));
+		}
 		return inl_keep(in, i, ir_const(ir, n->type, n->payload));
 	case NODE_GLOBAL:
-		return inl_keep(in, i, ir_global(ir, (u32)n->payload));
+		return inl_keep(in, i, ir_global(ir, in->sym_map[n->payload]));
 	case NODE_SLOT: {
 		const struct ir_slot *sl = &s->slots[n->payload];
 		ir_ref r = ir_slot(ir, sl->size, sl->align);
@@ -2351,9 +2667,24 @@ bool ir_inline(struct ir *ir, const struct ir_saved *s, ir_ref ctrl, ir_ref mem,
 {
 	if (nargs != s->nparams)
 		return false;
-	struct inliner in = { ir, s, xcalloc(s->nn + 1, sizeof(ir_ref)), xcalloc(s->nn + 1, 1), ctrl, mem, args, NULL,
-			      xcalloc(s->nn + 1, sizeof(ir_ref)), xcalloc(s->nn + 1, sizeof(ir_ref)), xcalloc(s->nn + 1, sizeof(ir_ref)),
-			      NULL, 0 };
+	/* its symbols here: the same ones in its own translation unit, else by name (or not at all) */
+	u32 *sym_map = xmalloc((s->nsyms + 1) * sizeof(u32));
+	for (u32 k = 0; k < s->nsyms; k++) {
+		const struct ir_saved_sym *y = &s->syms[k];
+		if (s->owner == ir->inline_owner) {
+			sym_map[k] = y->index;
+		} else if (!ir->symbol_lookup || y->is_static
+			   || (sym_map[k] = ir->symbol_lookup(ir->inline_ctx, y->name, y->length, y->is_function, y->is_tls)) == UINT32_MAX) {
+			free(sym_map);
+			return false;
+		}
+	}
+	struct inliner in = {
+		.ir = ir, .s = s, .map = xcalloc(s->nn + 1, sizeof(ir_ref)), .made = xcalloc(s->nn + 1, 1),
+		.ctrl = ctrl, .mem = mem, .args = args,
+		.sub_ctrl = xcalloc(s->nn + 1, sizeof(ir_ref)), .sub_mem = xcalloc(s->nn + 1, sizeof(ir_ref)),
+		.sub_val = xcalloc(s->nn + 1, sizeof(ir_ref)), .sym_map = sym_map,
+	};
 	u32 nret = 0;
 	for (u32 i = 0; i < s->nn; i++)
 		nret += s->n[i].op == NODE_RETURN;
@@ -2475,6 +2806,7 @@ bool ir_inline(struct ir *ir, const struct ir_saved *s, ir_ref ctrl, ir_ref mem,
 	free(in.sub_ctrl);
 	free(in.sub_mem);
 	free(in.sub_val);
+	free(sym_map);
 	return true;
 }
 

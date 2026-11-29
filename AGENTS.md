@@ -568,6 +568,20 @@ make clean
   build). The compiler is identified by the hash of its own binary.
   Not tracked yet: headers that would be found earlier in the search
   path if they appeared, and `__DATE__`/`__TIME__`.
+- Whole projects (default; `-fno-whole-project` per artifact): two
+  phases. First every file's summary (front end only, no code): the
+  graphs of its functions other files may inline (`ir_save`d, small,
+  `ir_saved_exportable`: no symbol of internal linkage, string literals
+  included) and the external functions it calls; cached like objects
+  (`.xcc-cache/s/`). Then the objects, each compiled with its artifact's
+  table (its files' and linked libraries' graphs, by name; a name defined
+  twice: none), its key extended by the hashes of the graphs it may use
+  (`object_key`): changing an inlined function recompiles its callers.
+  Graphs cross translation units by name (`ir->symbol_lookup` maps or
+  declares the symbol; same-unit graphs keep their indices,
+  `inline_owner`) and keep long double constants as bytes (the constant
+  table is per thread); serialization (`ir_saved_serialize`) is field by
+  field (struct padding would make the bytes, hence the keys, differ).
 - Archives (`ar`) and links (`cc`) are redone only when their command or
   an input file changed (`.xcc-cache/link/`). Libraries come before the
   executables; an executable links its libraries' system libraries.

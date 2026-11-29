@@ -780,12 +780,48 @@ static void follow_in_snapshot(struct snapshot *sn, ir_ref old, ir_ref replaceme
  * variable bindings and the snapshots pending in break/continue lists.
  */
 /* For calls made direct inside an inlined body: the IR symbol's global (they are parallel). */
+static u32 new_global(struct parser *p, const char *name, u32 length, type_id type, u32 decl_offset, u32 decl_length);
+static void sync_symbol(struct parser *p, u32 g);
+static const char *keep_name(struct parser *p, const char *text, u32 length);
+
+/* The graph to inline for a call to global `g`: its own (defined earlier here), else another translation unit's. */
+static const struct ir_saved *graph_of(struct parser *p, u32 g)
+{
+	if (!p->globals[g].is_function)
+		return NULL;
+	if (g < p->capinlinable && p->inlinable[g])
+		return p->inlinable[g];
+	if (p->opt->external_graph && !p->globals[g].defined && !p->globals[g].is_static && !p->opt->no_inline)
+		return p->opt->external_graph(p->opt->project_ctx, p->symbols[g].name, p->symbols[g].length);
+	return NULL;
+}
+
 static const struct ir_saved *inline_lookup(void *ctx, u32 sym)
 {
+	return graph_of(ctx, sym);
+}
+
+/*
+ * Another translation unit's symbol, for one of its graphs inlined here:
+ * the global of that name (not a static one: that is a different object)
+ * or a new external declaration.
+ */
+static u32 symbol_lookup(void *ctx, const char *name, u32 length, bool is_function, bool is_tls)
+{
 	struct parser *p = ctx;
-	if (sym >= p->capinlinable || !p->globals[sym].is_function)
-		return NULL;
-	return p->inlinable[sym];
+	for (u32 g = 0; g < p->nglobals; g++) {
+		if (p->symbols[g].length == length && memcmp(p->symbols[g].name, name, length) == 0) {
+			if (p->globals[g].is_static)
+				return UINT32_MAX;
+			if (p->globals[g].is_function == is_function && p->globals[g].is_thread_local == is_tls)
+				return g;
+		}
+	}
+	u32 g = new_global(p, keep_name(p, name, length), length, TY_INT, 0, 0);
+	p->globals[g].is_function = is_function;
+	p->globals[g].is_thread_local = is_tls;
+	sync_symbol(p, g);
+	return g;
 }
 
 static void on_subsume(void *ctx, ir_ref old, ir_ref replacement)
@@ -3985,9 +4021,12 @@ static bool parse_call(struct parser *p, struct value *out)
 		ir_ref callee = out->node ? out->node : materialize(p, *out);
 		const struct ir_saved *inl = NULL;
 		if (callee_ent >= 0 && prototyped && !variadic && n == nparams && p->ents[callee_ent].kind == ENT_FUNCTION
-				&& p->ents[callee_ent].global >= 0 && (u32)p->ents[callee_ent].global < p->capinlinable
-				&& ir_node(&p->ir, callee)->op == NODE_GLOBAL)
-			inl = p->inlinable[p->ents[callee_ent].global];
+				&& p->ents[callee_ent].global >= 0 && ir_node(&p->ir, callee)->op == NODE_GLOBAL) {
+			u32 g = (u32)p->ents[callee_ent].global;
+			inl = graph_of(p, g);
+			if (p->opt->note_call && !p->globals[g].is_static)
+				p->opt->note_call(p->opt->project_ctx, p->symbols[g].name, p->symbols[g].length);
+		}
 		ir_ref ic, im, iv;
 		if (inl && ir_inline(&p->ir, inl, p->ctrl, p->mem, n + extra, nodes, &ic, &im, &iv)) {
 			/* the function's body, here */
@@ -7127,6 +7166,9 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 			}
 			ir_saved_free(p->inlinable[gi]);
 			p->inlinable[gi] = ir_save(ir, p->opt->inline_limit ? p->opt->inline_limit : INLINE_LIMIT);
+			/* (and to the other translation units of the project) */
+			if (p->inlinable[gi] && p->opt->export_graph && !p->globals[gi].is_static && ir_saved_exportable(p->inlinable[gi]))
+				p->opt->export_graph(p->opt->project_ctx, p->symbols[gi].name, p->symbols[gi].length, p->inlinable[gi]);
 		}
 		bool is_static = e >= 0 && p->ents[e].global >= 0 && p->globals[p->ents[e].global].is_static;
 		p->emit(p->emit_ctx, ir, p->lex.source + d->name.offset, d->name.length, is_static);
@@ -8154,6 +8196,8 @@ bool parse_translation_unit(const char *source, u32 size, struct diag *d, const 
 	p.ir.on_subsume_ctx = &p;
 	p.ir.inline_lookup = inline_lookup;
 	p.ir.inline_ctx = &p;
+	p.ir.inline_owner = &p;
+	p.ir.symbol_lookup = symbol_lookup;
 	p.arena = arena_init(64 * 1024);
 	advance(&p);
 
