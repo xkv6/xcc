@@ -118,6 +118,7 @@ enum ir_op {
 	NODE_CTZ, NODE_CLZ, NODE_POPCNT, NODE_BSWAP,
 	/* a multi-way branch: entry `index` (unsigned, below the table's length: checked before) */
 	NODE_JUMPTABLE,    /* ext: ctrl, index, table (a constant index in ir->tables) -> CProj per target */
+	NODE_TRAP,         /* ctrl, mem -> terminal control */
 	NODE_COUNT,
 };
 
@@ -315,6 +316,7 @@ ir_ref ir_const(struct ir *ir, struct ctype t, i64 value);
 ir_ref ir_unary(struct ir *ir, enum ir_op op, struct ctype result, ir_ref a);
 ir_ref ir_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b);
 ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref value); /* value may be IR_NONE */
+void ir_trap(struct ir *ir, ir_ref ctrl, ir_ref mem);
 
 /* Memory. */
 ir_ref ir_initial_memory(struct ir *ir);

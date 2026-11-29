@@ -1120,7 +1120,7 @@ class Graph:
         out = []
         for user in self.users.get(n, []):
             name = self.label(user)[0].split()[0]
-            if name in ('If', 'JumpTable', 'Return', 'Region', 'Loop', 'True', 'False', 'Target', 'Call') or self.nodes[user] == 'Proj 0':
+            if name in ('If', 'JumpTable', 'Return', 'Trap', 'Region', 'Loop', 'True', 'False', 'Target', 'Call') or self.nodes[user] == 'Proj 0':
                 if name == 'Call' and self.inputs[user][0] != n:
                     continue
                 out.append(user)
@@ -1137,6 +1137,8 @@ class Graph:
                 rmem = self.value(ins[1], args, phis, memo)
                 rv = self.value(ins[2], args, phis, memo) if len(ins) > 2 else None
                 return rv, rmem
+            if name == 'Trap':
+                raise RuntimeError('reached a trap')
             if name == 'Call':
                 ins = self.inputs[cur]
                 cmem = self.value(ins[1], args, phis, memo)
@@ -1172,6 +1174,53 @@ class Graph:
         raise RuntimeError('graph interpreter: too many steps')
 
 # ---------------------------------------------------------------- driver
+
+def fuzz_slices(tmp, xcc, rng, total, native):
+    """Generate in-bounds subslices of arrays and check their pointer and length."""
+    cases = []
+    source = []
+    for i in range(min(total, FUNCS_PER_FILE)):
+        values = [rng.randrange(1, 100) for _ in range(rng.randint(1, 12))]
+        low = rng.randrange(len(values))
+        high = rng.randint(low + 1, len(values))
+        index = rng.randrange(high - low)
+        new = rng.randrange(1, 100)
+        cases.append((low, index, (high - low) * 100 + new))
+        source.extend([
+            'int slice%d(int low, int index) {' % i,
+            '    int array[] = { %s };' % ', '.join(map(str, values)),
+            '    [](int) full = array;',
+            '    [](int) part = full[low:%d];' % high,
+            '    part[index] = %d;' % new,
+            '    return part.len * 100 + array[low + index];',
+            '}',
+        ])
+    if native:
+        source.append('int main(void) {')
+        source.extend('    if (slice%d(%d, %d) != %d) return %d;'
+                      % (i, low, index, expect, i + 1)
+                      for i, (low, index, expect) in enumerate(cases))
+        source.append('    return 0; }')
+    src = os.path.join(tmp, 'slices.xc')
+    exe = os.path.join(tmp, 'slices')
+    with open(src, 'w') as f:
+        f.write('\n'.join(source) + '\n')
+    try:
+        if native:
+            subprocess.run([xcc, src, '-o', exe], check=True)
+            subprocess.run([exe], check=True, timeout=20)
+        else:
+            out = subprocess.run([xcc, '--dot', src], check=True, capture_output=True, text=True)
+            program = Program(*parse_dot(out.stdout))
+            for i, (low, index, expect) in enumerate(cases):
+                got, _ = program.call('slice%d' % i, [low, index], program.initial)
+                if got != expect:
+                    raise RuntimeError('slice%d(%d, %d): expected %d, got %d' % (i, low, index, expect, got))
+    except (subprocess.SubprocessError, RuntimeError) as exc:
+        print('slice fuzz failed: %s\n%s' % (exc, '\n'.join(source)))
+        return False
+    return True
+
 
 def main():
     native = '--native' in sys.argv
@@ -1314,6 +1363,10 @@ def main():
                     print('MISMATCH (seed %d): f%d(%d, %d): gcc %d, xcc graph %s' % (seed, i, a, b, expect, got))
                     print(text[start:text.index('\n}\n', start) + 2])
                     return 1
+
+        if not fuzz_slices(tmp, xcc, random.Random(seed), total, native):
+            print('slice fuzz seed %d' % seed)
+            return 1
 
     print('fuzz.py: %d functions, %d evaluations match gcc (%d UB samples skipped), seed %d'
           % (total, compared, skipped, seed))

@@ -133,7 +133,7 @@ static ir_ref control_next(const struct ir *ir, ir_ref cur)
 		if (!u)
 			continue;
 		u8 op = op_of(ir, u);
-		if ((op == NODE_IF || op == NODE_JUMPTABLE || op == NODE_RETURN || op == NODE_CALL) && ir_in(ir, u, 0) == cur)
+		if ((op == NODE_IF || op == NODE_JUMPTABLE || op == NODE_RETURN || op == NODE_TRAP || op == NODE_CALL) && ir_in(ir, u, 0) == cur)
 			return u;
 		if (op == NODE_REGION || op == NODE_LOOP)
 			return u;
@@ -199,9 +199,9 @@ static void build_cfg(struct cg *g)
 				cur = p0;
 				continue;
 			}
-			if (op == NODE_RETURN || op == NODE_IF || op == NODE_JUMPTABLE)
+			if (op == NODE_RETURN || op == NODE_TRAP || op == NODE_IF || op == NODE_JUMPTABLE)
 				g->block_of[next] = b; /* a merge is the head of its own block */
-			if (op == NODE_RETURN)
+			if (op == NODE_RETURN || op == NODE_TRAP)
 				break;
 			if (op == NODE_JUMPTABLE) {
 				/* the successors in target order */
@@ -440,7 +440,7 @@ static u8 node_kind(const struct ir *ir, ir_ref r)
 		return n->type.kind == IRT_FLOAT ? K_FLOAT : K_REMAT;
 	case NODE_SLOT:
 		return K_REMAT;
-	case NODE_IF: case NODE_JUMPTABLE: case NODE_RETURN: case NODE_PARAM:
+	case NODE_IF: case NODE_JUMPTABLE: case NODE_RETURN: case NODE_TRAP: case NODE_PARAM:
 		return K_PINNED;
 	case NODE_PHI:
 		return n->type.kind == IRT_MEM ? K_MEMSTATE : K_PINNED;
@@ -470,7 +470,7 @@ static u32 pinned_block(struct cg *g, ir_ref r)
 		return 0;
 	if (op == NODE_PROJ)
 		return pinned_block(g, ir_in(ir, r, 0));
-	if (op == NODE_IF || op == NODE_JUMPTABLE || op == NODE_RETURN || op == NODE_CALL)
+	if (op == NODE_IF || op == NODE_JUMPTABLE || op == NODE_RETURN || op == NODE_TRAP || op == NODE_CALL)
 		return g->block_of[r];
 	/* memory operations: the block of their control input */
 	ir_ref c = ir_in(ir, r, 0);
@@ -779,7 +779,7 @@ static void schedule(struct cg *g)
 			if (op == NODE_PHI || op == NODE_PARAM) {
 				out[n++] = r;
 				state[r] = 2;
-			} else if (op == NODE_IF || op == NODE_JUMPTABLE || op == NODE_RETURN) {
+			} else if (op == NODE_IF || op == NODE_JUMPTABLE || op == NODE_RETURN || op == NODE_TRAP) {
 				term = r;
 			}
 		}

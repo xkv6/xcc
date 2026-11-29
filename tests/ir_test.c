@@ -608,6 +608,21 @@ static void test_dead_and_irreducible(void)
 	ir_free(&ir);
 }
 
+static void test_trap(void)
+{
+	setup();
+	ir_ref mem = ir_initial_memory(&ir);
+	ir_trap(&ir, start, mem);
+	ir_trap(&ir, IR_NONE, mem);
+	ir_prune_unreachable(&ir);
+	ir_remove_dead(&ir);
+	CHECK(ir_node(&ir, ir.stop)->nin == 1);
+	ir_ref trap = ir_in(&ir, ir.stop, 0);
+	CHECK(op(trap) == NODE_TRAP);
+	CHECK(ir_in(&ir, trap, 0) == start && ir_in(&ir, trap, 1) == mem);
+	ir_free(&ir);
+}
+
 int main(void)
 {
 	test_gvn();
@@ -620,6 +635,7 @@ int main(void)
 	test_gvn_table_growth();
 	test_memory();
 	test_dead_and_irreducible();
+	test_trap();
 	test_fuzz();
 
 	printf("ir_test: %d/%d checks passed\n", checks - failures, checks);

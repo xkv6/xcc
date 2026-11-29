@@ -73,6 +73,7 @@ enum {
 	X_JTAB,      /* jump to block o[3 + o0] (o0: index, u64 below the count); o1, o2: scratch; a table in .rodata */
 	X_BSF, X_BSR, X_POPCNT, /* o0 = bit index / count of o1 (bsf, bsr: undefined for 0) */
 	X_BSWAP,     /* tied: o0 = o1 with its bytes reversed (size 4/8) */
+	X_UD2,       /* trap */
 	X_COUNT,
 };
 
@@ -81,7 +82,7 @@ static const char *const op_names[] = {
 	"shl", "sar", "shr", "cmp", "test", "setcc", "cmov", "jcc", "jmp", "call", "ret", "div",
 	"fadd", "fsub", "fmul", "fdiv", "ucomi", "fxor", "fzero", "cvti2f", "cvtf2i", "cvtf2f", "u2f", "f2u",
 	"rep movsb", "rep stosb", "alloca", "tlsadd", "vaarg", "vaagg", "vastart", "xchg", "x87", "fsqrt", "jtab",
-	"bsf", "bsr", "popcnt", "bswap",
+	"bsf", "bsr", "popcnt", "bswap", "ud2",
 };
 
 /*
@@ -1827,7 +1828,7 @@ static void node(struct xs *x, ir_ref r)
 	const struct ir_node *n = ir_node(ir, r);
 	struct minst *m;
 	if (n->op != NODE_PHI && n->op != NODE_PARAM && !is_mem_like(n->op) && n->op != NODE_IF && n->op != NODE_JUMPTABLE
-			&& n->op != NODE_RETURN
+			&& n->op != NODE_RETURN && n->op != NODE_TRAP
 			&& n->op != NODE_PROJ && !g->value_use[r])
 		return; /* only folded into its users */
 	switch (n->op) {
@@ -2033,6 +2034,9 @@ static void node(struct xs *x, ir_ref r)
 		return;
 	case NODE_RETURN:
 		ret(x, r);
+		return;
+	case NODE_TRAP:
+		emit(x, X_UD2, 0)->flags = MF_BRANCH;
 		return;
 	case NODE_IF:
 		branch(x, r);
@@ -3129,6 +3133,10 @@ static void encode(struct emitter *em, struct enc *e, const struct minst *m, u32
 	case X_RET:
 		epilogue(em, e);
 		return;
+	case X_UD2:
+		b8(e, 0x0f);
+		b8(e, 0x0b);
+		break;
 	case X_DIV: {
 		u8 size = o[3].size;
 		if (m->cc) {

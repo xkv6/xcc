@@ -1,0 +1,19 @@
+tests/cases/diag_slices.xc:5:11: error: incompatible type initializing '[](const char)' with an expression of type 'const char *'
+    5 | 	text s = p;
+      | 	         ^
+tests/cases/diag_slices.xc:10:15: error: incompatible type initializing '[](char)' with an expression of type 'char *'
+   10 | 	[](char) s = "immutable";
+      | 	             ^~~~~~~~~~~
+tests/cases/diag_slices.xc:15:10: error: no member named 'count' in '[](const char)'
+   15 | 	(void)s.count;
+      | 	        ^~~~~
+tests/cases/diag_slices.xc:20:17: error: slice range on a pointer requires an upper bound
+   20 | 	[](int) s = p[:];
+      | 	               ^
+tests/cases/diag_slices.xc:25:12: error: slice range bounds must have integer type
+   25 | 	text t = s[1.5:];
+      | 	          ^
+tests/cases/diag_slices.xc:30:2: error: slice element type must be a complete, fixed-size object type
+   30 | 	[](void) v;
+      | 	^
+exit: 1

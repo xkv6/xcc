@@ -40,7 +40,7 @@ static void classify(struct types *ts, type_id id)
 		t->promoted = t->unqual;
 		return;
 	}
-	if (t->kind == TY_ARRAY || t->kind == TY_STRUCT || t->kind == TY_UNION || t->kind == TY_FUNCTION) {
+	if (t->kind == TY_ARRAY || type_is_record(ts, id) || t->kind == TY_FUNCTION) {
 		t->promoted = t->unqual;
 		return;
 	}
@@ -408,6 +408,22 @@ bool type_struct_complete(struct types *ts, type_id s, const struct member *memb
 	return size <= UINT32_MAX;
 }
 
+type_id type_slice(struct types *ts, type_id element)
+{
+	type_id id = intern(ts, (struct type) {
+		.kind = TY_SLICE, .flags = TF_COMPLETE, .unqual = UINT32_MAX,
+		.base = element, .size = 16, .align = 8,
+	}, NULL);
+	if (!ts->t[id].nmembers) {
+		struct member members[] = {
+			{ .symbol = MEMBER_SLICE_PTR, .type = type_pointer(ts, element) },
+			{ .symbol = MEMBER_SLICE_LEN, .type = TY_ULONG },
+		};
+		type_struct_complete(ts, id, members, 2);
+	}
+	return id;
+}
+
 const struct member *type_member(const struct types *ts, type_id s, u32 symbol, u32 *offset)
 {
 	const struct type *t = &ts->t[ts->t[s].unqual];
@@ -629,6 +645,11 @@ static void spell(const struct types *ts, type_id id, const char *inner, struct 
 		puts_(s, " ");
 	}
 	switch (t->kind) {
+	case TY_SLICE:
+		puts_(s, "[](");
+		spell(ts, t->base, "", s);
+		puts_(s, ")");
+		break;
 	case TY_ENUM:
 	case TY_STRUCT:
 	case TY_UNION:

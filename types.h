@@ -40,6 +40,7 @@ enum type_kind {
 	TY_ARRAY,
 	TY_STRUCT,
 	TY_UNION,
+	TY_SLICE,
 };
 
 enum {
@@ -79,6 +80,8 @@ struct member {
 #define MEMBER_ANONYMOUS UINT32_MAX
 /* `struct member.symbol` of an unnamed bit-field (padding: never found, never initialized). */
 #define MEMBER_UNNAMED (UINT32_MAX - 1)
+#define MEMBER_SLICE_PTR (UINT32_MAX - 2)
+#define MEMBER_SLICE_LEN (UINT32_MAX - 3)
 
 enum {
 	MF_BITFIELD = 1,
@@ -140,6 +143,7 @@ type_id type_function(struct types *ts, type_id ret, u32 nparams, const type_id 
 type_id type_enum(struct types *ts, u32 name_offset, u32 name_length);
 void type_enum_complete(struct types *ts, type_id e, type_id underlying);
 type_id type_pointer(struct types *ts, type_id pointee);
+type_id type_slice(struct types *ts, type_id element);
 /* `count` is ignored when !complete (`int a[]`). */
 type_id type_array(struct types *ts, type_id element, u32 count, bool complete);
 /* A variable length array of `element` (always a new type); `index`/`serial` identify its run-time length. */
@@ -184,7 +188,7 @@ static inline bool type_is_scalar(const struct types *ts, type_id id)
 
 static inline bool type_is_record(const struct types *ts, type_id id)
 {
-	return ts->t[id].kind == TY_STRUCT || ts->t[id].kind == TY_UNION;
+	return ts->t[id].kind == TY_STRUCT || ts->t[id].kind == TY_UNION || ts->t[id].kind == TY_SLICE;
 }
 
 static inline bool type_is_array(const struct types *ts, type_id id)

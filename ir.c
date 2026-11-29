@@ -26,6 +26,7 @@ static const struct {
 	[NODE_START] = { "Start", 0 },
 	[NODE_STOP] = { "Stop", 0 },
 	[NODE_RETURN] = { "Return", 0 },
+	[NODE_TRAP] = { "Trap", 0 },
 	[NODE_IF] = { "If", 0 },
 	[NODE_CPROJ] = { "Proj", 0 },
 	[NODE_REGION] = { "Region", 0 },
@@ -1310,6 +1311,14 @@ ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref value)
 	return r;
 }
 
+void ir_trap(struct ir *ir, ir_ref ctrl, ir_ref mem)
+{
+	ir_ref r = node_new(ir, NODE_TRAP, 2, type_ctrl);
+	set_input(ir, r, 0, ctrl);
+	set_input(ir, r, 1, mem);
+	add_input(ir, ir->stop, r);
+}
+
 /* ---------------------------------------------------------------- */
 /* Memory                                                           */
 /* ---------------------------------------------------------------- */
@@ -2108,7 +2117,7 @@ void ir_prune_unreachable(struct ir *ir)
 		struct ir_node *n = &ir->nodes[r];
 		if (n->op == NODE_DEAD || reached_(r) || !is_control(ir, r) || n->op == NODE_STOP)
 			continue;
-		if (n->op == NODE_RETURN) {
+		if (n->op == NODE_RETURN || n->op == NODE_TRAP) {
 			const struct ir_node *stop = &ir->nodes[ir->stop];
 			for (u32 i = 0; i < stop->nin; i++) {
 				if (ir_in(ir, ir->stop, i) == r) {
@@ -2751,6 +2760,12 @@ static ir_ref inl_node(struct inliner *in, u32 i)
 			return inl_keep(in, i, IR_NONE);
 		const struct ir_table *t = &s->tables[s->n[s->ins[n->in + 2]].payload];
 		return inl_keep(in, i, ir_jumptable(ir, c, idx, t->n, s->entries + t->first, t->ntargets));
+	}
+	case NODE_TRAP: {
+		ir_ref c = inl_input(in, i, 0);
+		if (c)
+			ir_trap(ir, c, inl_input(in, i, 1));
+		return inl_keep(in, i, IR_NONE);
 	}
 	case NODE_RETURN: {
 		ir_ref c = inl_input(in, i, 0);
@@ -3647,6 +3662,7 @@ void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
 		case NODE_START:
 		case NODE_STOP:
 		case NODE_RETURN:
+		case NODE_TRAP:
 		case NODE_IF:
 		case NODE_REGION:
 		case NODE_LOOP:

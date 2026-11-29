@@ -47,6 +47,7 @@ enum {
 	V_LVAL = 16,   /* an object in memory at `addr`, not loaded yet (see rvalue()) */
 	V_STRING = 32, /* a string literal (an array lvalue) */
 	V_NULL = 64,   /* (void *)0: a null pointer constant */
+	V_STRING_CHOICE = 128, /* a decayed string literal selected by ?: or comma */
 };
 
 enum ent_kind {
@@ -1372,7 +1373,7 @@ static struct value convert(struct parser *p, struct value v, type_id to)
 	struct value r = v;
 	r.type = to;
 	r.var = 0;
-	r.flags &= (u8)~V_ASSIGN;
+	r.flags &= (u8)~(V_ASSIGN | V_STRING_CHOICE);
 
 	if (from == to)
 		return r;
@@ -1458,6 +1459,11 @@ static bool is_null_constant(struct parser *p, struct value v)
 
 enum conv_context { CONV_INIT, CONV_ASSIGN, CONV_RETURN, CONV_ARG };
 
+static void rvalue(struct parser *p, struct value *v);
+static bool slice_array_parts(struct parser *p, type_id to, struct value v, struct value parts[2]);
+static struct value make_slice(struct parser *p, type_id t, struct value ptr, struct value len,
+			       u32 begin, u32 end, u8 flags);
+
 /*
  * Implicit conversion as if by assignment (C11 6.5.16.1), with the
  * diagnostics of clang's defaults: errors for incompatible types,
@@ -1466,6 +1472,14 @@ enum conv_context { CONV_INIT, CONV_ASSIGN, CONV_RETURN, CONV_ARG };
 static bool convert_implicit(struct parser *p, struct value *v, type_id to, enum conv_context ctx)
 {
 	struct types *ts = &p->types;
+	if (type_kind(ts, to) == TY_SLICE) {
+		struct value parts[2];
+		if (slice_array_parts(p, to, *v, parts)) {
+			*v = make_slice(p, to, parts[0], parts[1], v->begin, v->end, v->flags);
+			return true;
+		}
+	}
+	rvalue(p, v);
 	char what[400];
 	type_id from = v->type;
 	const char *tn = tname(p, to, NULL), *fn = tname(p, from, NULL);
@@ -2208,6 +2222,7 @@ static void rvalue(struct parser *p, struct value *v)
 		return;
 	case TY_STRUCT:
 	case TY_UNION:
+	case TY_SLICE:
 		v->node = addr;
 		v->type = type_unqualified(ts, t);
 		return;
@@ -2252,6 +2267,27 @@ static ir_ref offset_addr(struct parser *p, ir_ref addr, u32 offset)
 	ir_ref r = ir_binary(&p->ir, NODE_ADD, addr, ir_const(&p->ir, IR_I64, offset));
 	unpin(p, addr);
 	return r;
+}
+
+static struct value make_slice(struct parser *p, type_id t, struct value ptr, struct value len,
+			       u32 begin, u32 end, u8 flags)
+{
+	type_id ptr_type = type_pointer(&p->types, type_base(&p->types, t));
+	t = type_unqualified(&p->types, t);
+	ir_ref slot = ir_slot(&p->ir, 16, 8);
+	pin(p, slot);
+	pin(p, len.node);
+	store_to(p, slot, ptr_type, ptr);
+	unpin(p, len.node);
+	ir_ref len_addr = offset_addr(p, slot, 8);
+	store_to(p, len_addr, TY_ULONG, len);
+	if (!live(p->ctrl)) {
+		discard(p, ptr);
+		discard(p, len);
+		ir_kill_if_unused(&p->ir, len_addr);
+	}
+	unpin(p, slot);
+	return from_node(p, slot, t, begin, end, flags & V_EFFECT);
 }
 
 /*
@@ -2362,6 +2398,17 @@ static bool spelled(struct parser *p, struct token t, const char *word)
 	return t.length == n && !memcmp(p->lex.source + t.offset, word, n);
 }
 
+static u32 member_symbol(struct parser *p, type_id t, struct token name)
+{
+	if (type_kind(&p->types, t) == TY_SLICE) {
+		if (spelled(p, name, "ptr"))
+			return MEMBER_SLICE_PTR;
+		if (spelled(p, name, "len"))
+			return MEMBER_SLICE_LEN;
+	}
+	return symbols_intern(&p->syms, name.offset, name.length);
+}
+
 /* `__builtin_va_list` is a predefined type name (unless redeclared). */
 static bool is_builtin_va_list(struct parser *p, struct token t)
 {
@@ -2387,6 +2434,8 @@ static bool starts_type_name(struct parser *p)
 		return true;
 	case TOKEN_IDENTIFIER:
 		return is_typedef_name(p, p->tok);
+	case TOKEN_LSQUARE:
+		return extended_file(p, file_at(p, p->tok.offset));
 	default:
 		return false;
 	}
@@ -2667,7 +2716,7 @@ static bool parse_record(struct parser *p, struct declspec *ds, bool is_union, t
 		if (match(p, TOKEN_SEMICOLON)) {
 			/* An anonymous struct/union member (C11 6.7.2.1p13). */
 			const struct type *mt = type_get(ts, mds.type);
-			if (type_is_record(ts, mds.type) && !mt->name_length) {
+			if ((mt->kind == TY_STRUCT || mt->kind == TY_UNION) && !mt->name_length) {
 				if (n == cap) {
 					cap = cap ? cap * 2 : 8;
 					members = xrealloc(members, cap * sizeof(*members));
@@ -2846,6 +2895,31 @@ static bool parse_declspec(struct parser *p, struct declspec *ds, bool allow_sto
 		u8 q = 0;
 
 		switch (t.type) {
+		case TOKEN_LSQUARE: {
+			if (base || nlong || nshort || nsigned || nunsigned
+					|| !extended_file(p, file_at(p, t.offset)))
+				goto done;
+			advance(p);
+			if (!expect_closing(p, TOKEN_RSQUARE, "']'", t))
+				return false;
+			struct token open = p->tok;
+			if (!expect(p, TOKEN_LPAREN, "'(' after '[]'") || !enter(p))
+				return false;
+			type_id elem;
+			bool ok = parse_type_name(p, &elem);
+			leave(p);
+			if (!ok || !expect_closing(p, TOKEN_RPAREN, "')'", open))
+				return false;
+			if (!type_is_complete(&p->types, elem) || type_is_vm(&p->types, elem)
+					|| type_is_void(&p->types, elem) || type_kind(&p->types, elem) == TY_FUNCTION) {
+				error_tok(p, t, "slice element type must be a complete, fixed-size object type");
+				elem = TY_INT;
+			}
+			other = type_slice(&p->types, elem);
+			base = B_OTHER;
+			first = t;
+			continue;
+		}
 		case TOKEN_CONST: q = Q_CONST; break;
 		case TOKEN_VOLATILE: q = Q_VOLATILE; break;
 		case TOKEN_RESTRICT: q = Q_RESTRICT; break;
@@ -3155,7 +3229,7 @@ static bool parse_offsetof(struct parser *p, struct token kw, struct value *out)
 				return false;
 			}
 			u32 off;
-			const struct member *m = type_member(ts, t, symbols_intern(&p->syms, name.offset, name.length), &off);
+			const struct member *m = type_member(ts, t, member_symbol(p, t, name), &off);
 			if (!m) {
 				error_tok(p, name, "no member named '%.*s' in '%s'", TOK(p, name), tname(p, t, NULL));
 				parser_sync(p);
@@ -3949,6 +4023,59 @@ static struct value vla_count(struct parser *p, type_id t)
 	return v;
 }
 
+static struct value array_count(struct parser *p, struct value v)
+{
+	const struct type *t = type_get(&p->types, v.type);
+	if (t->flags & TF_VLA)
+		return vla_count(p, v.type);
+	return imm_value(TY_ULONG, t->count - !!(v.flags & V_STRING), v.begin, v.end, V_ICE);
+}
+
+/* A conditional's length follows the same incoming edges as its pointer. */
+static ir_ref string_choice_length(struct parser *p, ir_ref ptr)
+{
+	struct ir *ir = &p->ir;
+	const struct ir_node *n = ir_node(ir, ptr);
+	if (n->op == NODE_GLOBAL) {
+		type_id t = p->globals[(u32)n->u.value].type;
+		return ir_const(ir, IR_I64, type_get(&p->types, t)->count - 1);
+	}
+	/* Only conditionals combining literal-derived pointers carry the flag. */
+	ir_ref ctrl = ir_in(ir, ptr, 0);
+	ir_ref lengths[2];
+	lengths[0] = string_choice_length(p, ir_in(ir, ptr, 1));
+	pin(p, lengths[0]);
+	lengths[1] = string_choice_length(p, ir_in(ir, ptr, 2));
+	unpin(p, lengths[0]);
+	return ir_phi_simplify(ir, ir_phi(ir, ctrl, IR_I64, 2, lengths));
+}
+
+/* Preserve the array bound before the usual array-to-pointer conversion. */
+static bool slice_array_parts(struct parser *p, type_id to, struct value v, struct value parts[2])
+{
+	struct types *ts = &p->types;
+	bool choice = v.flags & V_STRING_CHOICE;
+	if (!choice && (!type_is_array(ts, v.type) || !type_is_complete(ts, v.type)))
+		return false;
+	type_id from = type_base(ts, v.type), elem = type_base(ts, to);
+	bool literal = v.flags & (V_STRING | V_STRING_CHOICE);
+	u8 quals = type_get(ts, from)->quals | (literal ? Q_CONST : 0);
+	type_id src = type_unqualified(ts, from), dst = type_unqualified(ts, elem);
+	bool byte_string = literal && src == TY_CHAR && (dst == TY_SCHAR || dst == TY_UCHAR);
+	if ((quals & ~type_get(ts, elem)->quals) || (src != dst && !byte_string))
+		return false;
+	if (choice) {
+		ir_ref length = string_choice_length(p, v.node);
+		parts[1] = from_node(p, length, TY_ULONG, v.begin, v.end, 0);
+	} else {
+		parts[1] = array_count(p, v);
+	}
+	rvalue(p, &v);
+	v.type = type_pointer(ts, elem);
+	parts[0] = v;
+	return true;
+}
+
 /* sizeof(t) as a value: a constant, or computed at run time for a VLA (C11 6.5.3.4p2). */
 static struct value size_value(struct parser *p, type_id t, u32 begin, u32 end)
 {
@@ -4041,7 +4168,7 @@ static const struct member *similar_member(struct parser *p, type_id rec, struct
 		limit = 3;
 	for (u32 i = 0; limit && i < t->nmembers; i++) {
 		const struct member *m = &ts->members[t->members + i];
-		if (m->symbol == MEMBER_ANONYMOUS || m->symbol == MEMBER_UNNAMED)
+		if (m->symbol == MEMBER_ANONYMOUS || m->symbol == MEMBER_UNNAMED || !m->name_length)
 			continue;
 		u32 d = diag_edit_distance(p->lex.source + name.offset, name.length, p->lex.source + m->name_offset,
 					   m->name_length, limit);
@@ -4096,7 +4223,7 @@ static bool parse_member(struct parser *p, struct value *out, bool arrow)
 	}
 
 	u32 offset;
-	const struct member *m = type_member(ts, rec, symbols_intern(&p->syms, name.offset, name.length), &offset);
+	const struct member *m = type_member(ts, rec, member_symbol(p, rec, name), &offset);
 	if (!m) {
 		const struct member *s = similar_member(p, rec, name);
 		if (s) {
@@ -4120,22 +4247,150 @@ static bool parse_member(struct parser *p, struct value *out, bool arrow)
 	return true;
 }
 
+static struct value slice_field(struct parser *p, struct value slice, bool length)
+{
+	struct types *ts = &p->types;
+	type_id t = length ? TY_ULONG : type_pointer(ts, type_base(ts, slice.type));
+	t = type_qualified(ts, t, type_get(ts, slice.type)->quals);
+	ir_ref addr = slice.flags & V_LVAL ? slice.addr : slice.node;
+	return load_scalar(p, offset_addr(p, addr, length ? 8 : 0), t, slice.begin, slice.end);
+}
+
+/* The caller pins any operands it will use after the check. */
+static void check_slice_bound(struct parser *p, struct value lhs, enum token_type op,
+			      struct value rhs, struct token tok)
+{
+	combine(p, op, &lhs, rhs, tok);
+	ir_ref pass, fail;
+	branch(p, lhs, &pass, &fail);
+	if (live(fail))
+		ir_trap(&p->ir, fail, p->mem);
+	p->ctrl = pass;
+}
+
+/* Widen bounds to size_t while rejecting negative signed values. */
+static struct value slice_bound(struct parser *p, struct value v, struct token tok)
+{
+	if (type_is_signed(&p->types, v.type)) {
+		pin(p, v.node);
+		struct value zero = imm_value(v.type, 0, v.begin, v.end, V_ICE);
+		check_slice_bound(p, v, TOKEN_GREATER_EQ, zero, tok);
+		unpin(p, v.node);
+	}
+	return convert(p, v, TY_ULONG);
+}
+
+/* An eXtended C half-open range. A pointer needs an explicit upper bound. */
+static bool parse_slice_range(struct parser *p, struct value *out, struct value low,
+			      struct token open, bool array, struct value count)
+{
+	struct types *ts = &p->types;
+	bool slice = type_kind(ts, out->type) == TY_SLICE;
+	ir_ref base = out->flags & V_LVAL ? out->addr : out->node;
+	struct value high;
+	bool omitted = match_peek(p, TOKEN_RSQUARE);
+	bool ok;
+	pin(p, base);
+	pin(p, low.node);
+	if (omitted) {
+		ok = array || slice;
+		if (slice)
+			high = slice_field(p, *out, true);
+		else if (array)
+			high = count;
+		else
+			error_tok(p, p->tok, "slice range on a pointer requires an upper bound");
+	} else {
+		ok = parse_expression(p, &high);
+		if (ok)
+			rvalue(p, &high);
+	}
+	unpin(p, low.node);
+	unpin(p, base);
+	if (!ok || !expect_closing(p, TOKEN_RSQUARE, "']'", open))
+		return false;
+	if (!type_is_integer(ts, low.type) || !type_is_integer(ts, high.type)) {
+		error_tok(p, open, "slice range bounds must have integer type");
+		return false;
+	}
+	if (!slice && !type_is_pointer(ts, out->type)) {
+		error_value(p, *out, "slice range requires an array, pointer, or slice");
+		return false;
+	}
+	type_id elem = type_base(ts, out->type);
+	if (!type_is_complete(ts, elem) || type_is_vm(ts, elem)
+			|| type_kind(ts, elem) == TY_FUNCTION || type_is_void(ts, elem)) {
+		error_value(p, *out, "slice element type must be a complete, fixed-size object type");
+		return false;
+	}
+	pin(p, base);
+	pin(p, low.node);
+	high = slice_bound(p, high, open);
+	pin(p, high.node);
+	unpin(p, low.node);
+	low = slice_bound(p, low, open);
+	pin(p, low.node);
+	check_slice_bound(p, low, TOKEN_LESS_EQ, high, open);
+	if (!omitted && (array || slice)) {
+		struct value length = slice ? slice_field(p, *out, true) : count;
+		check_slice_bound(p, high, TOKEN_LESS_EQ, length, open);
+	}
+	struct value ptr = slice ? slice_field(p, *out, false) : *out;
+	ptr = pointer_add(p, ptr, low, false, open);
+	pin(p, ptr.node);
+	unpin(p, low.node);
+	unpin(p, high.node);
+	unpin(p, base);
+	combine(p, TOKEN_MINUS, &high, low, open);
+	type_id t = type_slice(ts, elem);
+	*out = make_slice(p, t, ptr, high, out->begin, prev_end(p), out->flags | low.flags | high.flags);
+	unpin(p, ptr.node);
+	ir_kill_if_unused(&p->ir, base);
+	return true;
+}
+
 /* `base[index]` is `*(base + index)` (C11 6.5.2.1). */
 static bool parse_subscript(struct parser *p, struct value *out)
 {
 	struct types *ts = &p->types;
 	struct token open = p->tok;
 	advance(p);
-	rvalue(p, out);
+	bool slice = type_kind(ts, out->type) == TY_SLICE;
+	type_id source_type = out->type;
+	u8 source_flags = out->flags;
+	if (!slice)
+		rvalue(p, out);
 	struct value idx;
-	pin(p, out->node);
-	bool ok = parse_expression(p, &idx);
-	unpin(p, out->node);
+	ir_ref base_ref = out->flags & V_LVAL ? out->addr : out->node;
+	pin(p, base_ref);
+	bool ok = true;
+	if (match_peek(p, TOKEN_COLON) && extended_file(p, file_at(p, open.offset)))
+		idx = imm_value(TY_ULONG, 0, open.offset, open.offset + 1, V_ICE);
+	else
+		ok = parse_expression(p, &idx);
+	if (ok)
+		rvalue(p, &idx);
+	unpin(p, base_ref);
 	if (!ok) {
 		discard(p, *out);
 		return false;
 	}
-	rvalue(p, &idx);
+	if (match_peek(p, TOKEN_COLON) && extended_file(p, file_at(p, open.offset))) {
+		advance(p);
+		bool array = type_is_array(ts, source_type) && type_is_complete(ts, source_type);
+		struct value count = { 0 };
+		if (array) {
+			struct value source = *out;
+			source.type = source_type;
+			source.flags = source_flags;
+			count = array_count(p, source);
+		}
+		if (source_flags & V_STRING) {
+			type_id elem = type_qualified(ts, type_base(ts, out->type), Q_CONST);
+			out->type = type_pointer(ts, elem);
+		}
+		return parse_slice_range(p, out, idx, open, array, count);
+	}
 	if (!expect_closing(p, TOKEN_RSQUARE, "']'", open)) {
 		discard(p, *out);
 		discard(p, idx);
@@ -4147,13 +4402,25 @@ static bool parse_subscript(struct parser *p, struct value *out)
 		base = idx;
 		idx = tmp;
 	}
-	if (!type_is_pointer(ts, base.type)) {
+	if (!slice && !type_is_pointer(ts, base.type)) {
 		error_value(p, base, "subscripted value is not an array or pointer ('%s' invalid)", tname(p, base.type, NULL));
 		return false;
 	}
 	if (!type_is_integer(ts, idx.type)) {
 		error_value(p, idx, "array subscript is not an integer");
 		return false;
+	}
+	if (slice) {
+		pin(p, base_ref);
+		idx = slice_bound(p, idx, open);
+		pin(p, idx.node);
+		struct value length = slice_field(p, base, true);
+		check_slice_bound(p, idx, TOKEN_LESS_THAN, length, open);
+		base = slice_field(p, base, false);
+		unpin(p, idx.node);
+		unpin(p, base_ref);
+		if (base.node != base_ref && idx.node != base_ref)
+			ir_kill_if_unused(&p->ir, base_ref);
 	}
 	type_id elem = type_base(ts, base.type);
 	if (type_is_void(ts, elem) || !type_is_complete(ts, elem)) {
@@ -4303,15 +4570,16 @@ static bool parse_call(struct parser *p, struct value *out)
 				ok = false;
 				break;
 			}
-			rvalue(p, &v);
 			if (prototyped && n < nparams) {
 				type_id pt = ts->params[params + n];
 				if (!convert_implicit(p, &v, pt, CONV_ARG))
 					ok = false;
-			} else if (type_is_float(ts, v.type) && irt(p, v.type).bits == 32) {
-				v = convert(p, v, TY_DOUBLE); /* default argument promotions */
-			} else if (type_is_integer(ts, v.type)) {
-				v = convert(p, v, type_promote(ts, v.type));
+			} else {
+				rvalue(p, &v);
+				if (type_is_float(ts, v.type) && irt(p, v.type).bits == 32)
+					v = convert(p, v, TY_DOUBLE); /* default argument promotions */
+				else if (type_is_integer(ts, v.type))
+					v = convert(p, v, type_promote(ts, v.type));
 			}
 			if (n == cap) {
 				cap *= 2;
@@ -4710,6 +4978,15 @@ static bool parse_cast_inner(struct parser *p, struct value *out)
 	struct value v;
 	if (!parse_cast(p, &v))
 		return false;
+	if (type_kind(&p->types, t) == TY_SLICE) {
+		if (!convert_implicit(p, &v, t, CONV_INIT)) {
+			discard(p, v);
+			return false;
+		}
+		v.begin = open.offset;
+		*out = v;
+		return true;
+	}
 	rvalue(p, &v);
 
 	bool to_void = type_kind(&p->types, t) == TY_VOID;
@@ -5204,6 +5481,7 @@ static bool parse_conditional_inner(struct parser *p, struct value *out)
 	else
 		p->ctrl = ct;
 	bool ok = parse_expression(p, &x);
+	bool x_string = ok && (x.flags & (V_STRING | V_STRING_CHOICE));
 	if (ok)
 		rvalue(p, &x);
 	if (constant && !c.imm)
@@ -5229,6 +5507,7 @@ static bool parse_conditional_inner(struct parser *p, struct value *out)
 	if (constant && c.imm)
 		begin_unevaluated(p, &u);
 	ok = parse_conditional(p, &y);
+	bool y_string = ok && (y.flags & (V_STRING | V_STRING_CHOICE));
 	if (ok)
 		rvalue(p, &y);
 	if (constant && c.imm)
@@ -5261,6 +5540,7 @@ static bool parse_conditional_inner(struct parser *p, struct value *out)
 
 	u8 ice = c.flags & x.flags & y.flags & V_ICE;
 	u8 effect = (c.flags | x.flags | y.flags) & V_EFFECT;
+	u8 string = x_string && y_string && x.type == y.type ? V_STRING_CHOICE : 0;
 	if (constant) {
 		struct value chosen = c.imm ? x : y;
 		/* With value numbering both arms may be the same node: keep the chosen one alive. */
@@ -5270,7 +5550,7 @@ static bool parse_conditional_inner(struct parser *p, struct value *out)
 		*out = convert(p, chosen, t);
 		out->begin = begin;
 		out->end = y.end;
-		out->flags = (u8)(effect | (ice && (out->flags & V_ICE) ? V_ICE : 0));
+		out->flags = (u8)(effect | string | (ice && (out->flags & V_ICE) ? V_ICE : 0));
 		conditional_cleanup(p, &then, &entry, mark);
 		return true;
 	}
@@ -5297,11 +5577,12 @@ static bool parse_conditional_inner(struct parser *p, struct value *out)
 		ir_ref result;
 		if (nlive == 2) {
 			ir_ref vals[2] = { order[0] == 0 ? xn : yn, order[1] == 0 ? xn : yn };
-			result = ir_phi_simplify(&p->ir, ir_phi(&p->ir, p->ctrl, irt(p, t), 2, vals));
+			struct ctype repr = type_kind(&p->types, t) == TY_SLICE ? IR_I64 : irt(p, t);
+			result = ir_phi_simplify(&p->ir, ir_phi(&p->ir, p->ctrl, repr, 2, vals));
 		} else {
 			result = nlive == 1 && order[0] == 0 ? xn : yn;
 		}
-		*out = from_node(p, result, t, begin, y.end, effect);
+		*out = from_node(p, result, t, begin, y.end, effect | string);
 		unpin(p, xn);
 		unpin(p, yn);
 		if (result != xn)
@@ -5364,7 +5645,7 @@ static bool parse_assignment_inner(struct parser *p, struct value *out)
 	if (t.var >= 0)
 		pin(p, lhs.node); /* the old value is needed after parsing the rhs */
 	bool ok = parse_assignment(p, &rhs);
-	if (ok)
+	if (ok && (op != TOKEN_ERROR || type_kind(ts, t.type) != TY_SLICE))
 		rvalue(p, &rhs);
 	if (t.var >= 0)
 		unpin(p, lhs.node);
@@ -5434,10 +5715,11 @@ static bool parse_expression(struct parser *p, struct value *out)
 		discard(p, *out);
 		if (!parse_assignment(p, out))
 			return false;
+		u8 string = out->flags & (V_STRING | V_STRING_CHOICE) ? V_STRING_CHOICE : 0;
 		rvalue(p, out);
 		out->begin = begin;
 		out->var = 0;
-		out->flags = (u8)((out->flags & V_EFFECT) | effect); /* not an ICE */
+		out->flags = (u8)((out->flags & V_EFFECT) | effect | string); /* not an ICE */
 	}
 	return true;
 }
@@ -6510,8 +6792,8 @@ static void parse_return(struct parser *p, struct token kw)
 		p->ctrl = IR_NONE; /* a return all the same: no "control reaches end" follow-up */
 		return;
 	}
-	rvalue(p, &v);
 	if (void_fn) {
+		rvalue(p, &v);
 		if (!is_void(p, v))
 			error_value(p, v, "void function '%.*s' should not return a value", TOK(p, p->fn_name));
 		discard(p, v);
@@ -7570,7 +7852,6 @@ struct init_item {
 struct init_list {
 	struct init_item *v;
 	u32 n, cap;
-	bool is_static;
 	struct value pending; /* an expression parsed ahead (brace elision), used by the next leaf */
 	bool has_pending;
 	u8 bf_offset, bf_width; /* the next leaf is this bit-field */
@@ -7691,6 +7972,18 @@ static bool init_expr(struct parser *p, type_id *t, u32 offset, struct init_list
 		discard(p, v);
 		return true;
 	}
+	if (type_kind(ts, *t) == TY_SLICE) {
+		struct value parts[2];
+		if (slice_array_parts(p, *t, v, parts)) {
+			init_add(p, l, (struct init_item) { .offset = offset, .type = parts[0].type, .v = parts[0] });
+			init_add(p, l, (struct init_item) { .offset = offset + 8, .type = TY_ULONG, .v = parts[1] });
+		} else if (convert_implicit(p, &v, *t, CONV_INIT)) {
+			init_add(p, l, (struct init_item) { .offset = offset, .type = *t, .v = v });
+		} else {
+			discard(p, v);
+		}
+		return true;
+	}
 	rvalue(p, &v);
 	if (type_is_record(ts, *t)) {
 		if (type_unqualified(ts, v.type) != type_unqualified(ts, *t)) {
@@ -7741,6 +8034,7 @@ static bool init_sub(struct parser *p, type_id t, u32 offset, struct init_list *
 	}
 	struct value *v = &l->pending;
 	if ((is_string_array(p, t) && (v->flags & V_STRING))
+			|| (type_kind(ts, t) == TY_SLICE && (type_is_array(ts, v->type) || (v->flags & V_STRING_CHOICE)))
 			|| (type_is_record(ts, t) && type_unqualified(ts, v->type) == type_unqualified(ts, t)))
 		return init_expr(p, &t, offset, l);
 	return init_fill(p, &t, offset, l, false);
@@ -7809,7 +8103,7 @@ static bool init_designated(struct parser *p, type_id t, u32 offset, struct init
 			return false;
 		}
 		u32 off;
-		const struct member *m = type_member(ts, t, symbols_intern(&p->syms, name.offset, name.length), &off);
+		const struct member *m = type_member(ts, t, member_symbol(p, t, name), &off);
 		if (!m) {
 			error_tok(p, name, "field designator '%.*s' does not refer to any field in type '%s'", TOK(p, name),
 				  tname(p, t, NULL));
@@ -7838,7 +8132,7 @@ static i64 designator_position(struct parser *p, type_id t)
 		if (parse_ice(p, &v, "array designator value"))
 			pos = v.imm;
 	} else if (match(p, TOKEN_DOT) && match_peek(p, TOKEN_IDENTIFIER) && type_is_record(ts, t)) {
-		u32 sym = symbols_intern(&p->syms, p->tok.offset, p->tok.length);
+		u32 sym = member_symbol(p, t, p->tok);
 		const struct type *rt = type_get(ts, type_unqualified(ts, t));
 		for (u32 i = 0; i < rt->nmembers; i++)
 			if (ts->members[rt->members + i].symbol == sym)
@@ -7854,9 +8148,9 @@ static bool init_fill(struct parser *p, type_id *tp, u32 offset, struct init_lis
 	struct types *ts = &p->types;
 	type_id t = *tp;
 	bool is_array = type_is_array(ts, t);
-	const struct type *ty = type_get(ts, type_unqualified(ts, t));
-	bool complete = ty->flags & TF_COMPLETE;
-	u32 capacity = is_array ? (complete ? ty->count : UINT32_MAX) : (ty->kind == TY_UNION ? 1 : ty->nmembers);
+	struct type ty = *type_get(ts, type_unqualified(ts, t));
+	bool complete = ty.flags & TF_COMPLETE;
+	u32 capacity = is_array ? (complete ? ty.count : UINT32_MAX) : (ty.kind == TY_UNION ? 1 : ty.nmembers);
 	u32 index = 0, max = 0;
 
 	for (;;) {
@@ -7869,17 +8163,17 @@ static bool init_fill(struct parser *p, type_id *tp, u32 offset, struct init_lis
 			if (!init_designated(p, t, offset, l))
 				return false;
 			index = pos >= 0 ? (u32)pos + 1 : index;
-			if (ty->kind == TY_UNION)
+			if (ty.kind == TY_UNION)
 				index = capacity;
 		} else {
 			/* Unnamed bit-fields are padding: not initialized (C11 6.7.9p9). */
-			while (!is_array && index < capacity && ts->members[ty->members + index].symbol == MEMBER_UNNAMED)
+			while (!is_array && index < capacity && ts->members[ty.members + index].symbol == MEMBER_UNNAMED)
 				index += 1;
 			if (index >= capacity) {
 				if (!braced)
 					break;
 				warning_at(p, p->tok.offset, p->tok.length, "excess elements in %s initializer",
-					   is_array ? "array" : ty->kind == TY_UNION ? "union" : "struct");
+					   is_array ? "array" : ty.kind == TY_UNION ? "union" : "struct");
 				skip_excess(p, l);
 				break;
 			}
@@ -7889,7 +8183,7 @@ static bool init_fill(struct parser *p, type_id *tp, u32 offset, struct init_lis
 				sub = type_base(ts, t);
 				off = offset + index * type_get(ts, sub)->size;
 			} else {
-				const struct member *m = &ts->members[ty->members + index];
+				const struct member *m = &ts->members[ty.members + index];
 				sub = type_qualified(ts, m->type, type_get(ts, t)->quals);
 				off = offset + m->offset;
 				if (m->flags & MF_BITFIELD) {
@@ -8088,7 +8382,7 @@ static void emit_local_init(struct parser *p, ir_ref base, type_id t, struct ini
 
 static void emit_compound_literal(struct parser *p, type_id *t, struct token open, struct value *out, bool *ok)
 {
-	struct init_list l = { .is_static = !p->in_function };
+	struct init_list l = { 0 };
 	*ok = parse_initializer(p, t, &l);
 	u32 end = prev_end(p);
 	if (!p->in_function) {
@@ -8238,7 +8532,7 @@ static void declare_static_object(struct parser *p, struct declspec *ds, struct 
 		ir_reset(&p->ir);
 		p->ctrl = IR_NONE;
 	}
-	struct init_list l = { .is_static = true };
+	struct init_list l = { 0 };
 	type_id t = e->type;
 	bool ok = parse_initializer(p, &t, &l);
 	e = &p->ents[idx];

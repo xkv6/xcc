@@ -82,8 +82,8 @@ Supported language:
   `#line`, `#error`/`#warning`, `#pragma once`, `_Pragma`, predefined
   macros for x86-64 Linux). `__GNUC__` is *not* defined, so glibc's headers
   use their standard C paths; they compile.
-- **eXtended C** (`.xc` files; `.c`/`.h` stay C11): modules, one file
-  each, see "eXtended C" below.
+- **eXtended C** (`.xc` files; `.c`/`.h` stay C11): modules and slices,
+  see "eXtended C" below.
 - Not yet: `_Atomic`, `_Complex`, `_BitInt`, `#pragma pack` (other
   pragmas are ignored), debug information, targets other than x86-64
   Linux.
@@ -641,6 +641,27 @@ make clean
   functions are emitted by their global's name.
 - Tests: `tests/cases/*.xc` (run.sh runs them too), modules under
   `tests/cases/modules/`.
+
+## eXtended C: slices
+
+- `[](T)` is a slice of a complete, fixed-size object type `T`. It has
+  the layout and calling convention of a record with `T *ptr` followed
+  by `size_t len`. A slice can be copied, passed, or returned by value.
+  Use `{ .ptr = p, .len = n }` to initialize one from a pointer and count.
+- `a[lo:hi]` creates a view of the half-open range `[lo, hi)`. The lower
+  bound defaults to zero. For an array or a slice, the upper bound
+  defaults to its length. A raw pointer requires an explicit upper
+  bound, and the caller must ensure its storage covers the range.
+  Invalid ranges and out-of-range slice indices trap at run time.
+  Slices borrow their storage, which must outlive every access.
+- Initialization, assignment, calls with a prototype, returns, and
+  explicit slice casts can convert an array to a compatible slice.
+  `[](const char) s = "hello";` borrows the literal and sets `s.len` to
+  five. The same rule applies to wide and UTF literals using their
+  element types. Only the appended terminator is excluded, so embedded
+  NULs count. Conditional expressions selecting between literals of
+  the same element type carry the selected length into a slice context.
+  Ordinary C string and array contexts use the C rules.
 
 ## The build system (read before touching `project.c`)
 
