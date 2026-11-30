@@ -94,6 +94,8 @@ struct global {
 	u8 dropped;          /* a string literal only used to initialize a char array: not emitted */
 	u8 is_thread_local;
 	u8 is_string;
+	u8 interrupt;
+	const char *section;
 	u32 align;           /* _Alignas (0: the type's) */
 	u8 *data;            /* initial bytes (NULL: all zero) */
 	struct reloc *relocs;
@@ -285,6 +287,9 @@ struct parser {
 	type_id ret_type;
 	struct token fn_name;
 	u32 nreturns;
+	u32 debug_depth;
+	bool asm_memory;   /* this function contains a memory operand */
+	u32 asm_write_only; /* offset + 1 of a direct write-only operand name */
 	bool in_function;
 	i32 last_param;    /* entity of the last named parameter, or -1 (va_start) */
 	u32 nparams_ir;    /* Params of the function, including a hidden struct return pointer */
@@ -427,6 +432,8 @@ static const char *imm_text(struct parser *p, type_id t, i64 imm, char *buf)
 static void advance(struct parser *p)
 {
 	p->prev = p->tok;
+	if (p->ir.debug)
+		p->ir.source_offset = p->prev.offset + 1;
 	for (;;) {
 		p->tok = lexer_next(&p->lex);
 		if (p->tok.type != TOKEN_ERROR)
@@ -477,6 +484,8 @@ static void restore_lex(struct parser *p, struct lex_state s)
 	p->lex = s.lex;
 	p->tok = s.tok;
 	p->prev = s.prev;
+	if (p->ir.debug)
+		p->ir.source_offset = s.prev.offset + 1;
 }
 
 /*
@@ -2077,6 +2086,18 @@ static bool is_volatile_type(struct parser *p, type_id t)
 	return type_get(&p->types, t)->quals & Q_VOLATILE;
 }
 
+static bool is_atomic_type(struct parser *p, type_id t)
+{
+	return type_get(&p->types, t)->quals & Q_ATOMIC;
+}
+
+static ir_ref atomic_effect(struct parser *p, u32 desc, ir_ref addr, ir_ref value, ir_ref expected, struct ctype result)
+{
+	ir_ref tuple = ir_atomic(&p->ir, p->ctrl, p->mem, desc, addr, value, expected);
+	set_mem(p, ir_proj(&p->ir, tuple, 0, IR_MEM));
+	return result.kind == IRT_NONE ? IR_NONE : ir_proj(&p->ir, tuple, 1, result);
+}
+
 /* Load a scalar of type `t` from `addr` in the current memory state. */
 static struct value load_scalar(struct parser *p, ir_ref addr, type_id t, u32 begin, u32 end)
 {
@@ -2084,7 +2105,9 @@ static struct value load_scalar(struct parser *p, ir_ref addr, type_id t, u32 be
 	if (!live(p->ctrl))
 		return imm_value(type_unqualified(&p->types, t), 0, begin, end, 0); /* unreachable: any value */
 	ir_ref r;
-	if (is_volatile_type(p, t)) {
+	if (is_atomic_type(p, t)) {
+		r = atomic_effect(p, ir_atomic_desc(AT_LOAD, it.bits / 8, MO_SEQ_CST), addr, IR_NONE, IR_NONE, it);
+	} else if (is_volatile_type(p, t)) {
 		/* Volatile accesses are ordered in the memory chain and never removed. */
 		ir_ref tuple = ir_load_volatile(&p->ir, p->ctrl, p->mem, addr, it);
 		set_mem(p, ir_proj(&p->ir, tuple, 0, IR_MEM));
@@ -2259,7 +2282,10 @@ static void store_to(struct parser *p, ir_ref addr, type_id t, struct value v)
 	ir_ref value = materialize(p, v);
 	if (type_is_pointer(ts, t))
 		ir_escape(&p->ir, value); /* a stored address may be read back by anyone */
-	set_mem(p, ir_store(&p->ir, p->ctrl, p->mem, addr, value, is_volatile_type(p, t)));
+	if (is_atomic_type(p, t))
+		atomic_effect(p, ir_atomic_desc(AT_STORE, irt(p, t).bits / 8, MO_SEQ_CST), addr, value, IR_NONE, (struct ctype){0});
+	else
+		set_mem(p, ir_store(&p->ir, p->ctrl, p->mem, addr, value, is_volatile_type(p, t)));
 }
 
 /* addr + offset, as an i64 address. */
@@ -2387,7 +2413,8 @@ enum storage {
 
 struct declspec {
 	type_id type;
-	u8 storage;
+	u8 storage, interrupt;
+	const char *section;
 	u32 storage_offset, storage_length;
 	bool is_inline, is_noreturn, is_thread_local;
 	u32 align;          /* _Alignas (0: none) */
@@ -2400,6 +2427,113 @@ static bool spelled(struct parser *p, struct token t, const char *word)
 {
 	usize n = strlen(word);
 	return t.length == n && !memcmp(p->lex.source + t.offset, word, n);
+}
+
+static bool is_attribute(struct parser *p, struct token t)
+{
+	return t.type == TOKEN_IDENTIFIER && (spelled(p, t, "__attribute__") || spelled(p, t, "__attribute"));
+}
+
+/* Decode adjacent ordinary strings without emitting a C string object. */
+static const char *attribute_string(struct parser *p)
+{
+	if (p->tok.type != TOKEN_STRING) {
+		error_expected(p, "string literal");
+		return NULL;
+	}
+	struct lex_state start = save_lex(p);
+	size_t capacity = 1;
+	while (p->tok.type == TOKEN_STRING) {
+		capacity += p->tok.length;
+		advance(p);
+	}
+	restore_lex(p, start);
+	char *value = xmalloc(capacity);
+	u32 length = 0;
+	bool ok = true;
+	while (p->tok.type == TOKEN_STRING) {
+		struct token t = p->tok;
+		const char *bytes = p->lex.source + t.offset;
+		if (literal_encoding(p, t) != ENC_PLAIN) {
+			error_tok(p, t, "expected an ordinary string literal");
+			ok = false;
+		}
+		for (u32 i = 0; ok && i < t.length;) {
+			bool ucn;
+			i64 c = literal_char(p, bytes, &i, t.length, t.offset, 255, true, &ucn);
+			if (c <= 0) {
+				if (!c)
+					error_tok(p, t, "embedded null in string literal");
+				ok = false;
+			} else if (ucn) {
+				length += utf8_encode((u32)c, (u8 *)value + length);
+			} else {
+				value[length++] = (char)c;
+			}
+		}
+		advance(p);
+	}
+	const char *out = ok ? keep_name(p, value, length) : NULL;
+	free(value);
+	return out;
+}
+
+static bool parse_attribute(struct parser *p, struct declspec *ds)
+{
+	advance(p);
+	if (!expect(p, TOKEN_LPAREN, "'('") || !expect(p, TOKEN_LPAREN, "'('"))
+		return false;
+	do {
+		struct token attr = p->tok;
+		if (spelled(p, attr, "section") || spelled(p, attr, "__section__")) {
+			advance(p);
+			if (!expect(p, TOKEN_LPAREN, "'('"))
+				return false;
+			const char *section = attribute_string(p);
+			if (!section || !expect(p, TOKEN_RPAREN, "')'"))
+				return false;
+			if (!*section || (ds->section && strcmp(ds->section, section))) {
+				error_tok(p, attr, "invalid or conflicting section attribute");
+				return false;
+			}
+			ds->section = section;
+		} else if (spelled(p, attr, "interrupt") || spelled(p, attr, "__interrupt__")) {
+			advance(p);
+			u8 mode = p->opt->riscv ? IRQ_RV_MACHINE : IRQ_X86;
+			if (match(p, TOKEN_LPAREN)) {
+				if (!p->opt->riscv || p->tok.type != TOKEN_STRING ||
+				    (!spelled(p, p->tok, "machine") && !spelled(p, p->tok, "supervisor"))) {
+					error_tok(p, p->tok, "interrupt mode must be 'machine' or 'supervisor' on RV64");
+					parser_sync(p);
+					return false;
+				}
+				mode = spelled(p, p->tok, "machine") ? IRQ_RV_MACHINE : IRQ_RV_SUPERVISOR;
+				advance(p);
+				if (!expect(p, TOKEN_RPAREN, "')'"))
+					return false;
+			}
+			if (ds->interrupt && ds->interrupt != mode) {
+				error_tok(p, attr, "conflicting interrupt attributes");
+				return false;
+			}
+			ds->interrupt = mode;
+		} else {
+			error_tok(p, attr, "unsupported GNU attribute '%.*s'", TOK(p, attr));
+			parser_sync(p);
+			return false;
+		}
+	} while (match(p, TOKEN_COMMA));
+	return expect(p, TOKEN_RPAREN, "')'") && expect(p, TOKEN_RPAREN, "')'");
+}
+
+static void set_section(struct parser *p, struct global *g, const char *section, struct token name)
+{
+	if (!section)
+		return;
+	if (g->section && strcmp(g->section, section))
+		error_tok(p, name, "conflicting section attributes for '%.*s'", TOK(p, name));
+	else
+		g->section = section;
 }
 
 static u32 member_symbol(struct parser *p, type_id t, struct token name)
@@ -2754,8 +2888,14 @@ static bool parse_record(struct parser *p, struct declspec *ds, bool is_union, t
 				break;
 			}
 			struct member bf = { 0 };
-			if (match(p, TOKEN_COLON) && !parse_bitfield_width(p, mname, mt, &bf))
-				ok = false;
+			if (match(p, TOKEN_COLON)) {
+				if (is_atomic_type(p, mt)) {
+					error_tok(p, mname, "bit-field cannot have atomic type");
+					ok = false;
+				}
+				if (!parse_bitfield_width(p, mname, mt, &bf))
+					ok = false;
+			}
 			if (!mname.length) {
 				if (!(bf.flags & MF_BITFIELD))
 					break; /* reported by parse_bitfield_width */
@@ -2988,10 +3128,24 @@ static bool parse_declspec(struct parser *p, struct declspec *ds, bool allow_sto
 			continue;
 		}
 		case TOKEN_ATOMIC:
-			error_tok(p, t, "'%.*s' is not supported yet", TOK(p, t));
 			advance(p);
-			if (match_peek(p, TOKEN_LPAREN))
-				skip_group(p);
+			if (!match_peek(p, TOKEN_LPAREN)) {
+				quals |= Q_ATOMIC;
+				continue;
+			}
+			if (base) {
+				error_tok(p, t, "cannot combine '_Atomic(type)' with another type specifier");
+				return false;
+			}
+			struct token open = p->tok;
+			advance(p);
+			if (!parse_type_name(p, &other) || !expect_closing(p, TOKEN_RPAREN, "')'", open))
+				return false;
+			if (type_get(&p->types, other)->quals)
+				error_tok(p, t, "'_Atomic(type)' requires an unqualified type");
+			quals |= Q_ATOMIC;
+			base = B_OTHER;
+			first = t;
 			continue;
 		case TOKEN_VOID: add = B_VOID; break;
 		case TOKEN_CHAR: add = B_CHAR; break;
@@ -3071,6 +3225,11 @@ static bool parse_declspec(struct parser *p, struct declspec *ds, bool allow_sto
 				skip_group(p); /* typeof(...), _BitInt(N) */
 			continue;
 		case TOKEN_IDENTIFIER:
+			if (is_attribute(p, t)) {
+				if (!parse_attribute(p, ds))
+					return false;
+				continue;
+			}
 			if (!base && !nlong && !nshort && !nsigned && !nunsigned && is_typedef_name(p, t)) {
 				i32 e = lookup(p, t);
 				other = e >= 0 ? p->ents[e].type : builtin_va_type(p);
@@ -3146,6 +3305,10 @@ done:;
 			t = nunsigned ? TY_UINT : TY_INT;
 	}
 
+	if ((quals & Q_ATOMIC) && !type_is_integer(&p->types, t) && !type_is_pointer(&p->types, t)) {
+		error_tok(p, first, "'_Atomic' requires a supported integer or pointer type");
+		quals &= ~Q_ATOMIC;
+	}
 	ds->type = type_qualified(&p->types, t, quals);
 	return true;
 }
@@ -3575,6 +3738,252 @@ static bool func_name(struct parser *p, struct token tok, struct value *out)
 	return true;
 }
 
+static struct value pointer_add(struct parser *p, struct value ptr, struct value idx, bool negate, struct token op_tok);
+
+/* Scalar GCC-compatible builtins. The parser keeps every operand live until
+ * the argument list is complete, including operands with side effects. */
+static const struct atomic_builtin {
+	const char *name;
+	u8 op, nargs;
+	bool return_new;
+	bool scale_pointer;
+} atomic_builtins[] = {
+	{ "load_n", AT_LOAD, 2, false, false }, { "store_n", AT_STORE, 3, false, false },
+	{ "exchange_n", AT_EXCHANGE, 3, false, false }, { "compare_exchange_n", AT_CAS, 6, false, false },
+	{ "fetch_add", AT_ADD, 3, false, false }, { "fetch_sub", AT_SUB, 3, false, false },
+	{ "fetch_and", AT_AND, 3, false, false }, { "fetch_or", AT_OR, 3, false, false },
+	{ "fetch_xor", AT_XOR, 3, false, false }, { "fetch_nand", AT_NAND, 3, false, false },
+	{ "add_fetch", AT_ADD, 3, true, false }, { "sub_fetch", AT_SUB, 3, true, false },
+	{ "and_fetch", AT_AND, 3, true, false }, { "or_fetch", AT_OR, 3, true, false },
+	{ "xor_fetch", AT_XOR, 3, true, false }, { "nand_fetch", AT_NAND, 3, true, false },
+	{ "thread_fence", AT_FENCE, 1, false, false }, { "signal_fence", AT_SIGNAL_FENCE, 1, false, false },
+	{ "c_fetch_add", AT_ADD, 3, false, true }, { "c_fetch_sub", AT_SUB, 3, false, true },
+};
+
+static u8 atomic_binary(u8 op)
+{
+	static const u8 operators[] = {
+		[AT_ADD] = NODE_ADD, [AT_SUB] = NODE_SUB, [AT_AND] = NODE_AND,
+		[AT_OR] = NODE_OR, [AT_XOR] = NODE_XOR, [AT_NAND] = NODE_AND,
+	};
+	return operators[op];
+}
+
+static bool atomic_order(struct parser *p, struct value v, u32 *order)
+{
+	if (!type_is_integer(&p->types, v.type)) {
+		error_value(p, v, "atomic memory order must have integer type");
+		return false;
+	}
+	if (is_imm(v) && (u64)v.imm > MO_SEQ_CST) {
+		error_value(p, v, "invalid atomic memory order");
+		return false;
+	}
+	*order = is_imm(v) ? (u32)v.imm : MO_SEQ_CST;
+	return true;
+}
+
+static bool parse_atomic_builtin(struct parser *p, struct token name, const struct atomic_builtin *builtin, struct value *out)
+{
+	struct types *ts = &p->types;
+	struct token open = p->tok;
+	advance(p);
+	struct value args[6];
+	u32 n = 0, order, failure = MO_RELAXED;
+	bool ok = false, cas = builtin->op == AT_CAS, fence = builtin->op >= AT_FENCE;
+	for (; n < builtin->nargs;) {
+		if ((n && !expect(p, TOKEN_COMMA, "','")) || !parse_assignment(p, &args[n]))
+			goto done;
+		rvalue(p, &args[n]);
+		pin(p, args[n++].node);
+	}
+	if (!expect_closing(p, TOKEN_RPAREN, "')'", open))
+		goto done;
+	u32 oi = cas ? 4 : n - 1;
+	if (!atomic_order(p, args[oi], &order) || (cas && !atomic_order(p, args[5], &failure)))
+		goto done;
+	if ((builtin->op == AT_LOAD && (order == MO_RELEASE || order == MO_ACQ_REL)) ||
+	    (builtin->op == AT_STORE && (order == MO_CONSUME || order == MO_ACQUIRE || order == MO_ACQ_REL)) ||
+	    (cas && (failure == MO_RELEASE || failure == MO_ACQ_REL ||
+		     (is_imm(args[oi]) && is_imm(args[5]) &&
+		      (failure > order || (order == MO_RELEASE && failure != MO_RELAXED)))))) {
+		error_tok(p, name, "invalid memory order for atomic operation");
+		goto done;
+	}
+	if (cas && !type_is_scalar(ts, args[3].type)) {
+		error_value(p, args[3], "weak compare-exchange argument must have scalar type");
+		goto done;
+	}
+	if (cas && (!is_imm(args[oi]) || !is_imm(args[5])))
+		order = failure = MO_SEQ_CST;
+	type_id t = TY_VOID, result = TY_VOID;
+	ir_ref addr = IR_NONE, operand = IR_NONE, expected = IR_NONE;
+	struct value desired = { 0 };
+	u32 bytes = 0;
+	if (!fence) {
+		if (!type_is_pointer(ts, args[0].type)) {
+			error_value(p, args[0], "atomic operation requires a pointer");
+			goto done;
+		}
+		type_id qualified = type_base(ts, args[0].type);
+		t = type_unqualified(ts, qualified);
+		if ((!type_is_integer(ts, t) && !type_is_pointer(ts, t)) ||
+		    (builtin->op != AT_LOAD && (type_get(ts, qualified)->quals & Q_CONST))) {
+			error_value(p, args[0], "atomic operation requires a suitable integer or pointer object");
+			goto done;
+		}
+		if (builtin->op >= AT_AND && builtin->op <= AT_NAND && !type_is_integer(ts, t)) {
+			error_value(p, args[0], "atomic bitwise operation requires an integer object");
+			goto done;
+		}
+		if (t == TY_BOOL && (builtin->op == AT_ADD || builtin->op == AT_SUB || builtin->op == AT_NAND)) {
+			error_value(p, args[0], "operation is unsupported on a boolean atomic object");
+			goto done;
+		}
+		bytes = type_get(ts, t)->size;
+		result = cas ? TY_BOOL : builtin->op == AT_STORE ? TY_VOID : t;
+		addr = materialize(p, args[0]);
+		pin(p, addr);
+		if (cas) {
+			if (!type_is_pointer(ts, args[1].type) ||
+			    type_unqualified(ts, type_base(ts, args[1].type)) != t ||
+			    (type_get(ts, type_base(ts, args[1].type))->quals & (Q_CONST | Q_ATOMIC))) {
+				error_value(p, args[1], "compare exchange requires a writable pointer to the expected value");
+				goto release;
+			}
+			expected = materialize(p, args[1]);
+			pin(p, expected);
+		}
+		if (builtin->op != AT_LOAD) {
+			desired = args[cas ? 2 : 1];
+			type_id input = type_is_pointer(ts, t) && (builtin->op == AT_ADD || builtin->op == AT_SUB) ? TY_ULONG : t;
+			if (!convert_implicit(p, &desired, input, CONV_ASSIGN))
+				goto release;
+			if (input != t && builtin->scale_pointer) {
+				struct value zero = imm_value(t, 0, args[0].begin, args[0].end, 0);
+				desired = pointer_add(p, zero, desired, false, name);
+			}
+			operand = materialize(p, desired);
+			if (type_is_pointer(ts, t))
+				ir_escape(&p->ir, operand);
+		}
+	}
+	if (live(p->ctrl)) {
+		if (builtin->return_new)
+			pin(p, operand);
+		u32 desc = ir_atomic_desc(builtin->op, bytes, order) | failure << 24;
+		struct ctype it = result == TY_VOID ? (struct ctype){0} : irt(p, result);
+		ir_ref r = atomic_effect(p, desc, addr, operand, expected, it);
+		if (builtin->return_new) {
+			unpin(p, operand);
+			r = ir_binary(&p->ir, atomic_binary(builtin->op), r, operand);
+			if (builtin->op == AT_NAND)
+				r = ir_unary(&p->ir, NODE_NOT, it, r);
+		}
+		*out = r ? from_node(p, r, result, name.offset, prev_end(p), V_EFFECT)
+			 : imm_value(TY_VOID, 0, name.offset, prev_end(p), V_EFFECT);
+	} else {
+		*out = imm_value(result, 0, name.offset, prev_end(p), V_EFFECT);
+	}
+	ok = true;
+release:
+	unpin(p, expected);
+	unpin(p, addr);
+done:
+	while (n) {
+		unpin(p, args[--n].node);
+		if (!ok)
+			discard(p, args[n]);
+	}
+	return ok;
+}
+
+static const struct kernel_builtin {
+	const char *name;
+	u8 op, nargs, target, width;
+	type_id result, args[2]; /* TY_VOID denotes an immediate selector */
+} kernel_builtins[] = {
+	{ "cpu_relax", K_RELAX, 0, 0, 0, TY_VOID, { 0 } },
+	{ "io_fence", K_IO_FENCE, 0, 0, 0, TY_VOID, { 0 } },
+	{ "irq_save", K_IRQ_SAVE, 0, 0, 0, TY_ULONG, { 0 } },
+	{ "irq_restore", K_IRQ_RESTORE, 1, 0, 0, TY_VOID, { TY_ULONG } },
+	{ "irq_disable", K_IRQ_DISABLE, 0, 0, 0, TY_VOID, { 0 } },
+	{ "irq_enable", K_IRQ_ENABLE, 0, 0, 0, TY_VOID, { 0 } },
+	{ "wait_for_interrupt", K_WAIT, 0, 0, 0, TY_VOID, { 0 } },
+	{ "in8", K_X86_IN, 1, 1, 1, TY_UCHAR, { TY_USHORT } },
+	{ "in16", K_X86_IN, 1, 1, 2, TY_USHORT, { TY_USHORT } },
+	{ "in32", K_X86_IN, 1, 1, 4, TY_UINT, { TY_USHORT } },
+	{ "out8", K_X86_OUT, 2, 1, 1, TY_VOID, { TY_USHORT, TY_UCHAR } },
+	{ "out16", K_X86_OUT, 2, 1, 2, TY_VOID, { TY_USHORT, TY_USHORT } },
+	{ "out32", K_X86_OUT, 2, 1, 4, TY_VOID, { TY_USHORT, TY_UINT } },
+	{ "read_cr", K_X86_READ_CR, 1, 1, 0, TY_ULONG, { TY_VOID } },
+	{ "write_cr", K_X86_WRITE_CR, 2, 1, 0, TY_VOID, { TY_VOID, TY_ULONG } },
+	{ "invlpg", K_X86_INVLPG, 1, 1, 0, TY_VOID, { TY_ULONG } },
+	{ "read_msr", K_X86_RDMSR, 1, 1, 0, TY_ULONG, { TY_UINT } },
+	{ "write_msr", K_X86_WRMSR, 2, 1, 0, TY_VOID, { TY_UINT, TY_ULONG } },
+	{ "read_csr", K_RV_READ_CSR, 1, 2, 0, TY_ULONG, { TY_VOID } },
+	{ "write_csr", K_RV_WRITE_CSR, 2, 2, 0, TY_VOID, { TY_VOID, TY_ULONG } },
+	{ "set_csr", K_RV_SET_CSR, 2, 2, 0, TY_ULONG, { TY_VOID, TY_ULONG } },
+	{ "clear_csr", K_RV_CLEAR_CSR, 2, 2, 0, TY_ULONG, { TY_VOID, TY_ULONG } },
+	{ "sfence_vma", K_RV_SFENCE_VMA, 2, 2, 0, TY_VOID, { TY_ULONG, TY_ULONG } },
+	{ "fence_i", K_RV_FENCE_I, 0, 2, 0, TY_VOID, { 0 } },
+};
+
+static bool parse_kernel_builtin(struct parser *p, struct token name, const struct kernel_builtin *builtin, struct value *out)
+{
+	struct token open = p->tok;
+	advance(p);
+	if (builtin->target && builtin->target != (p->opt->riscv ? 2 : 1)) {
+		error_tok(p, name, "kernel builtin is unavailable on this target");
+		parser_sync(p);
+		return false;
+	}
+	u32 immediate = builtin->width, n = 0;
+	ir_ref inputs[2] = { 0 };
+	bool ok = false;
+	for (u32 i = 0; i < builtin->nargs; i++) {
+		struct value v;
+		if (i && !expect(p, TOKEN_COMMA, "','"))
+			goto done;
+		if (builtin->args[i] == TY_VOID) {
+			if (!parse_ice(p, &v, "register number"))
+				goto done;
+			if ((u64)v.imm > 4095 || (builtin->target == 1 && v.imm != 0 && v.imm != 2 &&
+			    v.imm != 3 && v.imm != 4 && v.imm != 8)) {
+				error_value(p, v, "invalid control register number");
+				goto done;
+			}
+			immediate = (u32)v.imm;
+		} else {
+			if (!parse_assignment(p, &v))
+				goto done;
+			if (!convert_implicit(p, &v, builtin->args[i], CONV_ARG)) {
+				discard(p, v);
+				goto done;
+			}
+			inputs[n] = materialize(p, v);
+			pin(p, inputs[n++]);
+		}
+	}
+	if (!expect_closing(p, TOKEN_RPAREN, "')'", open))
+		goto done;
+	*out = imm_value(builtin->result, 0, name.offset, prev_end(p), V_EFFECT);
+	if (live(p->ctrl)) {
+		struct ctype type = builtin->result == TY_VOID ? (struct ctype){0} : irt(p, builtin->result);
+		ir_ref r = atomic_effect(p, builtin->op | immediate << 8, inputs[0], inputs[1], IR_NONE, type);
+		if (r)
+			*out = from_node(p, r, builtin->result, name.offset, prev_end(p), V_EFFECT);
+	}
+	ok = true;
+done:
+	while (n) {
+		unpin(p, inputs[--n]);
+		if (!ok)
+			ir_kill_if_unused(&p->ir, inputs[n]);
+	}
+	return ok;
+}
+
 static bool parse_identifier(struct parser *p, struct value *out)
 {
 	struct token name = p->tok;
@@ -3591,6 +4000,38 @@ static bool parse_identifier(struct parser *p, struct value *out)
 	if (index < 0 && name.length > 10 && !memcmp(p->lex.source + name.offset, "__builtin_", 10) && match_peek(p, TOKEN_LPAREN)
 			&& bit_builtin(p, name) >= 0)
 		return parse_bit_builtin(p, name, out);
+	if (index < 0 && name.length > 9 && !memcmp(p->lex.source + name.offset, "__atomic_", 9) && match_peek(p, TOKEN_LPAREN)) {
+		const char *suffix = p->lex.source + name.offset + 9;
+		for (u32 i = 0; i < sizeof(atomic_builtins) / sizeof(atomic_builtins[0]); i++) {
+			const struct atomic_builtin *builtin = &atomic_builtins[i];
+			if (strlen(builtin->name) == name.length - 9 && !memcmp(suffix, builtin->name, name.length - 9))
+				return parse_atomic_builtin(p, name, builtin, out);
+		}
+	}
+
+	if (index < 0 && name.length > 14 && !memcmp(p->lex.source + name.offset, "__builtin_xcc_", 14) && match_peek(p, TOKEN_LPAREN)) {
+		const char *suffix = p->lex.source + name.offset + 14;
+		for (u32 i = 0; i < sizeof(kernel_builtins) / sizeof(kernel_builtins[0]); i++) {
+			const struct kernel_builtin *builtin = &kernel_builtins[i];
+			if (strlen(builtin->name) == name.length - 14 && !memcmp(suffix, builtin->name, name.length - 14))
+				return parse_kernel_builtin(p, name, builtin, out);
+		}
+	}
+
+	if (index < 0 && (spelled(p, name, "__builtin_trap") || spelled(p, name, "__builtin_unreachable")) &&
+	    match_peek(p, TOKEN_LPAREN)) {
+		struct token open = p->tok;
+		advance(p);
+		if (!expect_closing(p, TOKEN_RPAREN, "')'", open))
+			return false;
+		if (live(p->ctrl)) {
+			ir_trap(&p->ir, p->ctrl, p->mem);
+			p->ctrl = IR_NONE;
+		}
+		*out = imm_value(TY_VOID, 0, name.offset, prev_end(p), V_EFFECT);
+		return true;
+	}
+
 	if (index < 0 && is_qualified(p, name)) {
 		/* (in a C file, the qualified name itself was the error) */
 		if (extended_file(p, file_at(p, name.offset)))
@@ -3638,7 +4079,7 @@ static bool parse_identifier(struct parser *p, struct value *out)
 	}
 
 	/* A register variable read; `x = ...` is a write, not a read. */
-	if (!match_peek(p, TOKEN_EQ)) {
+	if (!match_peek(p, TOKEN_EQ) && p->asm_write_only != begin + 1) {
 		e->used = true;
 		if (!e->init && !p->unevaluated && live(p->ctrl)) {
 			warning_at(p, begin, name.length, "variable '%.*s' is uninitialized when used here", TOK(p, name));
@@ -3964,6 +4405,9 @@ static void combine_pointers(struct parser *p, enum token_type op, struct value 
 			     struct token op_tok, bool compare);
 static struct value pointer_add(struct parser *p, struct value ptr, struct value idx, bool negate, struct token op_tok);
 
+static bool atomic_update(struct parser *p, const struct target *t, struct value rhs, struct token tok,
+			  enum token_type op, bool postfix, struct value *out);
+
 /* ++x, --x, x++, x--: x = x +/- 1; the value is the new or the old one. */
 static bool increment(struct parser *p, struct value *v, struct token op_tok, bool postfix)
 {
@@ -3976,6 +4420,18 @@ static bool increment(struct parser *p, struct value *v, struct token op_tok, bo
 	struct target t;
 	if (!require_modifiable(p, *v, &t))
 		return false;
+
+	if (is_atomic_type(p, t.qtype)) {
+		struct value one = imm_value(TY_INT, 1, op_tok.offset, op_tok.offset + op_tok.length, 0);
+		enum token_type op = t.type == TY_BOOL ? (is_inc ? TOKEN_PIPE : TOKEN_HAT)
+						      : (is_inc ? TOKEN_PLUS : TOKEN_MINUS);
+		pin(p, t.addr);
+		bool ok = atomic_update(p, &t, one, op_tok, op, postfix, v);
+		unpin(p, t.addr);
+		if (ok)
+			v->flags = V_EFFECT;
+		return ok;
+	}
 
 	u32 begin = postfix ? v->begin : op_tok.offset;
 	pin(p, t.addr);
@@ -4589,6 +5045,14 @@ static bool parse_call(struct parser *p, struct value *out)
 	i32 callee_ent = out->var ? (i32)out->var - 1 : -1;
 	advance(p);
 	rvalue(p, out);
+
+	if (out->node && ir_node(&p->ir, out->node)->op == NODE_GLOBAL &&
+	    p->globals[ir_node(&p->ir, out->node)->u.value].interrupt) {
+		error_value(p, *out, "interrupt handler cannot be called as an ordinary function");
+		skip_to_rparen(p);
+		match(p, TOKEN_RPAREN);
+		return false;
+	}
 
 	if (!type_is_pointer(ts, out->type) || type_kind(ts, type_base(ts, out->type)) != TY_FUNCTION) {
 		error_value(p, *out, "called object type '%s' is not a function or function pointer", tname(p, out->type, NULL));
@@ -5670,6 +6134,82 @@ static enum token_type compound_operator(enum token_type t)
 }
 
 /* `=` and compound assignment (right-associative, C11 6.5.16). */
+static bool atomic_update(struct parser *p, const struct target *t, struct value rhs, struct token tok,
+			  enum token_type op, bool postfix, struct value *out)
+{
+	struct types *ts = &p->types;
+	struct ir *ir = &p->ir;
+	struct ctype it = irt(p, t->type);
+	bool ptr = type_is_pointer(ts, t->type), integer = type_is_integer(ts, rhs.type);
+	u8 rmw = op == TOKEN_PLUS ? AT_ADD : op == TOKEN_MINUS ? AT_SUB :
+		 op == TOKEN_AND ? AT_AND : op == TOKEN_PIPE ? AT_OR : op == TOKEN_HAT ? AT_XOR : AT_LOAD;
+	bool fast = rmw != AT_LOAD && integer && (!ptr || rmw == AT_ADD || rmw == AT_SUB) &&
+		    (t->type != TY_BOOL || (rmw >= AT_AND && rmw <= AT_XOR && rhs.type == TY_BOOL) ||
+		     tok.type == TOKEN_PLUS_PLUS || tok.type == TOKEN_MINUS_MINUS);
+	if (!live(p->ctrl)) {
+		*out = imm_value(t->type, 0, rhs.begin, rhs.end, 0);
+		if (ptr && integer && (op == TOKEN_PLUS || op == TOKEN_MINUS))
+			*out = pointer_add(p, *out, rhs, op == TOKEN_MINUS, tok);
+		else
+			combine(p, op, out, rhs, tok);
+		return convert_implicit(p, out, t->type, CONV_ASSIGN);
+	}
+	if (fast) {
+		if (ptr) {
+			struct value zero = imm_value(t->type, 0, rhs.begin, rhs.end, 0);
+			rhs = pointer_add(p, zero, rhs, false, tok);
+		} else {
+			rhs = convert(p, rhs, t->type);
+		}
+		ir_ref delta = materialize(p, rhs);
+		if (!postfix)
+			pin(p, delta);
+		ir_ref r = atomic_effect(p, ir_atomic_desc(rmw, it.bits / 8, MO_SEQ_CST),
+					 t->addr, delta, IR_NONE, it);
+		if (!postfix) {
+			unpin(p, delta);
+			r = ir_binary(ir, atomic_binary(rmw), r, delta);
+		}
+		*out = from_node(p, r, t->type, rhs.begin, rhs.end, V_EFFECT);
+		return true;
+	}
+
+	/* Promotions and arithmetic without a hardware RMW operation use a
+	 * compare-exchange retry loop. Evaluate the right-hand operand once. */
+	pin(p, rhs.node);
+	ir_ref expected = ir_slot(ir, it.bits / 8, it.bits / 8);
+	pin(p, expected);
+	ir_ref initial = atomic_effect(p, ir_atomic_desc(AT_LOAD, it.bits / 8, MO_RELAXED),
+				       t->addr, IR_NONE, IR_NONE, it);
+	set_mem(p, ir_store(ir, p->ctrl, p->mem, expected, initial, false));
+	ir_ref loop = ir_loop(ir, p->ctrl);
+	ir_ref inputs[2] = { p->mem, IR_NONE };
+	ir_ref mem = ir_phi(ir, loop, IR_MEM, 2, inputs);
+	set_mem(p, mem);
+	p->ctrl = loop;
+	ir_ref cur = ir_load(ir, loop, mem, expected, it);
+	struct value v = from_node(p, cur, t->type, rhs.begin, rhs.end, 0);
+	combine(p, op, &v, rhs, tok);
+	unpin(p, rhs.node);
+	if (!convert_implicit(p, &v, t->type, CONV_ASSIGN)) {
+		unpin(p, expected);
+		return false;
+	}
+	ir_ref desired = materialize(p, v);
+	if (ptr)
+		ir_escape(ir, desired);
+	ir_ref result = atomic_effect(p, ir_atomic_desc(AT_CAS, it.bits / 8, MO_SEQ_CST),
+				      t->addr, desired, expected, IR_I8);
+	unpin(p, expected);
+	ir_ref test = ir_if(ir, p->ctrl, result);
+	p->ctrl = ir_cproj(ir, test, 0);
+	ir_ref retry = ir_cproj(ir, test, 1);
+	ir_set_input(ir, loop, 1, retry);
+	ir_set_input(ir, mem, 2, p->mem);
+	*out = from_node(p, desired, t->type, rhs.begin, rhs.end, V_EFFECT);
+	return true;
+}
+
 static bool parse_assignment_inner(struct parser *p, struct value *out)
 {
 	struct types *ts = &p->types;
@@ -5701,6 +6241,16 @@ static bool parse_assignment_inner(struct parser *p, struct value *out)
 	if (!ok) {
 		unpin(p, t.addr);
 		return false;
+	}
+
+	if (op != TOKEN_ERROR && is_atomic_type(p, t.qtype)) {
+		bool updated = atomic_update(p, &t, rhs, op_tok, op, false, out);
+		unpin(p, t.addr);
+		if (updated) {
+			out->begin = lhs.begin;
+			out->flags = V_EFFECT;
+		}
+		return updated;
 	}
 
 	if (op != TOKEN_ERROR) {
@@ -6705,19 +7255,8 @@ static void define_label(struct parser *p, struct token name)
 		label_open(p, l);
 }
 
-static void parse_goto(struct parser *p, struct token kw)
+static void goto_label(struct parser *p, struct token name)
 {
-	if (!match_peek(p, TOKEN_IDENTIFIER)) {
-		if (match_peek(p, TOKEN_STAR))
-			error_tok(p, p->tok, "indirect goto (a GNU extension) is not supported");
-		else
-			error_expected(p, "identifier");
-		parser_sync(p);
-		return;
-	}
-	(void)kw;
-	struct token name = p->tok;
-	advance(p);
 	u32 sym = symbols_intern(&p->syms, name.offset, name.length);
 	u32 li = label_index(p, sym, name);
 	struct label *l = &p->labels[li];
@@ -6769,6 +7308,21 @@ static void parse_goto(struct parser *p, struct token kw)
 		}
 	}
 	p->ctrl = IR_NONE;
+}
+
+static void parse_goto(struct parser *p)
+{
+	if (!match_peek(p, TOKEN_IDENTIFIER)) {
+		if (match_peek(p, TOKEN_STAR))
+			error_tok(p, p->tok, "indirect goto (a GNU extension) is not supported");
+		else
+			error_expected(p, "identifier");
+		parser_sync(p);
+		return;
+	}
+	struct token name = p->tok;
+	advance(p);
+	goto_label(p, name);
 	expect_semicolon(p, "after goto statement");
 }
 
@@ -6924,11 +7478,341 @@ static void parse_compound(struct parser *p, struct token open, bool new_scope)
 	expect_closing(p, TOKEN_RCURLY, "'}'", open);
 }
 
+struct asm_parse {
+	struct ir_asm as;
+	struct target outputs[IR_ASM_MAX];
+	ir_ref args[IR_ASM_MAX];
+	struct token labels[IR_ASM_MAX];
+	u8 nargs;
+};
+
+static bool asm_keyword(struct parser *p, struct token t)
+{
+	return t.type == TOKEN_IDENTIFIER && (spelled(p, t, "__asm__") || spelled(p, t, "__asm"));
+}
+
+static bool asm_qualifier(struct parser *p, struct token t)
+{
+	return t.type == TOKEN_VOLATILE || t.type == TOKEN_INLINE ||
+		spelled(p, t, "__volatile__") || spelled(p, t, "__volatile") ||
+		spelled(p, t, "__inline__") || spelled(p, t, "__inline");
+}
+
+static struct token asm_open(struct parser *p, struct lexer *lex)
+{
+	struct token t = lexer_next(lex);
+	while (asm_qualifier(p, t))
+		t = lexer_next(lex);
+	return t;
+}
+
+static bool asm_statement(struct parser *p, struct token t)
+{
+	if (asm_keyword(p, t))
+		return true;
+	if (t.type != TOKEN_IDENTIFIER || !spelled(p, t, "asm") || lookup(p, t) >= 0)
+		return false;
+	struct lexer look = p->lex;
+	struct token next = asm_open(p, &look);
+	return next.type == TOKEN_GOTO ||
+		(next.type == TOKEN_LPAREN && lexer_next(&look).type == TOKEN_STRING);
+}
+
+static bool asm_immediate(struct parser *p, char c, i64 v)
+{
+	switch (c) {
+	case 'n': case 'i': case 'g': return true;
+	case 'I': return p->opt->riscv ? v >= -2048 && v <= 2047 : v >= 0 && v <= 31;
+	case 'J': return p->opt->riscv ? !v : v >= 0 && v <= 63;
+	case 'K': return p->opt->riscv ? v >= 0 && v <= 31 : v >= -128 && v <= 127;
+	case 'N': return !p->opt->riscv && v >= 0 && v <= 255;
+	default: return false;
+	}
+}
+
+static bool asm_operand(struct parser *p, struct asm_parse *pasm, bool output)
+{
+	struct ir_asm *as = &pasm->as;
+	struct token at = p->tok;
+	if (as->nops == IR_ASM_MAX) {
+		error_tok(p, at, "too many inline assembly operands");
+		return false;
+	}
+	struct ir_asm_operand *op = &as->operands[as->nops];
+	op->output = output;
+	op->tie = -1;
+	if (match(p, TOKEN_LSQUARE)) {
+		if (p->tok.type != TOKEN_IDENTIFIER) {
+			error_expected(p, "operand name");
+			return false;
+		}
+		op->name = keep_name(p, p->lex.source + p->tok.offset, p->tok.length);
+		advance(p);
+		if (!expect(p, TOKEN_RSQUARE, "']'"))
+			return false;
+		for (u32 i = 0; i < as->nops; i++) {
+			if (as->operands[i].name && !strcmp(as->operands[i].name, op->name)) {
+				error_tok(p, at, "duplicate inline assembly operand name");
+				return false;
+			}
+		}
+	}
+	const char *constraint = attribute_string(p);
+	if (!constraint || !expect(p, TOKEN_LPAREN, "'('"))
+		return false;
+	bool read = !output || *constraint == '+';
+	op->read_write = output && read;
+	if (output) {
+		if (*constraint != '=' && *constraint != '+') {
+			error_tok(p, at, "inline assembly output constraint requires '=' or '+'");
+			return false;
+		}
+		constraint++;
+		if (*constraint == '&')
+			constraint++; /* all independent registers are allocated distinctly */
+	}
+	struct value v;
+	u32 saved_write = p->asm_write_only;
+	if (!read) {
+		struct lexer lex = p->lex;
+		struct token name = p->tok;
+		u32 groups = 0;
+		while (name.type == TOKEN_LPAREN) {
+			groups++;
+			name = lexer_next(&lex);
+		}
+		if (name.type == TOKEN_IDENTIFIER) {
+			struct token end = lexer_next(&lex);
+			while (groups && end.type == TOKEN_RPAREN) {
+				groups--;
+				end = lexer_next(&lex);
+			}
+			if (!groups && end.type == TOKEN_RPAREN)
+				p->asm_write_only = name.offset + 1;
+		}
+	}
+	bool parsed = parse_expression(p, &v);
+	p->asm_write_only = saved_write;
+	if (!parsed)
+		return false;
+	pin(p, v.node);
+	pin(p, v.addr);
+	bool ok = false;
+	if (!expect(p, TOKEN_RPAREN, "')'"))
+		goto finish;
+	if (!output && ((*constraint >= '0' && *constraint <= '9') || *constraint == '[')) {
+		i32 tie = -1;
+		if (*constraint == '[') {
+			size_t n = strlen(constraint);
+			for (u32 i = 0; n >= 3 && constraint[n - 1] == ']' && i < as->nops; i++)
+				if (as->operands[i].name && strlen(as->operands[i].name) == n - 2 &&
+				    !memcmp(as->operands[i].name, constraint + 1, n - 2))
+					tie = (i32)i;
+		} else {
+			char *end;
+			long i = strtol(constraint, &end, 10);
+			if (!*end && i >= 0 && i < as->nops)
+				tie = (i32)i;
+		}
+		if (tie < 0 || !as->operands[tie].output || as->operands[tie].input ||
+		    as->operands[tie].constraint == 'm') {
+			error_tok(p, at, "invalid matching inline assembly constraint");
+			goto finish;
+		}
+		for (u32 i = 0; i < as->nops; i++) {
+			if (as->operands[i].tie == tie) {
+				error_tok(p, at, "duplicate matching inline assembly constraint");
+				goto finish;
+			}
+		}
+		op->tie = (i8)tie;
+		op->constraint = as->operands[tie].constraint;
+	}
+	struct target *out = &pasm->outputs[as->nops];
+	if (output && !require_modifiable(p, v, out))
+		goto finish;
+	/* A memory operand preserves its C lvalue and passes its address. */
+	if (op->tie < 0 && !strcmp(constraint, "m")) {
+		if (!(v.flags & V_LVAL) || !v.addr || v.bit_width) {
+			error_value(p, v, "inline assembly memory operand requires an addressable lvalue");
+			goto finish;
+		}
+		op->constraint = 'm';
+		op->input = 3 + pasm->nargs;
+		pasm->args[pasm->nargs++] = v.addr;
+		pin(p, v.addr);
+		ir_escape(&p->ir, v.addr);
+		ok = true;
+		goto finish;
+	}
+	struct value val = v;
+	if (read)
+		rvalue(p, &val);
+	pin(p, val.node);
+	type_id t = output ? out->type : val.type;
+	struct types *ts = &p->types;
+	if (!type_is_integer(ts, t) && !type_is_pointer(ts, t)) {
+		error_value(p, v, "inline assembly register and immediate operands require integer or pointer type");
+		goto reg_done;
+	}
+	op->size = (u8)type_get(ts, t)->size;
+	if (op->tie >= 0 && op->size != as->operands[op->tie].size) {
+		error_value(p, v, "inline assembly matching operands have different widths");
+		goto reg_done;
+	}
+	if (op->tie < 0) {
+		u32 sym;
+		i64 addend;
+		bool symbolic = !is_imm(val) && val.node && ir_address_constant(&p->ir, val.node, &sym, &addend)
+			&& !p->ir.symbols[sym].is_thread_local;
+		for (const char *c = constraint; !output && *c; c++) {
+			if ((is_imm(val) && asm_immediate(p, *c, val.imm)) ||
+			    (symbolic && (*c == 'i' || *c == 's'))) {
+				op->constraint = 'i';
+				break;
+			}
+		}
+		for (const char *c = constraint; !op->constraint && *c; c++) {
+			if (*c == 'r' || *c == 'g' || (!p->opt->riscv && strchr("abcdSDq", *c))) {
+				op->constraint = *c == 'g' ? 'r' : *c;
+				break;
+			}
+		}
+	}
+	if (!op->constraint || strchr(constraint, ',')) {
+		error_tok(p, at, "unsupported inline assembly constraint '%s'", constraint);
+		goto reg_done;
+	}
+	if (output)
+		pin(p, out->addr);
+	if (read) {
+		op->input = 3 + pasm->nargs;
+		ir_ref arg = materialize(p, val);
+		pasm->args[pasm->nargs++] = arg;
+		pin(p, arg);
+		ir_escape(&p->ir, arg);
+	}
+	ok = true;
+reg_done:
+	unpin(p, val.node);
+finish:
+	unpin(p, v.addr);
+	unpin(p, v.node);
+	if (ok)
+		as->nops++;
+	return ok;
+}
+
+static void parse_inline_asm(struct parser *p)
+{
+	struct token kw = p->tok;
+	advance(p);
+	while (asm_qualifier(p, p->tok))
+		advance(p);
+	bool jumps = match(p, TOKEN_GOTO);
+	struct token open = p->tok;
+	if (!expect(p, TOKEN_LPAREN, "'('"))
+		return;
+	struct asm_parse *pasm = xcalloc(1, sizeof(*pasm));
+	struct ir_asm *as = &pasm->as;
+	as->offset = kw.offset;
+	as->text = attribute_string(p);
+	if (!as->text)
+		goto done;
+	for (u32 list = 0; list < 3 && match(p, TOKEN_COLON); list++) {
+		as->extended = true;
+		if (match_peek(p, TOKEN_COLON) || match_peek(p, TOKEN_RPAREN))
+			continue;
+		do {
+			if (list < 2) {
+				if (!asm_operand(p, pasm, list == 0))
+					goto done;
+			} else {
+				if (as->nclobbers == IR_ASM_MAX) {
+					error_tok(p, p->tok, "too many inline assembly clobbers");
+					goto done;
+				}
+				const char *x = attribute_string(p);
+				if (!x)
+					goto done;
+				as->clobbers[as->nclobbers++] = x;
+			}
+		} while (match(p, TOKEN_COMMA));
+	}
+	if (jumps) {
+		if (!expect(p, TOKEN_COLON, "':' before asm goto labels"))
+			goto done;
+		do {
+			struct token label = p->tok;
+			if (!match(p, TOKEN_IDENTIFIER)) {
+				error_tok(p, label, "expected label in asm goto");
+				goto done;
+			}
+			if (as->nlabels == IR_ASM_MAX) {
+				error_tok(p, label, "too many asm goto labels");
+				goto done;
+			}
+			const char *name = keep_name(p, p->lex.source + label.offset, label.length);
+			for (u32 i = 0; i < as->nlabels; i++) {
+				if (!strcmp(name, as->labels[i])) {
+					error_tok(p, label, "duplicate asm goto label");
+					goto done;
+				}
+			}
+			pasm->labels[as->nlabels] = label;
+			as->labels[as->nlabels++] = name;
+		} while (match(p, TOKEN_COMMA));
+	}
+	if (!expect_closing(p, TOKEN_RPAREN, "')'", open))
+		goto done;
+	if (live(p->ctrl)) {
+		ir_ref tuple = ir_asm(&p->ir, p->ctrl, p->mem, as, pasm->args, pasm->nargs);
+		pin(p, tuple);
+		set_mem(p, ir_proj(&p->ir, tuple, 0, IR_MEM));
+		for (u32 i = 0; i < as->nops; i++) {
+			struct ir_asm_operand *op = &as->operands[i];
+			if (!op->output || op->constraint == 'm')
+				continue;
+			struct target *t = &pasm->outputs[i];
+			ir_ref r = ir_proj(&p->ir, tuple, i + 1, irt(p, t->type));
+			assign_to(p, t, from_node(p, r, t->type, kw.offset, prev_end(p), 0));
+		}
+		if (as->nlabels) {
+			ir_ref selector = ir_proj(&p->ir, tuple, as->nops + 1, IR_I32);
+			pin(p, selector);
+			for (u32 i = 0; i < as->nlabels; i++) {
+				ir_ref eq = ir_binary(&p->ir, NODE_EQ, selector, ir_const(&p->ir, IR_I32, i + 1));
+				ir_ref test = ir_if(&p->ir, p->ctrl, eq);
+				p->ctrl = ir_cproj(&p->ir, test, 0);
+				goto_label(p, pasm->labels[i]);
+				p->ctrl = ir_cproj(&p->ir, test, 1);
+			}
+			unpin(p, selector);
+		}
+		unpin(p, tuple);
+	} else {
+		for (u32 i = 0; i < as->nlabels; i++)
+			goto_label(p, pasm->labels[i]);
+	}
+	expect_semicolon(p, "after inline assembly");
+done:
+	for (u32 i = 0; i < as->nops; i++)
+		if (as->operands[i].output && as->operands[i].constraint != 'm')
+			unpin(p, pasm->outputs[i].addr);
+	while (pasm->nargs)
+		unpin(p, pasm->args[--pasm->nargs]);
+	free(pasm);
+}
+
 static void parse_statement_inner(struct parser *p)
 {
 	struct token t = p->tok;
 	struct value v;
 
+	if (asm_statement(p, t)) {
+		parse_inline_asm(p);
+		return;
+	}
 	switch (t.type) {
 	case TOKEN_SEMICOLON:
 		advance(p);
@@ -6978,7 +7862,7 @@ static void parse_statement_inner(struct parser *p)
 		return;
 	case TOKEN_GOTO:
 		advance(p);
-		parse_goto(p, t);
+		parse_goto(p);
 		return;
 	case TOKEN_RCURLY:
 		error_tok(p, t, "expected statement");
@@ -7279,6 +8163,8 @@ static type_id parse_declarator_rec(struct parser *p, type_id base, struct decla
 				q |= Q_VOLATILE;
 			else if (match(p, TOKEN_RESTRICT))
 				q |= Q_RESTRICT;
+			else if (match(p, TOKEN_ATOMIC))
+				q |= Q_ATOMIC;
 			else
 				break;
 		}
@@ -7559,6 +8445,43 @@ static bool unary_after(const char *word, u32 len)
 	return false;
 }
 
+static void scan_asm(struct parser *p, u32 after)
+{
+	struct lexer lex = p->lex;
+	lex.pos = after;
+	struct token open = asm_open(p, &lex);
+	bool jumps = open.type == TOKEN_GOTO;
+	if (jumps)
+		open = lexer_next(&lex);
+	if (open.type != TOKEN_LPAREN || lexer_next(&lex).type != TOKEN_STRING)
+		return;
+	u32 depth = 1, list = 0;
+	while (depth && list < (jumps ? 5u : 3u)) {
+		struct token t = lexer_next(&lex);
+		switch (t.type) {
+		case TOKEN_LPAREN: depth++; break;
+		case TOKEN_RPAREN: depth--; break;
+		case TOKEN_COLON: list += depth == 1; break;
+		case TOKEN_STRING:
+			if (depth == 1 && (list == 1 || list == 2)) {
+				const char *s = lex.source + t.offset;
+				if (memchr(s, 'm', t.length) || memchr(s, '\\', t.length))
+					p->asm_memory = true;
+			}
+			break;
+		case TOKEN_IDENTIFIER:
+			if (depth == 1 && list == 4) {
+				u32 sym = symbols_intern(&p->syms, t.offset, t.length);
+				u32 li = label_index(p, sym, t);
+				p->labels[li].total++;
+			}
+			break;
+		case TOKEN_END: case TOKEN_ERROR: return;
+		default: break;
+		}
+	}
+}
+
 static void scan_address_taken(struct parser *p)
 {
 	/*
@@ -7568,6 +8491,7 @@ static void scan_address_taken(struct parser *p)
 	 * over-approximates. The source is NUL-terminated (SC_END). Also counts
 	 * the gotos to each label.
 	 */
+	p->asm_memory = false;
 	const char *src = p->lex.source;
 	u32 i = p->tok.offset, depth = 1;
 	bool binary = false; /* would a `&` here be the binary operator? */
@@ -7641,6 +8565,10 @@ static void scan_address_taken(struct parser *p)
 			while (scan_class[(u8)src[i]] == SC_IDENT)
 				i++;
 			u32 len = i - start;
+			if ((len == 7 && !memcmp(src + start, "__asm__", 7)) ||
+			    (len == 5 && !memcmp(src + start, "__asm", 5)) ||
+			    (len == 3 && !memcmp(src + start, "asm", 3)))
+				scan_asm(p, i);
 			binary = !unary_after(src + start, len);
 			if (len == 4 && !memcmp(src + start, "goto", 4)) {
 				/* Count the gotos per label: the ones after its definition jump back. */
@@ -7678,7 +8606,7 @@ static bool needs_memory(struct parser *p, type_id t, u32 sym)
 	struct types *ts = &p->types;
 	if (p->opt->riscv && ts->va_list_tag && type_unqualified(ts, t) == builtin_va_type(p))
 		return true;
-	return address_taken(p, sym) || type_is_array(ts, t) || type_is_record(ts, t) || is_volatile_type(p, t);
+	return (p->ir.debug && p->scope_depth == p->debug_depth) || p->asm_memory || address_taken(p, sym) || type_is_array(ts, t) || type_is_record(ts, t) || is_volatile_type(p, t) || is_atomic_type(p, t);
 }
 
 /* A stack slot for a local variable (remembered for diagnostics); `align` 0: the type's. */
@@ -7694,6 +8622,18 @@ static ir_ref local_slot_aligned(struct parser *p, type_id t, struct token name,
 			p->capslotnames *= 2;
 		p->slot_names = xrealloc(p->slot_names, p->capslotnames * sizeof(*p->slot_names));
 		memset(p->slot_names + old, 0, (p->capslotnames - old) * sizeof(*p->slot_names));
+	}
+	if (p->ir.debug && p->scope_depth == p->debug_depth && name.length && ty->align <= 16 && align <= 16) {
+		struct ir *ir = &p->ir;
+		if (ir->ndebug_vars == ir->capdebug_vars) {
+			ir->capdebug_vars = ir->capdebug_vars ? ir->capdebug_vars * 2 : 16;
+			ir->debug_vars = xrealloc(ir->debug_vars, ir->capdebug_vars * sizeof(*ir->debug_vars));
+		}
+		i32 e = lookup(p, name);
+		ir->debug_vars[ir->ndebug_vars++] = (struct ir_debug_var) {
+			name.offset, name.length, t, index, e >= 0 && p->ents[e].is_param
+		};
+		ir_escape(ir, slot);
 	}
 	p->slot_names[index] = name;
 	return slot;
@@ -7739,13 +8679,43 @@ static void eval_param_vlas(struct parser *p, struct declarator *d)
 	restore_lex(p, body);
 }
 
-static void parse_function_body(struct parser *p, struct declarator *d, struct token open)
+static bool valid_interrupt_signature(struct parser *p, struct declarator *d, u8 mode)
+{
+	struct types *ts = &p->types;
+	bool valid = type_is_void(ts, type_get(ts, d->type)->base) && !d->variadic;
+	if (mode == IRQ_X86) {
+		valid = valid && (d->nparams == 1 || d->nparams == 2) && type_is_pointer(ts, d->params[0].type);
+		if (valid && d->nparams == 2) {
+			type_id code = d->params[1].type;
+			valid = type_is_integer(ts, code) && !type_is_signed(ts, code) && type_get(ts, code)->size == 8;
+		}
+	} else {
+		valid = valid && d->nparams == 0;
+	}
+	if (!valid)
+		error_tok(p, d->name, "invalid interrupt handler signature");
+	return valid;
+}
+
+static void parse_function_body(struct parser *p, struct declarator *d, struct token open, u8 interrupt, const char *section)
 {
 	struct ir *ir = &p->ir;
 	struct types *ts = &p->types;
 	u32 errors_before = p->d->errors;
 
 	ir_reset(ir);
+	ir->section = section;
+	ir->debug_decl = d->name.offset;
+	ir->debug_name_length = d->name.length;
+	ir->debug_type = d->type;
+	ir->source_offset = open.offset + 1;
+	if (interrupt) {
+		if (!p->opt->general_regs_only || (!p->opt->riscv && !p->opt->no_red_zone))
+			error_tok(p, d->name, "interrupt handler requires %s",
+				  p->opt->riscv ? "-mgeneral-regs-only" : "-mgeneral-regs-only and -mno-red-zone");
+		if (valid_interrupt_signature(p, d, interrupt))
+			ir->interrupt = interrupt == IRQ_X86 && d->nparams == 2 ? IRQ_X86_ERROR : interrupt;
+	}
 	p->ctrl = ir_start(ir);
 	p->mem = IR_NONE;
 	set_mem(p, ir_initial_memory(ir));
@@ -7780,6 +8750,7 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 	/* Parameters share the scope of the function's outermost block. */
 	p->fn_base = p->nents;
 	scope_push(p);
+	p->debug_depth = p->scope_depth;
 	u32 index = 0;
 	if (type_is_record(ts, p->ret_type))
 		p->sret = ir_param(ir, IR_I64, index++); /* hidden: where to put the result */
@@ -7853,15 +8824,22 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 	ir_strength_reduce(ir);
 	ir_remove_dead(ir);
 	if (p->opt->general_regs_only && p->d->errors == errors_before) {
-		/* (whatever made it: arithmetic, conversions, calls, functions inlined) */
-		for (ir_ref r = 1; r < ir->count; r++) {
+		/* An unused ABI parameter or an aggregate passed in SSE can touch
+		 * floating-point state without leaving a live floating-point node. */
+		bool fp = false;
+		for (u32 a = 0; !fp && a < ir->nargs; a++)
+			fp = ir->args[a].type.kind == IRT_FLOAT;
+		for (u32 a = 0; !fp && a < ir->nsigs; a++)
+			fp = ir->sigs[a].ret.type.kind == IRT_FLOAT;
+		for (u32 a = 0; !fp && a < ir->nfields; a++)
+			fp = ir->fields[a].type.kind == IRT_FLOAT;
+		for (ir_ref r = 1; !fp && r < ir->count; r++) {
 			const struct ir_node *n = ir_node(ir, r);
-			if (n->op != NODE_DEAD && n->type.kind == IRT_FLOAT) {
-				error_tok(p, d->name, "'%.*s' uses floating point, which -mgeneral-regs-only forbids", (int)d->name.length,
-					  p->lex.source + d->name.offset);
-				break;
-			}
+			fp = n->op != NODE_DEAD && (n->type.kind == IRT_FLOAT || (n->op == NODE_VLOAD && n->type.bits == 80));
 		}
+		if (fp)
+			error_tok(p, d->name, "'%.*s' uses floating point, which -mgeneral-regs-only forbids",
+				  (int)d->name.length, p->lex.source + d->name.offset);
 	}
 
 	if (p->d->errors == errors_before && p->d->errors == 0) {
@@ -7871,7 +8849,7 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 			p->symbols[g].readonly_integer = p->globals[g].is_static && ir_readonly_integer(ir);
 		}
 		/* small enough to inline at the calls that follow */
-		if (e >= 0 && p->ents[e].global >= 0 && !p->opt->no_inline) {
+		if (e >= 0 && p->ents[e].global >= 0 && !p->opt->no_inline && !ir->interrupt) {
 			u32 gi = (u32)p->ents[e].global;
 			if (gi >= p->capinlinable) {
 				u32 cap = gi + 64;
@@ -8329,20 +9307,6 @@ static bool parse_initializer(struct parser *p, type_id *t, struct init_list *l)
 	return init_expr(p, t, 0, l);
 }
 
-/* Is `r` an address constant: a global (plus a constant offset)? */
-static bool address_constant(struct parser *p, ir_ref r, u32 *global, i64 *offset)
-{
-	*offset = 0;
-	while (ir_node(&p->ir, r)->op == NODE_ADD && ir_is_const(&p->ir, ir_in(&p->ir, r, 1))) {
-		*offset += ir_node(&p->ir, ir_in(&p->ir, r, 1))->u.value;
-		r = ir_in(&p->ir, r, 0);
-	}
-	if (ir_node(&p->ir, r)->op != NODE_GLOBAL)
-		return false;
-	*global = (u32)ir_node(&p->ir, r)->u.value;
-	return true;
-}
-
 /* Static initializers become bytes and relocations; they must be constant. */
 static void emit_static_init(struct parser *p, u32 g, struct init_list *l)
 {
@@ -8354,7 +9318,7 @@ static void emit_static_init(struct parser *p, u32 g, struct init_list *l)
 		if (it->length) {
 			u32 sg;
 			i64 off;
-			if (address_constant(p, it->v.addr, &sg, &off)) {
+			if (ir_address_constant(&p->ir, it->v.addr, &sg, &off)) {
 				memcpy(data, p->globals[sg].data + off, it->length);
 				p->globals[sg].dropped = true;
 			}
@@ -8386,7 +9350,7 @@ static void emit_static_init(struct parser *p, u32 g, struct init_list *l)
 		}
 		u32 sym;
 		i64 off;
-		if (type_is_pointer(ts, it->type) && address_constant(p, it->v.node, &sym, &off)) {
+		if (type_is_pointer(ts, it->type) && ir_address_constant(&p->ir, it->v.node, &sym, &off)) {
 			global_add_reloc(p, g, it->offset, sym, off);
 			continue;
 		}
@@ -8406,7 +9370,7 @@ static void emit_local_init(struct parser *p, ir_ref base, type_id t, struct ini
 		struct init_item *it = &l->v[i];
 		u32 sg;
 		i64 off;
-		if (it->length && it->length <= 64 && address_constant(p, it->v.addr, &sg, &off)) {
+		if (it->length && it->length <= 64 && ir_address_constant(&p->ir, it->v.addr, &sg, &off)) {
 			/* A short string: store its bytes (8 at a time; the zeros are already there). */
 			const u8 *bytes = p->globals[sg].data + off;
 			p->globals[sg].dropped = true;
@@ -8554,6 +9518,7 @@ static void declare_static_object(struct parser *p, struct declspec *ds, struct 
 
 	struct entity *e = &p->ents[idx];
 	struct global *gl = &p->globals[e->global];
+	set_section(p, gl, ds->section, d->name);
 	if (!is_extern || match_peek(p, TOKEN_EQ))
 		gl->defined = true;
 	if (ds->align > gl->align)
@@ -8785,6 +9750,7 @@ static bool check_object_specifiers(struct parser *p, struct declspec *ds, struc
 static void parse_init_declarators(struct parser *p, struct declspec *ds_in, bool file_scope, struct token start)
 {
 	struct declspec ds = *ds_in;
+	const struct declspec original = ds;
 	struct types *ts = &p->types;
 	if (match(p, TOKEN_SEMICOLON)) {
 		if (!ds.declared_tag)
@@ -8795,12 +9761,25 @@ static void parse_init_declarators(struct parser *p, struct declspec *ds_in, boo
 		error_at(p, ds.storage_offset, ds.storage_length, "illegal storage class on file-scoped variable");
 
 	for (bool first = true;; first = false) {
+		ds = original;
 		struct declarator d;
 		if (!parse_declarator(p, &ds, &d, NAME_REQUIRED)) {
 			if (file_scope)
 				sync_top(p);
 			return;
 		}
+		while (is_attribute(p, p->tok)) {
+			if (!parse_attribute(p, &ds)) {
+				free(d.params);
+				return;
+			}
+		}
+		u8 interrupt = ds.interrupt;
+		if (ds.section && (ds.storage == SC_TYPEDEF ||
+		    (type_kind(ts, d.type) != TY_FUNCTION && !file_scope && ds.storage != SC_STATIC && ds.storage != SC_EXTERN)))
+			error_tok(p, d.name, "section attribute requires a function or an object with static storage");
+		if (interrupt && (type_kind(ts, d.type) != TY_FUNCTION || ds.storage == SC_TYPEDEF))
+			error_tok(p, d.name, "interrupt attribute applies only to functions");
 		check_object_specifiers(p, &ds, &d, file_scope);
 
 		if (type_kind(ts, d.type) == TY_FUNCTION) {
@@ -8839,11 +9818,21 @@ static void parse_init_declarators(struct parser *p, struct declspec *ds_in, boo
 					sync_top(p);
 					return;
 				}
-				declare_function(p, &d, definition, ds.storage == SC_STATIC);
+				i32 declared = declare_function(p, &d, definition, ds.storage == SC_STATIC);
+				if (declared >= 0) {
+					struct global *fn = &p->globals[p->ents[declared].global];
+					if (interrupt && fn->interrupt && interrupt != fn->interrupt)
+						error_tok(p, d.name, "conflicting interrupt attributes");
+					if (interrupt)
+						fn->interrupt = interrupt;
+					interrupt = fn->interrupt;
+					set_section(p, fn, ds.section, d.name);
+					ds.section = fn->section;
+				}
 				if (definition) {
 					struct token open = p->tok;
 					advance(p);
-					parse_function_body(p, &d, open); /* checked even after a conflict */
+					parse_function_body(p, &d, open, interrupt, ds.section); /* checked even after a conflict */
 					free(d.params);
 					return;
 				}
@@ -8918,6 +9907,9 @@ static void emit_globals(struct parser *p)
 			.name = p->symbols[g].name, .name_length = p->symbols[g].length,
 			.size = size, .align = align, .data = gl->data, .relocs = relocs, .nrelocs = gl->nrelocs,
 			.is_static = gl->is_static, .is_thread_local = gl->is_thread_local,
+			.section = gl->section,
+			.debug_type = gl->type, .debug_decl = gl->decl_offset,
+			.debug_name_length = gl->is_string ? 0 : gl->decl_length,
 			.is_readonly = gl->is_string || (type_get(ts, elem)->quals & Q_CONST),
 		};
 		if (p->d->errors == 0 && p->emit_global)
@@ -8943,6 +9935,7 @@ bool parse_translation_unit(const char *source, u32 size, struct diag *d, const 
 	symbols_init(&p.syms, source);
 	types_init(&p.types, source);
 	ir_init(&p.ir);
+	p.ir.debug = opt->debug;
 	p.ir.on_subsume = on_subsume;
 	p.ir.on_subsume_ctx = &p;
 	p.ir.inline_lookup = inline_lookup;
@@ -8961,6 +9954,8 @@ bool parse_translation_unit(const char *source, u32 size, struct diag *d, const 
 			advance(&p); /* guarantee progress after an error */
 	}
 	emit_globals(&p);
+	if (!d->errors && opt->finish_debug)
+		opt->finish_debug(ctx, &p.types);
 
 	for (u32 g = 0; g < p.nglobals; g++) {
 		free(p.globals[g].data);

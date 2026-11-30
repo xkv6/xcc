@@ -72,6 +72,8 @@ void diag_add_line(struct diag *d, u32 offset, u32 nl, u32 line, u32 file);
 /* A diagnostic at a position in one of the files (while preprocessing). */
 void diag_report_file(struct diag *d, enum diag_kind kind, u32 file, u32 offset, u32 length, const char *fmt, va_list ap);
 
+struct source_location { u32 file, line, column; }; /* file is a zero-based diagnostic file index */
+struct source_location diag_location(struct diag *d, u32 offset);
 void diag_report(struct diag *d, enum diag_kind kind, u32 offset, u32 length, const char *fmt, va_list ap);
 void diag_error(struct diag *d, u32 offset, u32 length, const char *fmt, ...);
 void diag_warning(struct diag *d, u32 offset, u32 length, const char *fmt, ...);

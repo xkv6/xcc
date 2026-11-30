@@ -1,0 +1,10 @@
+tests/cases/diag_inline_asm.c:3:27: error: use of undeclared label 'missing'
+    3 | 	__asm__ goto ("" : : : : missing);
+      | 	                         ^~~~~~~
+tests/cases/diag_inline_asm.c:8:6: error: section attribute requires a function or an object with static storage
+    8 | 	int x __attribute__((section(".local")));
+      | 	    ^
+tests/cases/diag_inline_asm.c:12:5: error: conflicting section attributes for 'placed'
+   12 | int placed __attribute__((section(".second")));
+      |     ^~~~~~
+exit: 1

@@ -1,0 +1,10 @@
+tests/cases/diag_atomics.c:1:9: error: '_Atomic' requires a supported integer or pointer type
+    1 | typedef _Atomic(double) unsupported;
+      |         ^~~~~~~
+tests/cases/diag_atomics.c:4:9: error: invalid memory order for atomic operation
+    4 | 	return __atomic_load_n(p, 3 );
+      | 	       ^~~~~~~~~~~~~~~
+tests/cases/diag_atomics.c:8:2: error: kernel builtin is unavailable on this target
+    8 | 	__builtin_xcc_read_csr(0);
+      | 	^~~~~~~~~~~~~~~~~~~~~~
+exit: 1

@@ -326,6 +326,7 @@ struct summary {
 	u32 nrefs, caprefs;
 	struct strv roots;            /* assembly: the symbols it uses (they are used) */
 	struct strv imports;          /* the modules it imports (their files: compiled with the artifact) */
+	bool linker_refs;             /* inline asm or linker-script entry points */
 };
 
 static void summary_free(struct summary *s)
@@ -478,6 +479,8 @@ static bool summary_write(const char *path, const struct summary *s)
 		fwrite(&len, 4, 1, f);
 		fwrite(s->imports.v[i], 1, len, f);
 	}
+	n = s->linker_refs;
+	fwrite(&n, 4, 1, f);
 	return fclose(f) == 0;
 }
 
@@ -563,6 +566,10 @@ static bool summary_read(const char *path, struct summary *s)
 		at += len;
 		strv_add(&s->imports, name);
 		free(name);
+	}
+	if (ok) {
+		TAKE(&n, 4);
+		s->linker_refs = n != 0;
 	}
 #undef TAKE
 	free(data);
@@ -846,6 +853,11 @@ static bool assemble(struct job *j, const char *tmp, FILE *diag, struct compile_
 	return ok;
 }
 
+static void on_linker_refs(void *ctx)
+{
+	job_summary(ctx)->linker_refs = true;
+}
+
 static void compile_job(struct job *j, struct pp_cache *cache, u32 index)
 {
 	if (manifest_hit(j)) {
@@ -864,6 +876,7 @@ static void compile_job(struct job *j, struct pp_cache *cache, u32 index)
 		proj.note_call = on_call;
 		proj.note_def = on_def;
 		proj.note_ref = on_ref;
+		proj.note_linker_refs = on_linker_refs;
 		proj.frontend_only = true;
 	} else {
 		proj.external_graph = j->table ? on_external : NULL;
@@ -1384,8 +1397,12 @@ static void reach_program(struct graph *g, u32 xi)
 	seen[xi] = 1;
 	collect_links(g, xi, order, &nl, seen);
 	bool known = true;
-	for (u32 i = 0; i < nl; i++)
-		known &= !g->a[order[i]].co.no_whole_project && g->a[order[i]].sums != NULL;
+	for (u32 i = 0; known && i < nl; i++) {
+		const struct artifact *a = &g->a[order[i]];
+		known = !a->co.no_whole_project && a->sums != NULL;
+		for (u32 k = 0; known && k < a->sources.n; k++)
+			known = !a->sums[k].linker_refs;
+	}
 	if (!known) {
 		for (u32 i = 1; i < nl; i++)
 			g->a[order[i]].vetoed = true;

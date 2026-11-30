@@ -93,6 +93,7 @@ static void usage(FILE *out)
 	      "\n"
 	      "  -o file       the output (default: a.out; with -c, file.o)\n"
 	      "  -c            compile to object files, do not link\n"
+	      "  -g            emit DWARF 4 debug information (-g0 disables it)\n"
 	      "  -l lib, -L dir  passed to the linker (and any file not ending in .c)\n"
 	      "  --dot         print the optimized Sea of Nodes graphs (Graphviz) instead\n"
 	      "  --mir         print the machine code before and after register allocation\n"
@@ -182,6 +183,7 @@ int main(int argc, char **argv)
 	struct compile_options co = { 0 };
 	struct strs files = { 0 }, incs = { 0 }, defs = { 0 }, undefs = { 0 }, link = { 0 };
 	bool only_pp = false, deps = false, nostdinc = false, dot_mode = false, compile_only = false;
+	bool link_input = false;
 	const char *output = NULL;
 
 	for (int i = 1; i < argc; i++) {
@@ -241,11 +243,13 @@ int main(int argc, char **argv)
 			size_t n = strlen(a);
 			if ((n > 2 && strcmp(a + n - 2, ".c") == 0) || (n > 3 && strcmp(a + n - 3, ".xc") == 0))
 				strs_add(&files, a);
-			else
+			else {
 				strs_add(&link, a); /* objects, archives: for the linker */
+				link_input = true;
+			}
 		}
 	}
-	if (!files.n && (!co.riscv || !link.n || compile_only || only_pp || dot_mode))
+	if (!files.n && (!link_input || compile_only || only_pp || dot_mode))
 		strs_add(&files, "test.c");
 	if (compile_only && output && files.n > 1) {
 		fprintf(stderr, "xcc: error: cannot specify '-o' with '-c' and several files\n");

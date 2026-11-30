@@ -119,6 +119,8 @@ enum ir_op {
 	/* a multi-way branch: entry `index` (unsigned, below the table's length: checked before) */
 	NODE_JUMPTABLE,    /* ext: ctrl, index, table (a constant index in ir->tables) -> CProj per target */
 	NODE_TRAP,         /* ctrl, mem -> terminal control */
+	NODE_ATOMIC,      /* ctrl, mem, descriptor[, address, value, expected address] -> tuple */
+	NODE_ASM,         /* ctrl, mem, asm index, inputs... -> tuple */
 	NODE_COUNT,
 };
 
@@ -199,7 +201,42 @@ struct ir_node {
 	} u;
 };
 
+enum ir_interrupt { IRQ_NONE, IRQ_X86, IRQ_X86_ERROR, IRQ_RV_MACHINE, IRQ_RV_SUPERVISOR };
+
+#define IR_ASM_MAX 30
+struct ir_asm_operand {
+	const char *name;
+	u16 input;             /* IR input index or zero */
+	i8 tie;                /* matching output operand, or -1 */
+	u8 size;               /* C width for register formatting */
+	char constraint;      /* r, m, i, or a target-specific register */
+	bool output, read_write;
+};
+
+struct ir_asm {
+	const char *text;
+	const char *clobbers[IR_ASM_MAX];
+	const char *labels[IR_ASM_MAX];
+	struct ir_asm_operand operands[IR_ASM_MAX];
+	u32 offset;
+	u8 nops, nclobbers, nlabels;
+	bool extended;
+};
+
+struct ir_debug_var {
+	u32 name, length, type, slot;
+	bool parameter;
+};
+
 struct ir {
+	u32 *node_source; /* source offset plus one, allocated only with -g */
+	u32 source_offset, debug_decl, debug_name_length, debug_type;
+	bool debug;
+	struct ir_debug_var *debug_vars;
+	u32 ndebug_vars, capdebug_vars;
+	const char *section;  /* optional function section from its declaration */
+	struct ir_asm *asms;
+	u32 nasms, capasms;
 	struct ir_node *nodes;
 	u32 count, cap;
 	ir_ref *uses;
@@ -221,6 +258,7 @@ struct ir {
 	/* Stack objects of the current function. */
 	struct ir_slot *slots;
 	u32 nslots, slotcap;
+	u8 interrupt;    /* enum ir_interrupt */
 	bool is_variadic; /* the function takes variable arguments (after its Params) */
 	/* Signatures: ir->sigs[0] is the function's own; calls refer to theirs. */
 	struct ir_sig *sigs;
@@ -320,6 +358,28 @@ ir_ref ir_binary(struct ir *ir, enum ir_op op, ir_ref a, ir_ref b);
 ir_ref ir_return(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref value); /* value may be IR_NONE */
 void ir_trap(struct ir *ir, ir_ref ctrl, ir_ref mem);
 
+/* Atomic descriptors. Proj 0 is memory, Proj 1 is the result when present. */
+enum ir_atomic_op {
+	AT_LOAD, AT_STORE, AT_EXCHANGE, AT_ADD, AT_SUB, AT_AND, AT_OR, AT_XOR, AT_NAND,
+	AT_CAS, AT_FENCE, AT_SIGNAL_FENCE,
+};
+/* Target-specific operations share the same ordered memory chain. */
+enum ir_kernel_op {
+	K_RELAX = 32, K_IO_FENCE, K_IRQ_SAVE, K_IRQ_RESTORE, K_IRQ_DISABLE, K_IRQ_ENABLE, K_WAIT,
+	K_X86_IN, K_X86_OUT, K_X86_READ_CR, K_X86_WRITE_CR, K_X86_INVLPG, K_X86_RDMSR, K_X86_WRMSR,
+	K_RV_READ_CSR, K_RV_WRITE_CSR, K_RV_SET_CSR, K_RV_CLEAR_CSR, K_RV_SFENCE_VMA, K_RV_FENCE_I,
+};
+enum ir_memory_order {
+	MO_RELAXED, MO_CONSUME, MO_ACQUIRE, MO_RELEASE, MO_ACQ_REL, MO_SEQ_CST,
+};
+static inline u32 ir_atomic_desc(u32 op, u32 size, u32 order)
+{
+	return op | size << 8 | order << 16;
+}
+ir_ref ir_atomic(struct ir *ir, ir_ref ctrl, ir_ref mem, u32 desc, ir_ref addr, ir_ref value, ir_ref expected);
+
+ir_ref ir_asm(struct ir *ir, ir_ref ctrl, ir_ref mem, const struct ir_asm *as,
+	      const ir_ref *args, u32 nargs);
 /* Memory. */
 ir_ref ir_initial_memory(struct ir *ir);
 ir_ref ir_proj(struct ir *ir, ir_ref tuple, u32 index, struct ctype t);
@@ -357,6 +417,7 @@ void ir_escape(struct ir *ir, ir_ref addr);
 bool ir_may_clobber(const struct ir *ir, ir_ref producer, ir_ref addr, u32 size);
 /* The stack object `addr` is based on, or -1. */
 i32 ir_slot_of(const struct ir *ir, ir_ref addr);
+bool ir_address_constant(const struct ir *ir, ir_ref addr, u32 *symbol, i64 *offset);
 /* Late memory optimizations (dead stores), run once the function is complete. */
 void ir_optimize_memory(struct ir *ir);
 bool ir_readonly_integer(const struct ir *ir);

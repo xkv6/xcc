@@ -72,6 +72,7 @@ enum {
 	MOP_PHI,      /* o[0] = dst; o[1 + i] = value from predecessor i */
 	MOP_COPY,     /* o[0] = o[1] (registers, memory, constants, addresses) */
 	MOP_PCOPY,    /* parallel copy: o[2i] = o[2i + 1] for all i at once */
+	MOP_ASM,       /* inline assembler operands, then assembly descriptor */
 	MOP_TARGET,
 };
 
@@ -86,6 +87,7 @@ struct minst {
 	u8 flags;
 	u8 cc;           /* condition (target's numbering) */
 	u16 nops;
+	u16 loc;          /* source IR node, only with -g */
 	u64 clobbers;    /* physical registers destroyed */
 	struct mop *o;
 };
@@ -166,7 +168,24 @@ extern const struct target target_x86_64, target_riscv64;
 /* State                                                            */
 /* ---------------------------------------------------------------- */
 
+struct diag;
+struct asm_fragment;
+
+struct cg_debug_row { u64 pc; u32 offset; };
+enum cfi_rule { CFI_CFA, CFI_SAVE, CFI_RESTORE, CFI_REMEMBER, CFI_RESUME };
+struct cg_cfi_row { u64 pc; i32 offset; u8 rule, reg; };
+
 struct cg {
+	struct cg_debug_row *debug_rows;
+	u32 ndebug_rows, capdebug_rows;
+	struct cg_cfi_row *cfi_rows;
+	u32 ncfi_rows, capcfi_rows;
+	u16 loc;
+	struct diag *diag;
+	struct asm_fragment *asm_cache;
+	u32 asm_site, function_symbol;
+	u64 asm_clobbers;
+	bool asm_no_red_zone, failed;
 	const struct target *t;
 	struct obj *obj;
 	struct arena arena;            /* per function */
@@ -181,6 +200,7 @@ struct cg {
 	u32 riscv_features;
 	bool popcnt;                   /* the popcnt instruction may be used */
 	u64 allocatable[RC_COUNT];     /* this function's (the target may add a register it doesn't need, e.g. rbp) */
+	u32 text;                      /* current function section */
 	u32 rodata_sym;                /* the .rodata section symbol (constants), + 1 */
 
 	/* blocks */
@@ -221,6 +241,8 @@ struct cg {
 void cg_function(struct cg *g, const struct ir *ir, u32 sym);
 void cg_init(struct cg *g, const struct target *t, struct obj *obj);
 void cg_free(struct cg *g);
+void cg_debug_pc(struct cg *g, u64 pc, u16 loc);
+void cg_cfi(struct cg *g, u64 pc, enum cfi_rule rule, u8 reg, i32 offset);
 
 /* Helpers for targets. */
 u32 cg_vreg(struct cg *g, u8 cls, u8 size);

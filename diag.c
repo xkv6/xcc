@@ -146,17 +146,13 @@ static void print(struct diag *d, enum diag_kind kind, const char *name, u32 row
 	}
 }
 
-void diag_report(struct diag *d, enum diag_kind kind, u32 offset, u32 length, const char *fmt, va_list ap)
+struct source_location diag_location(struct diag *d, u32 offset)
 {
 	u32 row, line_start;
 	locate_in(d->source, d->size, offset, &d->cache_offset, &d->cache_row, &d->cache_line_start, &row, &line_start);
-	if (offset > d->size)
-		offset = d->size;
-	if (!d->nlines) {
-		print(d, kind, d->filename, row, d->source, d->size, line_start, offset, length, fmt, ap);
-		return;
-	}
-	/* The line map entry covering `offset` (the last one at or before it). */
+	u32 column = (offset < d->size ? offset : d->size) - line_start + 1;
+	if (!d->nlines)
+		return (struct source_location) { 0, row, column };
 	u32 lo = 0, hi = d->nlines;
 	while (hi - lo > 1) {
 		u32 mid = (lo + hi) / 2;
@@ -166,9 +162,18 @@ void diag_report(struct diag *d, enum diag_kind kind, u32 offset, u32 length, co
 			hi = mid;
 	}
 	const struct diag_line *e = &d->lines[lo];
-	u32 line = e->line + (row - 1 - e->nl);
-	print_include_chain(d, (i32)e->file);
-	print(d, kind, d->files[e->file].name, line, d->source, d->size, line_start, offset, length, fmt, ap);
+	return (struct source_location) { e->file, e->line + (row - 1 - e->nl), column };
+}
+
+void diag_report(struct diag *d, enum diag_kind kind, u32 offset, u32 length, const char *fmt, va_list ap)
+{
+	struct source_location loc = diag_location(d, offset);
+	if (offset > d->size)
+		offset = d->size;
+	if (d->nlines)
+		print_include_chain(d, (i32)loc.file);
+	print(d, kind, d->nlines ? d->files[loc.file].name : d->filename, loc.line,
+	      d->source, d->size, offset - loc.column + 1, offset, length, fmt, ap);
 }
 
 void diag_report_file(struct diag *d, enum diag_kind kind, u32 file, u32 offset, u32 length, const char *fmt, va_list ap)

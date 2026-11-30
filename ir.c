@@ -27,6 +27,8 @@ static const struct {
 	[NODE_STOP] = { "Stop", 0 },
 	[NODE_RETURN] = { "Return", 0 },
 	[NODE_TRAP] = { "Trap", 0 },
+	[NODE_ATOMIC] = { "Atomic", 0 },
+	[NODE_ASM] = { "Asm", 0 },
 	[NODE_IF] = { "If", 0 },
 	[NODE_CPROJ] = { "Proj", 0 },
 	[NODE_REGION] = { "Region", 0 },
@@ -102,6 +104,13 @@ const char *ir_op_name(enum ir_op op)
 
 void ir_init(struct ir *ir)
 {
+	ir->asms = NULL;
+	ir->capasms = 0;
+	ir->node_source = NULL;
+	ir->debug_vars = NULL;
+	ir->capdebug_vars = 0;
+	ir->debug = false;
+	ir->source_offset = 0;
 	ir->cap = 64;
 	ir->nodes = xmalloc(ir->cap * sizeof(*ir->nodes));
 	ir->usecap = 64;
@@ -153,12 +162,19 @@ void ir_reset(struct ir *ir)
 	ir->idealizing = IR_NONE;
 	ir->nslots = 0;
 	ir->is_variadic = false;
+	ir->interrupt = IRQ_NONE;
+	ir->section = NULL;
+	ir->nasms = 0;
+	ir->ndebug_vars = 0;
 	ir->nsigs = ir->nargs = ir->nfields = 0;
 	ir->ntables = ir->ntable_entries = 0;
 }
 
 void ir_free(struct ir *ir)
 {
+	free(ir->asms);
+	free(ir->node_source);
+	free(ir->debug_vars);
 	free(ir->nodes);
 	free(ir->uses);
 	free(ir->ins);
@@ -620,6 +636,8 @@ static ir_ref node_new(struct ir *ir, enum ir_op op, u16 nin, struct ctype type)
 		if (ir->count == ir->cap) {
 			ir->cap *= 2;
 			ir->nodes = xrealloc(ir->nodes, ir->cap * sizeof(*ir->nodes));
+			if (ir->node_source)
+				ir->node_source = xrealloc(ir->node_source, ir->cap * sizeof(*ir->node_source));
 		}
 		r = ir->count++;
 		n = &ir->nodes[r];
@@ -627,6 +645,11 @@ static ir_ref node_new(struct ir *ir, enum ir_op op, u16 nin, struct ctype type)
 		n->outoff = 0;
 	}
 
+	if (ir->debug) {
+		if (!ir->node_source)
+			ir->node_source = xmalloc(ir->cap * sizeof(*ir->node_source));
+		ir->node_source[r] = ir->source_offset;
+	}
 	n->op = op;
 	n->flags = 0;
 	n->type = type;
@@ -1406,6 +1429,20 @@ static struct base_offset decompose(const struct ir *ir, ir_ref a)
 	return (struct base_offset) { a, offset, known };
 }
 
+bool ir_address_constant(const struct ir *ir, ir_ref addr, u32 *symbol, i64 *offset)
+{
+	u64 addend = 0;
+	while (ir_node(ir, addr)->op == NODE_ADD && ir_is_const(ir, ir_in(ir, addr, 1))) {
+		addend += ir_node(ir, ir_in(ir, addr, 1))->u.value;
+		addr = ir_in(ir, addr, 0);
+	}
+	if (ir_node(ir, addr)->op != NODE_GLOBAL)
+		return false;
+	*symbol = (u32)ir_node(ir, addr)->u.value;
+	*offset = (i64)addend;
+	return true;
+}
+
 i32 ir_slot_of(const struct ir *ir, ir_ref addr)
 {
 	ir_ref b = decompose(ir, addr).base;
@@ -1520,6 +1557,33 @@ ir_ref ir_load(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, struct ctype
 
 	ir_ref ins[3] = { ctrl, mem, addr };
 	return ext_node(ir, NODE_LOAD, t, 3, ins);
+}
+
+ir_ref ir_asm(struct ir *ir, ir_ref ctrl, ir_ref mem, const struct ir_asm *as,
+	      const ir_ref *args, u32 nargs)
+{
+	if (ir->nasms == ir->capasms) {
+		ir->capasms = ir->capasms ? ir->capasms * 2 : 4;
+		ir->asms = xrealloc(ir->asms, ir->capasms * sizeof(*ir->asms));
+	}
+	u32 index = ir->nasms++;
+	ir->asms[index] = *as;
+	ir_ref ins[3 + IR_ASM_MAX] = { ctrl, mem, ir_const(ir, IR_I32, index) };
+	memcpy(ins + 3, args, nargs * sizeof(*args));
+	return ext_node(ir, NODE_ASM, type_tuple, nargs + 3, ins);
+}
+
+ir_ref ir_atomic(struct ir *ir, ir_ref ctrl, ir_ref mem, u32 desc, ir_ref addr, ir_ref value, ir_ref expected)
+{
+	ir_keep(ir, addr);
+	ir_keep(ir, value);
+	ir_keep(ir, expected);
+	ir_ref descriptor = ir_const(ir, IR_I32, desc);
+	ir_unkeep(ir, expected);
+	ir_unkeep(ir, value);
+	ir_unkeep(ir, addr);
+	ir_ref ins[] = { ctrl, mem, descriptor, addr, value, expected };
+	return ext_node(ir, NODE_ATOMIC, type_tuple, expected ? 6 : value ? 5 : addr ? 4 : 3, ins);
 }
 
 ir_ref ir_load_volatile(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, struct ctype t)
@@ -2262,7 +2326,7 @@ static u32 inline_cost(const struct ir *ir)
 
 struct ir_saved *ir_save(const struct ir *ir, u32 max_nodes)
 {
-	if (ir->is_variadic || inline_cost(ir) > max_nodes)
+	if (ir->is_variadic || ir->nasms || inline_cost(ir) > max_nodes)
 		return NULL;
 	u32 *map = xmalloc((ir->count + 1) * sizeof(u32));
 	u32 nn = 0, nins = 0;
@@ -2784,6 +2848,17 @@ static ir_ref inl_node(struct inliner *in, u32 i)
 		if (!c)
 			return inl_keep(in, i, IR_NONE);
 		return inl_keep(in, i, ir_load(ir, c, m, a, n->type));
+	}
+	case NODE_ATOMIC: {
+		ir_ref c = inl_input(in, i, 0);
+		if (!c)
+			return inl_keep(in, i, IR_NONE);
+		ir_ref mem = inl_input(in, i, 1);
+		u32 desc = (u32)s->n[s->ins[n->in + 2]].payload;
+		ir_ref addr = n->nin > 3 ? inl_input(in, i, 3) : IR_NONE;
+		ir_ref value = n->nin > 4 ? inl_input(in, i, 4) : IR_NONE;
+		ir_ref expected = n->nin > 5 ? inl_input(in, i, 5) : IR_NONE;
+		return inl_keep(in, i, ir_atomic(ir, c, mem, desc, addr, value, expected));
 	}
 	case NODE_VLOAD: {
 		ir_ref c = inl_input(in, i, 0), m = inl_input(in, i, 1), a = inl_input(in, i, 2);
@@ -3803,6 +3878,8 @@ void ir_dump_dot(const struct ir *ir, FILE *out, u32 fn)
 			break;
 		case NODE_LOAD:
 		case NODE_VLOAD:
+		case NODE_ATOMIC:
+		case NODE_ASM:
 		case NODE_STORE:
 		case NODE_COPY:
 		case NODE_CLEAR:

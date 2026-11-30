@@ -12,6 +12,8 @@ SRC:=xcc.c\
      cg.c\
      x86.c\
      riscv.c\
+     inlineasm.c\
+     dwarf.c\
      elf.c\
      compile.c\
      project.c
@@ -32,7 +34,7 @@ xcc: $(OBJ)
 # lib/: what build.c runners are linked with.
 compile.o project.o: XCC_DEFS = -DXCC_INCLUDE_DIR='"$(CURDIR)/include"' -DXCC_LIB_DIR='"$(CURDIR)/lib"'
 
-.PHONY: all graph clean check check-riscv fuzz
+.PHONY: all graph clean check check-riscv check-riscv-system check-toolchain fuzz
 # Differential fuzzing against the system C compiler (needs python3).
 FUZZ_N:=500
 fuzz: xcc
@@ -44,9 +46,16 @@ check: xcc tests/ir_test
 	./tests/ir_test
 	./tests/run.sh
 	./tests/build.sh
+	sh tests/kernel/run.sh
 
 check-riscv: xcc
 	sh tests/riscv/run.sh
+
+check-riscv-system: xcc
+	sh tests/riscv/run_kernel.sh
+
+check-toolchain: xcc
+	sh tests/toolchain/run.sh
 
 tests/ir_test: tests/ir_test.o ir.o mem.o
 	$(CC) $(LDFLAGS) tests/ir_test.o ir.o mem.o -o $@ $(LIBS)

@@ -25,8 +25,8 @@ Current pipeline:
 4. **Code generation** (`cg.c`, target-independent; `x86.c` for x86-64
    System V and `riscv.c` for RV64 LP64): CFG, global code motion, instruction selection,
    SSA register allocation, encoding straight into an ELF relocatable
-   object (`elf.c`). No assembler, no assembly output. See "Code
-   generation" below.
+   object (`elf.c`). `inlineasm.c` assembles inline templates with
+   Clang. `dwarf.c` writes optional debug sections.
 5. **Driver** (`xcc.c`): `xcc [-o out] [-c] [--dot] [--mir] [-I dir]
    [-D name[=v]] [-U name] [-nostdinc] [-E] [--pp-deps] [-Wall] [-Wextra]
    [-Werror] [-w] [-l lib] [-L dir] file.c... [file.o...]` (default
@@ -43,7 +43,8 @@ Current pipeline:
    `--dot` prints one dot `digraph` with a `subgraph cluster_N` per
    function instead (what the golden tests compare), `--mir` the machine
    code before and after register allocation, `-E` the preprocessed text,
-   `--pp-deps` what each inclusion depended on. `-O*`, `-g`, `-std=` are
+   `--pp-deps` what each inclusion depended on. `-g` emits DWARF 4
+   debug information. `-g0` disables it. `-O*` and `-std=` are
    accepted and ignored. Diagnostics go to stderr; exit status 1 on errors.
 
 Supported language:
@@ -84,8 +85,8 @@ Supported language:
   use their standard C paths; they compile.
 - **eXtended C** (`.xc` files; `.c`/`.h` stay C11): modules and slices,
   see "eXtended C" below.
-- Not yet: `_Atomic`, `_Complex`, `_BitInt`, `#pragma pack` (other
-  pragmas are ignored), debug information, targets other than x86-64
+- Not yet: `_Complex`, `_BitInt`, `#pragma pack` (other
+  pragmas are ignored), targets other than x86-64
   and 64-bit RISC-V.
 
 ## Layout
@@ -109,6 +110,8 @@ Supported language:
 | `include/xcc/build.h`, `lib/xcc_build.c` | The build API projects use, and the runtime linked into build.c runners (records the graph, writes it for xcc). |
 | `build.c` | xcc's own build description: `xcc build` (xcc-out/bin/xcc), `xcc build test`. |
 | `obj.h` / `elf.c` | Object being built (sections, symbols, relocations; format-independent) and the ELF64 relocatable writer. |
+| `inlineasm.h` / `inlineasm.c` | GNU inline-assembly operand allocation, template expansion, and import of assembled ELF fragments. |
+| `dwarf.h` / `dwarf.c` | DWARF 4 source lines, declarations, types, locations, and call-frame information. |
 | `mem.h` / `mem.c` | `xmalloc`/`xrealloc`/`xcalloc` (abort on OOM) and an arena allocator with `arena_snapshot`/`arena_restore`. |
 | `utils.h` | Fixed-width typedefs (`u8`..`u64`, `i8`..`i64`, `usize`, `f32`, `f64`), `<stdbool.h>`, `struct string`. |
 | `stb_ds.h` | Vendored third-party library; **currently unused** by the build. Do not edit. |
@@ -591,7 +594,7 @@ make clean
   arithmetic uses FP instructions and passes bit patterns in integer
   registers. The backend supports integer and aggregate arguments and
   results, variadic functions, over-aligned stack objects and VLAs.
-  LP64D, binary128 `long double`, TLS and general RVV loop vectorization
+  LP64D, binary128 `long double` and general RVV loop vectorization
   are pending.
 - xcc emits ELF objects directly, including ISA attributes, paired
   PC-relative address relocations and direct-call relocations. Clang
@@ -602,6 +605,79 @@ make clean
 - Run `make check-riscv` with Clang, LLD, llvm-objdump, and
   `qemu-riscv64` with RVA22/RVA23 CPU models. For differential coverage,
   use `tests/fuzz.py --riscv 500 42`.
+
+## Kernel code
+
+- Use `--target=x86_64-elf -mno-red-zone -mgeneral-regs-only` or
+  `--target=riscv64-elf -mgeneral-regs-only`. On RV64, select an ISA with
+  A for atomic read-modify-write operations and Zicsr for CSR access.
+- `<stdatomic.h>` supports naturally aligned 1-, 2-, 4- and 8-byte integer
+  and pointer atomics, including `atomic_flag`. Both `_Atomic T` and
+  `_Atomic(T)` work. Plain reads, writes and compound updates of atomic
+  objects use sequential consistency. The scalar GNU `__atomic_*_n`,
+  `__atomic_fetch_*`, and fence builtins work with ordinary storage too.
+  Consume is lowered as acquire. Weak compare-exchange may use the strong
+  implementation. Atomic floating-point and aggregate types are pending.
+- `NODE_ATOMIC` threads control, memory and an instruction descriptor
+  through a single ordered IR operation, including fences and kernel
+  instructions. Ordinary accesses cannot move past it. x86 emits MOV,
+  XCHG, LOCK arithmetic or CMPXCHG as appropriate. RV64 uses FENCE, AMOs
+  and constrained LR/SC loops, with masked word updates for subword RMW.
+- `<xcc/kernel.h>` exposes interrupt masking, CPU relax, wait and I/O
+  fences, x86 port I/O, control registers, MSRs and INVLPG, plus RV64 CSR
+  operations, SFENCE.VMA and FENCE.I. A literal zero passed to
+  `xcc_sfence_vma` selects the architectural wildcard for that operand.
+  `__asm__ __volatile__ ("" ::: "memory")` emits a compiler-only barrier.
+- `XCC_INTERRUPT` on x86 takes a hardware-frame pointer and an optional
+  unsigned 64-bit error code. It requires both kernel code generation
+  flags. `XCC_MACHINE_INTERRUPT` and `XCC_SUPERVISOR_INTERRUPT` on RV64
+  take no parameters and require `-mgeneral-regs-only`. Wrappers save
+  caller-saved registers and call the C body under the normal ABI, then
+  use IRETQ, MRET or SRET. On RV64 the entry stack must already be a valid,
+  aligned kernel stack. Stack switching and nested trap CSR management
+  belong to the kernel's entry code.
+- RV64 `_Thread_local` uses the local-exec ABI. The kernel or runtime must
+  initialize `tp` and copy the TLS template for each context. x86
+  continues to use its existing FS-based initial-exec TLS.
+- `make check` includes a native contention test and synthetic x86
+  interrupt frames. `make check-riscv` runs atomics and TLS under QEMU
+  user mode. `make check-riscv-system` boots a bare image and checks
+  CSR access, interrupt masking, two-hart locking and machine- and
+  supervisor-mode trap round trips.
+
+## Inline assembly, ELF sections, and debugging
+
+- Statement-level `asm`, `__asm`, and `__asm__` accept GNU basic and
+  extended templates. A declared C identifier named `asm` retains its
+  ordinary meaning. Extended templates support numbered and named operands,
+  `%%`, and `%=`. Use `r` for integer and pointer registers, `m` for
+  addressable memory, and `i` or `n` for integer constants. `i` and
+  `s` also accept non-TLS symbol addresses. x86-64 also
+  accepts `a`, `b`, `c`, `d`, `S`, `D`, and `q`. Outputs support
+  read-write, early-clobber, and matching operands. The clobber list
+  accepts registers, `cc`, `memory`, and x86 `redzone`. Assembly
+  statements are ordered memory effects. `asm goto` uses `%lN` and
+  `%l[name]` to reach C labels through local assembly exit stubs.
+- Nonempty templates use Clang's integrated assembler with the selected
+  target. xcc imports the assembled code and its relocations into the
+  function's ELF section. RV64 fragments use `.option norelax` to keep
+  their size fixed. File-scope asm, floating-point operands,
+  comma-separated constraint alternatives, and templates that emit
+  bytes in other sections are pending. Separate `.S` files remain
+  available for these cases.
+- Apply `__attribute__((section(".init.text")))` to a function
+  declaration or a static-storage object. Named sections derive their
+  ELF flags from the declarations. `.bss.*` and `.tbss.*` use NOBITS
+  and require zero initialization. Linker scripts control final placement.
+  Whole-project pruning is disabled when templates or section attributes
+  can introduce references outside the C graph.
+- `-g` emits DWARF 4 line tables, function ranges, types, globals,
+  parameters, and stack locations for function-scope locals. It keeps a
+  frame pointer and emits `.debug_frame` unwind rules for ordinary
+  function prologues and epilogues. Nested local scopes, inlined call
+  sites, and unwinding across interrupt entry wrappers are pending.
+  `-g0` disables debug output. Run `make check-toolchain` with
+  `llvm-dwarfdump`, `readelf`, and the RV64 linker and QEMU tools.
 
 ## IR optimizations at the end of each function
 
@@ -759,8 +835,8 @@ make clean
   sources, `pkgsource` records; static libraries of the build that are
   not installed) gets a keep set (union over the programs linking it,
   in the object key); compile.c skips what is not in it (`keep`). A
-  library linked by a `-fno-whole-project` program is built whole
-  (`vetoed`).
+  library linked by a `-fno-whole-project` program or one with opaque
+  linker references is built whole (`vetoed`).
 - Targets: `xcc_kernel` = an executable with `--target=x86_64-elf
   -mno-red-zone -mgeneral-regs-only`; `xcc_target`, `xcc_linker_script`
   (`-T`, its contents in the link key: file arguments are hashed). A bare
@@ -769,8 +845,7 @@ make clean
   dependencies from `-MD`), have no summary. `xcc_step_command` runs any
   program in order with the step's runs (`run.artifact == UINT32_MAX`).
   Code is position-independent (rip-relative, GOT relaxed by the linker),
-  so a kernel links at any address within ±2 GB of itself; there is no
-  inline assembly yet (port I/O, control registers: assembly functions).
+  so a kernel links at any address within ±2 GB of itself.
 - Archives (`ar`) and links (`cc`) are redone only when their command or
   an input file changed (`.xcc-cache/link/`). Libraries come before the
   executables; an executable links its libraries' system libraries.

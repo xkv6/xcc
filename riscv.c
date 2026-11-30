@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "cg.h"
+#include "inlineasm.h"
 #include "riscv.h"
 #include "mem.h"
 
@@ -22,7 +23,7 @@ bool riscv_isa(const char *name, u32 *features)
 	bool rva22 = !strncmp(name, "rva22", 5), rva23 = !strncmp(name, "rva23", 5);
 	if ((rva22 || rva23) && (base == 5 ||
 	    (base == 8 && (!memcmp(name + 5, "u64", 3) || !memcmp(name + 5, "s64", 3))))) {
-		*features = RV_M | RV_A | RV_F | RV_D | RV_C | RV_ZBA | RV_ZBB | RV_ZBS | RV_ZICSR;
+		*features = RV_M | RV_A | RV_F | RV_D | RV_C | RV_ZBA | RV_ZBB | RV_ZBS | RV_ZICSR | RV_ZIHINTPAUSE;
 		if (rva23)
 			*features |= RV_V;
 		if (base == 8 && name[5] == 's')
@@ -62,6 +63,8 @@ bool riscv_isa(const char *name, u32 *features)
 			*features |= RV_ZBB;
 		else if (n == 5 && !memcmp(ext, "zicsr", n))
 			*features |= RV_ZICSR;
+		else if (n == 11 && !memcmp(ext, "zihintpause", n))
+			*features |= RV_ZIHINTPAUSE;
 		else if (n == 8 && !memcmp(ext, "zifencei", n))
 			*features |= RV_ZIFENCEI;
 		else
@@ -78,7 +81,7 @@ static const struct {
 } extensions[] = {
 	{ RV_M, "m", "2p0" }, { RV_A, "a", "2p1" }, { RV_F, "f", "2p2" },
 	{ RV_D, "d", "2p2" }, { RV_C, "c", "2p0" }, { RV_V, "v", "1p0" },
-	{ RV_ZICSR, "zicsr", "2p0" }, { RV_ZIFENCEI, "zifencei", "2p0" },
+	{ RV_ZICSR, "zicsr", "2p0" }, { RV_ZIFENCEI, "zifencei", "2p0" }, { RV_ZIHINTPAUSE, "zihintpause", "2p0" },
 	{ RV_ZBA, "zba", "1p0" }, { RV_ZBB, "zbb", "1p0" }, { RV_ZBS, "zbs", "1p0" },
 };
 
@@ -143,8 +146,16 @@ const char *riscv_unsupported(const struct ir *ir, u32 features)
 			continue;
 		if (!float_supported(n->type, features))
 			return "floating-point operation requires F (float) or D (double)";
-		if (n->op == NODE_GLOBAL && ir->symbols[n->u.value].is_thread_local)
-			return "thread-local storage is not implemented";
+		if (n->op == NODE_ATOMIC) {
+			u8 op = (u8)ir_node(ir, ir_in(ir, r, 2))->u.value;
+			if (op >= AT_EXCHANGE && op < AT_FENCE && !(features & RV_A))
+				return "atomic read-modify-write requires the A extension";
+			if ((((op >= K_IRQ_SAVE && op <= K_IRQ_ENABLE)) ||
+			    (op >= K_RV_READ_CSR && op <= K_RV_CLEAR_CSR)) && !(features & RV_ZICSR))
+				return "CSR access requires the Zicsr extension";
+			if (op == K_RV_FENCE_I && !(features & RV_ZIFENCEI))
+				return "fence.i requires the Zifencei extension";
+		}
 	}
 	return NULL;
 }
@@ -164,14 +175,14 @@ static const char *const registers[] = {
 
 enum {
 	RV_MOVE = MOP_TARGET, RV_SWAP, RV_OP, RV_LOAD, RV_STORE, RV_CALL, RV_RET,
-	RV_JUMP, RV_BRANCH, RV_SWITCH, RV_TRAP, RV_ADJSP, RV_ALLOCA, RV_SETSP, RV_COPY, RV_FLOAT, RV_SCALED_ADD,
+	RV_JUMP, RV_BRANCH, RV_SWITCH, RV_TRAP, RV_ADJSP, RV_ALLOCA, RV_SETSP, RV_COPY, RV_FLOAT, RV_SCALED_ADD, RV_ATOMIC,
 };
 
 static const char *rv_name(u16 op)
 {
 	static const char *const names[] = {
 		"mv", "swap", "integer", "load", "store", "call", "ret", "j", "bnez",
-		"switch", "trap", "adjust sp", "alloca", "set sp", "copy/clear", "float", "shNadd",
+		"switch", "trap", "adjust sp", "alloca", "set sp", "copy/clear", "float", "shNadd", "atomic",
 	};
 	return names[op - MOP_TARGET];
 }
@@ -259,7 +270,15 @@ static u32 symbol(struct cg *g, ir_ref global)
 	u32 id = obj_symbol(g->obj, s->name, s->length);
 	if (s->is_static)
 		g->obj->syms[id].bind = OBJ_LOCAL;
+	if (s->is_thread_local)
+		g->obj->syms[id].type = OBJ_TLS;
 	return id;
+}
+
+static struct mop global_operand(struct cg *g, ir_ref r)
+{
+	const struct ir_symbol *s = &g->ir->symbols[ir_node(g->ir, r)->u.value];
+	return (struct mop) { .kind = MO_SYM, .sym = symbol(g, r) + 1, .flags = s->is_thread_local ? OF_TLS : 0 };
 }
 
 static struct mop value(struct rv_sel *s, ir_ref r)
@@ -277,7 +296,7 @@ static struct mop value(struct rv_sel *s, ir_ref r)
 	}
 	case NODE_GLOBAL:
 		if (s->g->block_of[r] == UINT32_MAX)
-			return (struct mop) { .kind = MO_SYM, .sym = symbol(s->g, r) + 1 };
+			return global_operand(s->g, r);
 		return use(reg(s, r));
 	case NODE_SLOT: {
 		u32 i = (u32)n->u.value;
@@ -646,7 +665,7 @@ static void select_node(struct rv_sel *s, ir_ref r)
 			m->o[i] = value(s, ir_in(ir, r, i));
 		return;
 	case NODE_GLOBAL: {
-		struct mop address = { .kind = MO_SYM, .sym = symbol(g, r) + 1 };
+		struct mop address = global_operand(g, r);
 		move(s, def(reg(s, r)), address);
 		return;
 	}
@@ -705,6 +724,57 @@ static void select_node(struct rv_sel *s, ir_ref r)
 		m->o[2] = use(b);
 		m->o[3] = mimm(ir_type(ir, ir_in(ir, r, 0)).bits, 1);
 		m->o[4] = mimm(n->type.bits, 1);
+		return;
+	}
+	case NODE_ASM: {
+		const struct ir_asm *as = &ir->asms[ir_node(ir, ir_in(ir, r, 2))->u.value];
+		struct mop inputs[IR_ASM_MAX] = { 0 };
+		u32 outputs[IR_ASM_MAX] = { 0 };
+		ir_ref results[IR_ASM_MAX] = { 0 };
+		for (u32 i = 0; i < as->nops; i++) {
+			const struct ir_asm_operand *op = &as->operands[i];
+			if (op->input) {
+				ir_ref arg = ir_in(ir, r, op->input);
+				inputs[i] = op->constraint == 'i' ? cg_asm_constant(g, arg) : use(input(s, r, op->input));
+			}
+			ir_ref out = op->output ? result(ir, r, i + 1) : IR_NONE;
+			if (out) {
+				results[i] = out;
+				outputs[i] = op->size < 8 ? next_reg(s).reg : reg(s, out);
+			}
+		}
+		ir_ref selector = as->nlabels ? result(ir, r, as->nops + 1) : IR_NONE;
+		cg_select_asm(g, s->block, as, inputs, outputs, selector ? reg(s, selector) : 0);
+		if (g->asm_clobbers & BIT(RA))
+			g->blocks[s->block].has_call = s->has_call = true;
+		for (u32 i = 0; i < as->nops; i++) {
+			u32 size = as->operands[i].size;
+			if (results[i] && size < 8)
+				intop(s, reg(s, results[i]), NODE_SEXT, (u8)(size * 8), use(outputs[i]), mimm(0, 8));
+		}
+		return;
+	}
+	case NODE_ATOMIC: {
+		u32 desc = (u32)ir_node(ir, ir_in(ir, r, 2))->u.value;
+		u8 op = (u8)desc;
+		struct mop a = n->nin > 3 ? value(s, ir_in(ir, r, 3)) : mimm(0, 8);
+		struct mop b = n->nin > 4 ? value(s, ir_in(ir, r, 4)) : mimm(0, 8);
+		bool zero_a = op == K_RV_SFENCE_VMA || op == K_RV_SET_CSR || op == K_RV_CLEAR_CSR;
+		u32 addr = n->nin <= 3 || (zero_a && a.kind == MO_IMM && !a.imm) ? ZERO : in_reg(s, a);
+		u32 val = n->nin <= 4 || (op == K_RV_SFENCE_VMA && b.kind == MO_IMM && !b.imm) ? ZERO : in_reg(s, b);
+		u32 expected = n->nin > 5 ? input(s, r, 5) : ZERO;
+		ir_ref dst = result(ir, r, 1);
+		/* Keep a dead load only for its memory effect. RMW expansions need a temporary. */
+		u32 size = (u8)(desc >> 8);
+		bool needs_old = op >= AT_EXCHANGE && op < AT_FENCE && (size < 4 || op == AT_CAS || op == AT_NAND);
+		u32 dest = dst ? reg(s, dst) : needs_old ? next_reg(s).reg : ZERO;
+		m = emit(s, RV_ATOMIC, 5);
+		m->cc = op;
+		m->o[0] = mreg(dest, 8, OF_DEF | (op >= AT_EXCHANGE ? OF_EARLY : 0));
+		m->o[1] = use(addr);
+		m->o[2] = use(val);
+		m->o[3] = use(expected);
+		m->o[4] = mimm(desc, 4);
 		return;
 	}
 	case NODE_LOAD: case NODE_VLOAD: {
@@ -806,11 +876,25 @@ static void isel(struct cg *g)
 	/* The software division expansion uses these as private scratch. */
 	if (!(g->riscv_features & RV_M))
 		g->allocatable[RC_INT] &= ~(BIT(T4) | BIT(T5));
+	for (ir_ref r = 1; r < g->ir->count; r++) {
+		if (ir_node(g->ir, r)->op != NODE_ATOMIC)
+			continue;
+		u32 desc = (u32)ir_node(g->ir, ir_in(g->ir, r, 2))->u.value;
+		u32 op = (u8)desc, size = (u8)(desc >> 8);
+		if (op == AT_CAS)
+			g->allocatable[RC_INT] &= ~BIT(T5);
+		if (op >= AT_EXCHANGE && op < AT_FENCE && size < 4)
+			g->allocatable[RC_INT] &= ~(BIT(T4) | BIT(T6));
+	}
 	entry(s);
 	for (u32 b = 0; b < g->nblocks; b++) {
 		s->block = b;
-		for (u32 i = 0; i < g->nsched[b]; i++)
-			select_node(s, g->sched[b][i]);
+		for (u32 i = 0; i < g->nsched[b]; i++) {
+			ir_ref r = g->sched[b][i];
+			g->loc = g->ir->debug && r <= UINT16_MAX ? (u16)r : 0;
+			select_node(s, r);
+		}
+		g->loc = 0;
 		const struct mblock *block = &g->blocks[b];
 		if (block->nsuccs == 1 && (!block->ninsts || !(block->insts[block->ninsts - 1].flags & MF_BRANCH)))
 			jump(g, b, block->succs[0]);
@@ -830,18 +914,18 @@ struct rv_emitter {
 
 static u64 here(struct rv_emitter *e)
 {
-	return e->g->obj->sec[SEC_TEXT].size;
+	return e->g->obj->sec[e->g->text].size;
 }
 
 static void word(struct rv_emitter *e, u32 w)
 {
 	u8 data[4] = { (u8)w, (u8)(w >> 8), (u8)(w >> 16), (u8)(w >> 24) };
-	obj_append(e->g->obj, SEC_TEXT, data, 4, 4);
+	obj_append(e->g->obj, e->g->text, data, 4, 1);
 }
 
 static void patch(struct rv_emitter *e, u64 at, u32 w)
 {
-	u8 *p = e->g->obj->sec[SEC_TEXT].data + at;
+	u8 *p = e->g->obj->sec[e->g->text].data + at;
 	for (u32 i = 0; i < 4; i++)
 		p[i] = (u8)(w >> (i * 8));
 }
@@ -1277,18 +1361,27 @@ static void floating(struct rv_emitter *e, const struct minst *m)
 	rtype(e, 0x53, 0, 0x70 + to_fmt, dst, 0, 0);
 }
 
-static void address(struct rv_emitter *e, u32 dst, u32 sym)
+static void address(struct rv_emitter *e, u32 dst, u32 sym, bool tls)
 {
 	struct obj *obj = e->g->obj;
 	u64 at = here(e);
-	char name[32];
-	int len = snprintf(name, sizeof(name), ".Lrv.%" PRIu64, at);
+	if (tls) {
+		word(e, dst << 7 | 0x37); /* lui %tprel_hi */
+		rtype(e, 0x33, 0, 0, dst, dst, TP);
+		itype(e, 0x13, 0, dst, dst, 0); /* addi %tprel_lo */
+		obj_reloc(obj, e->g->text, at, sym, 29 /* R_RISCV_TPREL_HI20 */, 0);
+		obj_reloc(obj, e->g->text, at + 4, sym, 32 /* R_RISCV_TPREL_ADD */, 0);
+		obj_reloc(obj, e->g->text, at + 8, sym, 30 /* R_RISCV_TPREL_LO12_I */, 0);
+		return;
+	}
+	char name[48];
+	int len = snprintf(name, sizeof(name), ".Lrv.%u.%" PRIu64, e->g->text, at);
 	u32 label = obj_symbol(obj, name, (u32)len);
-	obj_define(obj, label, SEC_TEXT, at, 0, OBJ_LOCAL, OBJ_NOTYPE);
+	obj_define(obj, label, e->g->text, at, 0, OBJ_LOCAL, OBJ_NOTYPE);
 	word(e, dst << 7 | 0x17); /* auipc */
 	itype(e, 0x13, 0, dst, dst, 0);
-	obj_reloc(obj, SEC_TEXT, at, sym, 23 /* R_RISCV_PCREL_HI20 */, 0);
-	obj_reloc(obj, SEC_TEXT, at + 4, label, 24 /* R_RISCV_PCREL_LO12_I */, 0);
+	obj_reloc(obj, e->g->text, at, sym, 23 /* R_RISCV_PCREL_HI20 */, 0);
+	obj_reloc(obj, e->g->text, at + 4, label, 24 /* R_RISCV_PCREL_LO12_I */, 0);
 }
 
 static void fixup(struct rv_emitter *e, u32 block, bool table, u64 base)
@@ -1388,10 +1481,192 @@ static void save_restore(struct rv_emitter *e, bool saving, u32 r, i32 offs)
 		load(e, r, &m, false);
 }
 
+static bool has_acquire(u32 order)
+{
+	return order == MO_CONSUME || order == MO_ACQUIRE || order == MO_ACQ_REL || order == MO_SEQ_CST;
+}
+
+static bool has_release(u32 order)
+{
+	return order == MO_RELEASE || order == MO_ACQ_REL || order == MO_SEQ_CST;
+}
+
+static void fence(struct rv_emitter *e, u32 before, u32 after)
+{
+	itype(e, 0x0f, 0, ZERO, ZERO, before << 4 | after);
+}
+
+static void amo(struct rv_emitter *e, u32 op, u32 width, u32 ordering, u32 dst, u32 addr, u32 src)
+{
+	rtype(e, 0x2f, width == 8 ? 3 : 2, op << 2 | ordering, dst, addr, src);
+}
+
+/* Keep LR/SC loops within the constrained-loop rules. Setup, including the
+ * expected value load and the mask for subword RMWs, is outside the loop. */
+static void atomic_lrsc(struct rv_emitter *e, u8 op, u32 size, u32 order, u32 failure,
+			u32 dst, u32 addr, u32 src, u32 expected)
+{
+	bool subword = size < 4, cas = op == AT_CAS;
+	u32 acquire = has_acquire(order) || (cas && has_acquire(failure));
+	u32 release = has_release(order);
+	u32 lr = acquire * 2 + (order == MO_SEQ_CST);
+	if (cas)
+		itype(e, 0x03, size == 1 ? 4 : size == 2 ? 5 : size == 4 ? 2 : 3, T5, expected, 0);
+	if (subword) {
+		itype(e, 0x13, 7, T0, addr, -4);
+		itype(e, 0x13, 7, T1, addr, 3);
+		itype(e, 0x13, 1, T1, T1, 3);
+		constant(e, T2, size == 1 ? 255 : 65535);
+		rtype(e, 0x33, 1, 0, T2, T2, T1);
+	} else {
+		addimm(e, T0, addr, 0);
+	}
+	u64 retry = here(e);
+	amo(e, 2, subword ? 4 : size, lr, subword ? T3 : dst, T0, ZERO);
+	if (subword) {
+		rtype(e, 0x33, 5, 0, dst, T3, T1);
+		extend(e, dst, dst, size * 8, false);
+	}
+	u64 failed = 0;
+	if (cas) {
+		failed = here(e);
+		word(e, 0);
+	}
+	u32 desired = subword ? T4 : T2;
+	if (cas || op == AT_EXCHANGE) {
+		addimm(e, desired, src, 0);
+	} else {
+		u32 f3 = op == AT_ADD || op == AT_SUB ? 0 : op == AT_OR ? 6 : op == AT_XOR ? 4 : 7;
+		rtype(e, 0x33, f3, op == AT_SUB ? 0x20 : 0, desired, dst, src);
+		if (op == AT_NAND)
+			itype(e, 0x13, 4, desired, desired, -1);
+	}
+	if (subword) {
+		rtype(e, 0x33, 1, 0, T4, T4, T1);
+		rtype(e, 0x33, 7, 0, T4, T4, T2);
+		itype(e, 0x13, 4, T6, T2, -1);
+		rtype(e, 0x33, 7, 0, T3, T3, T6);
+		rtype(e, 0x33, 6, 0, T4, T4, T3);
+	}
+	amo(e, 3, subword ? 4 : size, release, T3, T0, desired);
+	branch(e, 1, T3, ZERO, (i32)((i64)retry - (i64)here(e)));
+	if (cas) {
+		constant(e, dst, 1);
+		branch(e, 0, ZERO, ZERO, 12);
+		patch(e, failed, branch_word(1, dst, T5, (i32)(here(e) - failed)));
+		stype(e, size == 8 ? 3 : size / 2, dst, expected, 0);
+		constant(e, dst, 0);
+	} else if (subword) {
+		extend(e, dst, dst, size * 8, true);
+	}
+}
+
+static void encode_atomic(struct rv_emitter *e, const struct minst *m)
+{
+	const struct mop *o = m->o;
+	u32 desc = (u32)o[4].imm, size = (u8)(desc >> 8), order = (u8)(desc >> 16), failure = desc >> 24;
+	u32 op = m->cc, dst = o[0].reg, addr = o[1].reg, src = o[2].reg;
+	/* RISC-V FENCE masks use bit 1 for reads and bit 0 for writes. */
+	if (op == AT_SIGNAL_FENCE)
+		return;
+	if (op == AT_FENCE) {
+		if (order != MO_RELAXED)
+			fence(e, has_release(order) ? 3 : 2, has_acquire(order) ? 3 : 1);
+		return;
+	}
+	if (op == AT_LOAD) {
+		if (order == MO_SEQ_CST)
+			fence(e, 3, 3);
+		struct mop ptr = mem(addr, 0, (u8)size);
+		load(e, dst, &ptr, false);
+		if (has_acquire(order))
+			fence(e, 2, 3);
+		return;
+	}
+	if (op == AT_STORE) {
+		if (has_release(order))
+			fence(e, 3, order == MO_SEQ_CST ? 3 : 1);
+		struct mop ptr = mem(addr, 0, (u8)size);
+		store(e, &ptr, src, false);
+		if (order == MO_SEQ_CST)
+			fence(e, 3, 3);
+		return;
+	}
+	if (size < 4 || op == AT_CAS || op == AT_NAND) {
+		atomic_lrsc(e, (u8)op, size, order, failure, dst, addr, src, o[3].reg);
+		return;
+	}
+	static const u8 operations[] = {
+		[AT_EXCHANGE] = 1, [AT_ADD] = 0, [AT_SUB] = 0, [AT_AND] = 12, [AT_OR] = 8, [AT_XOR] = 4,
+	};
+	if (op == AT_SUB) {
+		rtype(e, 0x33, 0, 0x20, T0, ZERO, src);
+		src = T0;
+	}
+	u32 ordering = has_acquire(order) * 2 + has_release(order);
+	amo(e, operations[op], size, ordering, dst, addr, src);
+}
+
+static void encode_kernel(struct rv_emitter *e, const struct minst *m)
+{
+	const struct mop *o = m->o;
+	u32 rd = o[0].reg, rs = o[1].reg, csr = (u32)o[4].imm >> 8;
+	switch (m->cc) {
+	case K_RELAX:
+		if (e->g->riscv_features & RV_ZIHINTPAUSE)
+			fence(e, 1, 0);
+		else
+			itype(e, 0x13, 0, ZERO, ZERO, 0);
+		break;
+	case K_IO_FENCE:
+		fence(e, 15, 15);
+		break;
+	case K_IRQ_SAVE:
+		itype(e, 0x73, 7, rd, 2, 0x100); /* csrrci sstatus, SIE */
+		break;
+	case K_IRQ_RESTORE:
+		itype(e, 0x13, 7, T0, rs, 2);
+		branch(e, 0, T0, ZERO, 12);
+		itype(e, 0x73, 6, ZERO, 2, 0x100);
+		branch(e, 0, ZERO, ZERO, 8);
+		itype(e, 0x73, 7, ZERO, 2, 0x100);
+		break;
+	case K_IRQ_DISABLE: case K_IRQ_ENABLE:
+		itype(e, 0x73, m->cc == K_IRQ_ENABLE ? 6 : 7, ZERO, 2, 0x100);
+		break;
+	case K_WAIT:
+		word(e, 0x10500073); /* wfi */
+		break;
+	case K_RV_READ_CSR:
+		itype(e, 0x73, 2, rd, ZERO, csr);
+		break;
+	case K_RV_WRITE_CSR: case K_RV_SET_CSR: case K_RV_CLEAR_CSR:
+		itype(e, 0x73, m->cc - K_RV_WRITE_CSR + 1, rd, rs, csr);
+		break;
+	case K_RV_SFENCE_VMA:
+		rtype(e, 0x73, 0, 9, ZERO, rs, o[2].reg);
+		break;
+	case K_RV_FENCE_I:
+		itype(e, 0x0f, 1, ZERO, ZERO, 0);
+		break;
+	default:
+		abort();
+	}
+}
+
 static void encode(struct rv_emitter *e, const struct minst *m, u32 next)
 {
 	const struct mop *o = m->o;
 	switch (m->op) {
+	case MOP_ASM:
+		cg_emit_asm(e->g, m);
+		break;
+	case RV_ATOMIC:
+		if (m->cc >= K_RELAX)
+			encode_kernel(e, m);
+		else
+			encode_atomic(e, m);
+		break;
 	case RV_MOVE:
 		if (o[0].kind == MO_MEM) {
 			u32 src = o[1].reg;
@@ -1403,7 +1678,7 @@ static void encode(struct rv_emitter *e, const struct minst *m, u32 next)
 		} else if (o[1].kind == MO_MEM) {
 			load(e, o[0].reg, &o[1], false);
 		} else if (o[1].kind == MO_SYM) {
-			address(e, o[0].reg, o[1].sym - 1);
+			address(e, o[0].reg, o[1].sym - 1, o[1].flags & OF_TLS);
 		} else if (o[1].kind == MO_ADDR) {
 			i64 off;
 			u32 base = memory_base(e, &o[1], &off);
@@ -1439,25 +1714,42 @@ static void encode(struct rv_emitter *e, const struct minst *m, u32 next)
 		break;
 	case RV_CALL:
 		if (o[0].kind == MO_SYM) {
-			obj_reloc(e->g->obj, SEC_TEXT, here(e), o[0].sym - 1, 19 /* R_RISCV_CALL_PLT */, 0);
+			obj_reloc(e->g->obj, e->g->text, here(e), o[0].sym - 1, 19 /* R_RISCV_CALL_PLT */, 0);
 			word(e, RA << 7 | 0x17);
 			itype(e, 0x67, 0, RA, RA, 0);
 		} else {
 			itype(e, 0x67, 0, RA, o[0].reg, 0);
 		}
 		break;
-	case RV_RET:
+	case RV_RET: {
+		bool cfi = e->g->ir->debug && !e->g->ir->interrupt;
 		if (e->frame) {
-			for (u32 r = 0; r < 32; r++)
-				if (e->saved[r])
-					save_restore(e, false, r, e->saved[r]);
-			if (e->has_call)
+			if (cfi)
+				cg_cfi(e->g, here(e), CFI_REMEMBER, 0, 0);
+			for (u32 r = 0; r < 32; r++) {
+				if (!e->saved[r])
+					continue;
+				save_restore(e, false, r, e->saved[r]);
+				if (cfi)
+					cg_cfi(e->g, here(e), CFI_RESTORE, (u8)r, 0);
+			}
+			if (e->has_call) {
 				save_restore(e, false, RA, e->ra_off);
+				if (cfi)
+					cg_cfi(e->g, here(e), CFI_RESTORE, RA, 0);
+			}
 			addimm(e, SP, FP, 0);
+			if (cfi)
+				cg_cfi(e->g, here(e), CFI_CFA, SP, 0);
 			save_restore(e, false, FP, e->fp_off);
+			if (cfi)
+				cg_cfi(e->g, here(e), CFI_RESTORE, FP, 0);
 		}
 		itype(e, 0x67, 0, ZERO, RA, 0);
+		if (cfi && e->frame)
+			cg_cfi(e->g, here(e), CFI_RESUME, 0, 0);
 		break;
+	}
 	case RV_JUMP:
 		if ((u32)o[0].imm != next)
 			long_jump(e, (u32)o[0].imm);
@@ -1519,11 +1811,35 @@ static u32 aligned(u32 n, u32 a)
 	return (n + a - 1) & ~(a - 1);
 }
 
+/* The trap vector must enter with a valid kernel stack. Save all
+ * caller-saved registers and invoke the body using the ordinary LP64 ABI. */
+static void interrupt_entry(struct rv_emitter *e, u8 mode)
+{
+	static const u32 saved[] = { RA, T0, T1, T2, T3, T4, T5, T6,
+				     A0, A1, A2, A3, A4, A5, A6, A7 };
+	enum { NSAVED = sizeof(saved) / sizeof(saved[0]), SAVE_BYTES = NSAVED * 8 };
+	addimm(e, SP, SP, -SAVE_BYTES);
+	for (u32 i = 0; i < NSAVED; i++)
+		stype(e, 3, saved[i], SP, i * 8);
+	u64 call = here(e);
+	word(e, 0);
+	for (u32 i = 0; i < NSAVED; i++)
+		itype(e, 0x03, 3, saved[i], SP, i * 8);
+	addimm(e, SP, SP, SAVE_BYTES);
+	word(e, mode == IRQ_RV_SUPERVISOR ? 0x10200073 : 0x30200073); /* sret / mret */
+	/* The displacement is positive and fits the low J-immediate field. */
+	u32 disp = (u32)(here(e) - call);
+	patch(e, call, disp << 20 | RA << 7 | 0x6f);
+}
+
 static void emit_function(struct cg *g, u32 sym)
 {
 	struct rv_sel *s = g->target_state;
 	struct rv_emitter e = { .g = g, .has_call = s->has_call, .fp_off = -8, .ra_off = -16 };
-	u64 start = obj_append(g->obj, SEC_TEXT, NULL, 0, 16);
+	u64 start = obj_append(g->obj, g->text, NULL, 0, 16);
+	bool cfi = g->ir->debug && !g->ir->interrupt;
+	if (g->ir->interrupt)
+		interrupt_entry(&e, g->ir->interrupt);
 	if (s->needs_frame || s->has_call || g->nslots || g->used_callee_saved || g->frame_pointer) {
 		u32 area = s->saves_varargs ? (8 - s->named_regs) * 8 : 0;
 		e.fp_off -= (i32)area;
@@ -1548,13 +1864,26 @@ static void emit_function(struct cg *g, u32 sym)
 		}
 		e.frame = aligned(size, 16);
 		addimm(&e, SP, SP, -(i64)e.frame);
+		if (cfi)
+			cg_cfi(g, here(&e), CFI_CFA, SP, (i32)e.frame);
 		save_restore(&e, true, FP, e.fp_off);
-		if (e.has_call)
+		if (cfi)
+			cg_cfi(g, here(&e), CFI_SAVE, FP, e.fp_off);
+		if (e.has_call) {
 			save_restore(&e, true, RA, e.ra_off);
-		for (u32 r = 0; r < 32; r++)
-			if (e.saved[r])
-				save_restore(&e, true, r, e.saved[r]);
+			if (cfi)
+				cg_cfi(g, here(&e), CFI_SAVE, RA, e.ra_off);
+		}
+		for (u32 r = 0; r < 32; r++) {
+			if (!e.saved[r])
+				continue;
+			save_restore(&e, true, r, e.saved[r]);
+			if (cfi)
+				cg_cfi(g, here(&e), CFI_SAVE, (u8)r, e.saved[r]);
+		}
 		addimm(&e, FP, SP, e.frame);
+		if (cfi)
+			cg_cfi(g, here(&e), CFI_CFA, FP, 0);
 		if (s->saves_varargs) {
 			for (u32 i = s->named_regs; i < 8; i++) {
 				struct mop out = mem(FP, -(i64)(8 - i) * 8, 8);
@@ -1566,8 +1895,11 @@ static void emit_function(struct cg *g, u32 sym)
 		struct mblock *b = &g->blocks[g->order[i]];
 		u32 next = i + 1 < g->norder ? g->order[i + 1] : UINT32_MAX;
 		b->offset = here(&e);
-		for (u32 j = 0; j < b->ninsts; j++)
+		for (u32 j = 0; j < b->ninsts; j++) {
+			if (g->ir->debug)
+				cg_debug_pc(g, here(&e), b->insts[j].loc);
 			encode(&e, &b->insts[j], next);
+		}
 	}
 	for (u32 i = 0; i < e.nfixups; i++) {
 		const struct fixup *f = &e.fixups[i];
@@ -1586,7 +1918,7 @@ static void emit_function(struct cg *g, u32 sym)
 		}
 	}
 	free(e.fixups);
-	obj_define(g->obj, sym, SEC_TEXT, start, here(&e) - start, g->obj->syms[sym].bind, OBJ_FUNC);
+	obj_define(g->obj, sym, g->text, start, here(&e) - start, g->obj->syms[sym].bind, OBJ_FUNC);
 }
 
 const struct target target_riscv64 = {

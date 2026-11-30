@@ -42,7 +42,11 @@ typedef unsigned int wint_t;
 #define __xcc_max_align_t
 typedef struct {
 	long long __ll;
+#ifdef __riscv
+	_Alignas(16) unsigned char __ld[16];
+#else
 	long double __ld;
+#endif
 } max_align_t;
 #endif
 #endif

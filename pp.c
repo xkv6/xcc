@@ -2588,10 +2588,15 @@ static const char predefined[] =
 	"#define __STDC_VERSION__ 201112L\n"
 	"#define __STDC_UTF_16__ 1\n"
 	"#define __STDC_UTF_32__ 1\n"
-	"#define __STDC_NO_ATOMICS__ 1\n"
 	"#define __STDC_NO_COMPLEX__ 1\n"
 	"#define __STDC_NO_THREADS__ 1\n"
 	"#define __xcc__ 1\n"
+	"#define __ATOMIC_RELAXED 0\n"
+	"#define __ATOMIC_CONSUME 1\n"
+	"#define __ATOMIC_ACQUIRE 2\n"
+	"#define __ATOMIC_RELEASE 3\n"
+	"#define __ATOMIC_ACQ_REL 4\n"
+	"#define __ATOMIC_SEQ_CST 5\n"
 	"#define __ELF__ 1\n"
 	"#define __LP64__ 1\n"
 	"#define _LP64 1\n"
@@ -2727,10 +2732,15 @@ bool pp_run(struct pp_cache *c, const struct pp_options *o, const char *path, st
 	const char *target = o->riscv ? predefined_riscv : predefined_x86;
 	run_text(&pp, "<built-in>", target, (u32)strlen(target));
 	if (o->riscv) {
+		if (!(o->riscv_features & RV_A)) {
+			static const char no_atomics[] = "#define __STDC_NO_ATOMICS__ 1\n";
+			run_text(&pp, "<built-in>", no_atomics, sizeof(no_atomics) - 1);
+		}
 		static const struct { u32 bit; const char *text; } features[] = {
 			{ RV_M, "#define __riscv_mul 1\n#define __riscv_div 1\n#define __riscv_m 2000000\n" },
 			{ RV_A, "#define __riscv_a 2001000\n#define __riscv_atomic 1\n" },
 			{ RV_C, "#define __riscv_c 2000000\n#define __riscv_compressed 1\n" },
+			{ RV_ZIHINTPAUSE, "#define __riscv_zihintpause 2000000\n" },
 			{ RV_ZICSR, "#define __riscv_zicsr 2000000\n" },
 			{ RV_ZIFENCEI, "#define __riscv_zifencei 2000000\n" },
 			{ RV_ZBA, "#define __riscv_zba 1000000\n" },

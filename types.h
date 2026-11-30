@@ -47,6 +47,7 @@ enum {
 	Q_CONST = 1,
 	Q_VOLATILE = 2,
 	Q_RESTRICT = 4,
+	Q_ATOMIC = 8,
 };
 
 enum {

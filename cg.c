@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cg.h"
+#include "inlineasm.h"
 
 /* ---------------------------------------------------------------- */
 /* Helpers                                                          */
@@ -78,6 +79,7 @@ struct minst *cg_insert(struct cg *g, u32 block, u32 at, u16 op, u16 nops)
 	memset(m, 0, sizeof(*m));
 	m->op = op;
 	m->nops = nops;
+	m->loc = g->loc;
 	m->o = alloc(g, nops * sizeof(*m->o));
 	return m;
 }
@@ -413,7 +415,7 @@ enum { K_NONE, K_REMAT, K_PINNED, K_FLOAT, K_MEMSTATE };
 static bool is_mem_op(u8 op)
 {
 	switch (op) {
-	case NODE_LOAD: case NODE_VLOAD: case NODE_STORE: case NODE_COPY: case NODE_CLEAR: case NODE_CALL:
+	case NODE_ASM: case NODE_ATOMIC: case NODE_LOAD: case NODE_VLOAD: case NODE_STORE: case NODE_COPY: case NODE_CLEAR: case NODE_CALL:
 	case NODE_VASTART: case NODE_VAARG: case NODE_ALLOCA: case NODE_STACKSAVE: case NODE_STACKRESTORE:
 		return true;
 	default:
@@ -837,7 +839,8 @@ static void schedule(struct cg *g)
 
 static u32 words(struct cg *g)
 {
-	return (g->nvregs + 63) / 64;
+	/* Keep valid set storage for functions with no virtual registers. */
+	return g->nvregs ? (g->nvregs + 63) / 64 : 1;
 }
 
 static bool bit(const u64 *s, u32 v)
@@ -2580,6 +2583,9 @@ static void free_blocks(struct cg *g)
 
 void cg_free(struct cg *g)
 {
+	cg_free_asm(g);
+	free(g->debug_rows);
+	free(g->cfi_rows);
 	free_blocks(g);
 	arena_deinit(&g->arena);
 	free(g->blocks);
@@ -2600,7 +2606,7 @@ static void dump(struct cg *g, const char *when)
 		for (u32 x = 0; x < mb->ninsts; x++) {
 			const struct minst *m = &mb->insts[x];
 			fprintf(stderr, "\t%s", m->op == MOP_PHI ? "phi" : m->op == MOP_COPY ? "copy" : m->op == MOP_PCOPY ? "pcopy"
-				: g->t->op_name(m->op));
+				: m->op == MOP_ASM ? "asm" : g->t->op_name(m->op));
 			for (u32 k = 0; k < m->nops; k++) {
 				const struct mop *o = &m->o[k];
 				fputs(k ? ", " : " ", stderr);
@@ -2644,6 +2650,14 @@ static void dump(struct cg *g, const char *when)
 void cg_function(struct cg *g, const struct ir *ir, u32 sym)
 {
 	arena_restore(&g->arena, (struct arena_mark) { g->arena.first, 0 });
+	cg_free_asm(g);
+	g->asm_site = 0;
+	g->loc = 0;
+	g->ndebug_rows = 0;
+	g->ncfi_rows = 0;
+	g->function_symbol = sym;
+	g->asm_clobbers = 0;
+	g->asm_no_red_zone = g->failed = false;
 	free_blocks(g);
 	g->ir = ir;
 	g->nvregs = 0;
@@ -2664,11 +2678,38 @@ void cg_function(struct cg *g, const struct ir *ir, u32 sym)
 	loops(g);
 	schedule(g);
 	g->t->isel(g);
+	g->loc = 0;
+	if (g->failed)
+		return;
 	if (g->dump)
 		dump(g, "isel");
 	regalloc(g);
+	g->used_callee_saved |= g->asm_clobbers & ~g->t->caller_saved;
 	layout(g);
 	if (g->dump)
 		dump(g, "regalloc");
 	g->t->emit(g, sym);
+}
+
+
+void cg_debug_pc(struct cg *g, u64 pc, u16 loc)
+{
+	if (!loc || !g->ir->node_source[loc])
+		return;
+	u32 offset = g->ir->node_source[loc] - 1;
+	u32 n = g->ndebug_rows;
+	if (n && g->debug_rows[n - 1].pc == pc) {
+		g->debug_rows[n - 1].offset = offset;
+		return;
+	}
+	if (n && g->debug_rows[n - 1].offset == offset)
+		return;
+	GROW(g->debug_rows, g->ndebug_rows, g->capdebug_rows, 32);
+	g->debug_rows[g->ndebug_rows++] = (struct cg_debug_row) { pc, offset };
+}
+
+void cg_cfi(struct cg *g, u64 pc, enum cfi_rule rule, u8 reg, i32 offset)
+{
+	GROW(g->cfi_rows, g->ncfi_rows, g->capcfi_rows, 16);
+	g->cfi_rows[g->ncfi_rows++] = (struct cg_cfi_row) { pc, offset, rule, reg };
 }

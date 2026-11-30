@@ -5,7 +5,11 @@
 #include "ir.h"
 #include "diag.h"
 
+struct types;
+
 struct options {
+	bool debug;
+	void (*finish_debug)(void *ctx, const struct types *types);
 	bool wall;        /* -Wall: unused variables */
 	bool wextra;      /* -Wextra: sign comparisons */
 	bool werror;      /* -Werror: warnings are errors */
@@ -14,6 +18,7 @@ struct options {
 	bool no_inline;   /* -fno-inline: no function is inlined */
 	u32 inline_limit; /* -finline-limit=N: the largest function inlined (graph nodes; 0: the default) */
 	bool riscv;       /* RV64 uses a different long double format */
+	bool no_red_zone;
 	bool general_regs_only; /* -mgeneral-regs-only: floating point is an error (kernels: no SSE state touched) */
 	/*
 	 * Whole projects (xcc build): the graphs of other translation units'
@@ -45,6 +50,8 @@ struct global_reloc {
 
 /* An object with static storage that is defined (or a string literal). */
 struct global_info {
+	const char *section;
+	u32 debug_type, debug_decl, debug_name_length;
 	const char *name;
 	u32 name_length;
 	u32 size, align;

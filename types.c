@@ -578,11 +578,13 @@ static void puts_(struct sbuf *s, const char *str)
 
 static const char *quals_text(u8 quals)
 {
-	static const char *const text[8] = {
+	static const char *const text[16] = {
 		"", "const", "volatile", "const volatile", "restrict", "const restrict",
 		"volatile restrict", "const volatile restrict",
+		"_Atomic", "const _Atomic", "volatile _Atomic", "const volatile _Atomic",
+		"restrict _Atomic", "const restrict _Atomic", "volatile restrict _Atomic", "const volatile restrict _Atomic",
 	};
-	return text[quals & 7];
+	return text[quals & 15];
 }
 
 /*

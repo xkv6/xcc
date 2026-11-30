@@ -16,24 +16,55 @@ static u32 hash_name(const char *s, u32 len)
 	return h;
 }
 
+u32 obj_named_section(struct obj *o, const char *name, u32 flags, bool nobits)
+{
+	if (!*name || !strcmp(name, ".symtab") || !strcmp(name, ".strtab") ||
+	    !strcmp(name, ".shstrtab") || !strcmp(name, ".note.GNU-stack") ||
+	    !strcmp(name, ".riscv.attributes") || !strncmp(name, ".rela.", 6))
+		return SEC_UNDEF;
+	for (u32 i = 0; i < o->nsec; i++) {
+		const struct obj_section *s = &o->sec[i];
+		if (!strcmp(s->name, name))
+			return s->flags == flags && s->nobits == nobits ? i : SEC_UNDEF;
+	}
+	if (o->nsec >= 0x7f00) /* section headers, plus room for relocation sections */
+		return SEC_UNDEF;
+	if (o->nsec == o->capsec) {
+		o->capsec = o->capsec ? 2 * o->capsec : 8;
+		o->sec = xrealloc(o->sec, o->capsec * sizeof(*o->sec));
+	}
+	size_t n = strlen(name) + 1;
+	char *copy = xmalloc(n);
+	memcpy(copy, name, n);
+	o->sec[o->nsec] = (struct obj_section) { .name = copy, .flags = flags, .nobits = nobits, .align = 1 };
+	return o->nsec++;
+}
+
 void obj_init(struct obj *o)
 {
 	memset(o, 0, sizeof(*o));
 	o->table_cap = 256;
 	o->table = xcalloc(o->table_cap, sizeof(*o->table));
-	for (u32 s = 0; s < SEC_COUNT; s++)
-		o->sec[s].align = 1;
+	obj_named_section(o, ".text", OBJ_ALLOC | OBJ_EXEC, false);
+	obj_named_section(o, ".data", OBJ_ALLOC | OBJ_WRITE, false);
+	obj_named_section(o, ".rodata", OBJ_ALLOC, false);
+	obj_named_section(o, ".data.rel.ro", OBJ_ALLOC | OBJ_WRITE, false);
+	obj_named_section(o, ".bss", OBJ_ALLOC | OBJ_WRITE, true);
+	obj_named_section(o, ".tdata", OBJ_ALLOC | OBJ_WRITE | OBJ_TLS_FLAG, false);
+	obj_named_section(o, ".tbss", OBJ_ALLOC | OBJ_WRITE | OBJ_TLS_FLAG, true);
 }
 
 void obj_free(struct obj *o)
 {
-	for (u32 s = 0; s < SEC_COUNT; s++) {
+	for (u32 s = 0; s < o->nsec; s++) {
+		free((char *)o->sec[s].name);
 		free(o->sec[s].data);
 		free(o->sec[s].relocs);
 	}
 	for (u32 i = 0; i < o->nsyms; i++)
 		if (o->syms[i].type != OBJ_SECTION)
 			free((char *)o->syms[i].name);
+	free(o->sec);
 	free(o->syms);
 	free(o->table);
 	memset(o, 0, sizeof(*o));
@@ -83,42 +114,37 @@ u32 obj_symbol(struct obj *o, const char *name, u32 length)
 	return id;
 }
 
-u32 obj_section_symbol(struct obj *o, enum obj_section_kind s)
+u32 obj_section_symbol(struct obj *o, u32 s)
 {
-	if (!o->section_sym[s])
-		o->section_sym[s] = new_symbol(o, (struct obj_symbol) { "", 0, (u8)s, OBJ_LOCAL, OBJ_SECTION, 0, 0 }) + 1;
-	return o->section_sym[s] - 1;
+	if (!o->sec[s].symbol)
+		o->sec[s].symbol = new_symbol(o, (struct obj_symbol) { "", 0, (u16)s, OBJ_LOCAL, OBJ_SECTION, 0, 0 }) + 1;
+	return o->sec[s].symbol - 1;
 }
 
-void obj_define(struct obj *o, u32 sym, enum obj_section_kind s, u64 value, u64 size, u8 bind, u8 type)
+void obj_define(struct obj *o, u32 sym, u32 s, u64 value, u64 size, u8 bind, u8 type)
 {
 	struct obj_symbol *y = &o->syms[sym];
-	y->section = (u8)s;
+	y->section = (u16)s;
 	y->value = value;
 	y->size = size;
 	y->bind = bind;
 	y->type = type;
 }
 
-static bool is_nobits(enum obj_section_kind s)
-{
-	return s == SEC_BSS || s == SEC_TBSS;
-}
-
-u64 obj_append(struct obj *o, enum obj_section_kind s, const void *data, u64 size, u32 align)
+u64 obj_append(struct obj *o, u32 s, const void *data, u64 size, u32 align)
 {
 	struct obj_section *sec = &o->sec[s];
 	if (align > sec->align)
 		sec->align = align;
 	u64 at = align > 1 ? (sec->size + align - 1) / align * align : sec->size;
-	if (!is_nobits(s) && at + size > sec->size) {
+	if (!sec->nobits && at + size > sec->size) {
 		if (at + size > sec->cap) {
 			while (at + size > sec->cap)
 				sec->cap = sec->cap ? sec->cap * 2 : 4096;
 			sec->data = xrealloc(sec->data, sec->cap);
 		}
 		/* Padding: int3 in code (never executed), zeros elsewhere. */
-		memset(sec->data + sec->size, s == SEC_TEXT ? 0xcc : 0, at - sec->size);
+		memset(sec->data + sec->size, sec->flags & OBJ_EXEC ? 0xcc : 0, at - sec->size);
 		if (data)
 			memcpy(sec->data + at, data, size);
 		else
@@ -128,7 +154,7 @@ u64 obj_append(struct obj *o, enum obj_section_kind s, const void *data, u64 siz
 	return at;
 }
 
-void obj_reloc(struct obj *o, enum obj_section_kind s, u64 offset, u32 sym, u32 type, i64 addend)
+void obj_reloc(struct obj *o, u32 s, u64 offset, u32 sym, u32 type, i64 addend)
 {
 	struct obj_section *sec = &o->sec[s];
 	if (sec->nrelocs == sec->caprelocs) {
@@ -192,20 +218,6 @@ struct shdr {
 	u64 addralign, entsize;
 };
 
-static const struct {
-	const char *name, *rela;
-	u32 type;
-	u64 flags;
-} section_info[SEC_COUNT] = {
-	[SEC_TEXT] = { ".text", ".rela.text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR },
-	[SEC_DATA] = { ".data", ".rela.data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE },
-	[SEC_RODATA] = { ".rodata", ".rela.rodata", SHT_PROGBITS, SHF_ALLOC },
-	[SEC_RELRO] = { ".data.rel.ro", ".rela.data.rel.ro", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE },
-	[SEC_BSS] = { ".bss", NULL, SHT_NOBITS, SHF_ALLOC | SHF_WRITE },
-	[SEC_TDATA] = { ".tdata", ".rela.tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS },
-	[SEC_TBSS] = { ".tbss", NULL, SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS },
-};
-
 struct fn_range {
 	u64 start, end;
 	u32 sym;
@@ -255,13 +267,13 @@ void obj_drop_unused_functions(struct obj *o)
 	qsort(r, n, sizeof(*r), range_order);
 	for (u32 k = 0; k < n; k++)
 		range_of_sym[r[k].sym] = k;
-	u32 text_sym = o->section_sym[SEC_TEXT] ? o->section_sym[SEC_TEXT] - 1 : UINT32_MAX;
+	u32 text_sym = o->sec[SEC_TEXT].symbol ? o->sec[SEC_TEXT].symbol - 1 : UINT32_MAX;
 	/* roots: what the other sections refer to */
 	u32 *work = xmalloc((n + 1) * sizeof(u32)), nw = 0;
 	for (u32 k = 0; k < n; k++)
 		if (r[k].live)
 			work[nw++] = k;
-	for (u32 s = 0; s < SEC_COUNT; s++) {
+	for (u32 s = 0; s < o->nsec; s++) {
 		if (s == SEC_TEXT)
 			continue;
 		for (u32 i = 0; i < o->sec[s].nrelocs; i++) {
@@ -306,17 +318,15 @@ void obj_drop_unused_functions(struct obj *o)
 	for (u32 k = 0; k < n; k++)
 		dead += !r[k].live;
 	if (dead) {
-		/* compact: live functions keep their order and alignment (16) */
+		/* Keep each function's alignment within the section, including inline asm. */
 		u8 *data = xmalloc(t->size + 16);
-		u64 at = 0, prev = 0;
+		u64 at = 0;
 		for (u32 k = 0; k < n; k++) {
 			/* bytes between functions (padding) go with the function before */
 			u64 end = k + 1 < n ? r[k + 1].start : t->size;
-			(void)prev;
 			if (!r[k].live)
 				continue;
-			u64 align = 16;
-			u64 pad = (align - at % align) % align;
+			u64 pad = (r[k].start - at) & (t->align - 1);
 			memset(data + at, 0xcc, pad);
 			at += pad;
 			r[k].to = at;
@@ -340,7 +350,7 @@ void obj_drop_unused_functions(struct obj *o)
 		}
 		t->nrelocs = w;
 		/* jump tables (in .rodata) point into .text: follow, or drop with a dead function */
-		for (u32 s = 0; s < SEC_COUNT; s++) {
+		for (u32 s = 0; s < o->nsec; s++) {
 			if (s == SEC_TEXT)
 				continue;
 			struct obj_section *sec = &o->sec[s];
@@ -399,9 +409,8 @@ void obj_drop_unused_functions(struct obj *o)
 bool elf_write(const struct obj *o, u16 machine, const char *arch, const char *path)
 {
 	struct buf file = { 0 }, shstr = { 0 }, str = { 0 };
-	struct shdr sh[32];
+	struct shdr *sh = xcalloc(2 * o->nsec + 8, sizeof(*sh));
 	u32 nsh = 1;
-	memset(sh, 0, sizeof(sh));
 	put_u8(&shstr, 0);
 	put_u8(&str, 0);
 
@@ -409,16 +418,16 @@ bool elf_write(const struct obj *o, u16 machine, const char *arch, const char *p
 	put(&file, NULL, 64);
 
 	/* Section contents (empty sections are left out). */
-	u32 index_of[SEC_COUNT] = { 0 };
-	for (u32 s = 0; s < SEC_COUNT; s++) {
+	u32 *index_of = xcalloc(o->nsec, sizeof(*index_of));
+	for (u32 s = 0; s < o->nsec; s++) {
 		const struct obj_section *sec = &o->sec[s];
-		if (!sec->size && s != SEC_TEXT)
+		if (!sec->size && !sec->symbol && s != SEC_TEXT && s < SEC_COUNT)
 			continue;
 		put_align(&file, sec->align > 16 ? sec->align : 16);
 		struct shdr *h = &sh[nsh];
-		h->name = add_string(&shstr, section_info[s].name, (u32)strlen(section_info[s].name));
-		h->type = section_info[s].type;
-		h->flags = section_info[s].flags;
+		h->name = add_string(&shstr, sec->name, (u32)strlen(sec->name));
+		h->type = sec->nobits ? SHT_NOBITS : SHT_PROGBITS;
+		h->flags = sec->flags;
 		h->offset = file.n;
 		h->size = sec->size;
 		h->addralign = sec->align;
@@ -489,13 +498,16 @@ bool elf_write(const struct obj *o, u16 machine, const char *arch, const char *p
 	h->entsize = 24;
 
 	/* Relocations. */
-	for (u32 s = 0; s < SEC_COUNT; s++) {
+	for (u32 s = 0; s < o->nsec; s++) {
 		const struct obj_section *sec = &o->sec[s];
 		if (!sec->nrelocs || !index_of[s])
 			continue;
 		put_align(&file, 8);
 		struct shdr *r = &sh[nsh];
-		r->name = add_string(&shstr, section_info[s].rela, (u32)strlen(section_info[s].rela));
+		u32 len = (u32)strlen(sec->name);
+		r->name = (u32)shstr.n;
+		put(&shstr, ".rela", 5);
+		put(&shstr, sec->name, len + 1);
 		r->type = SHT_RELA;
 		r->flags = SHF_INFO_LINK;
 		r->offset = file.n;
@@ -565,7 +577,7 @@ bool elf_write(const struct obj *o, u16 machine, const char *arch, const char *p
 	put_u64(&hdr, 0); /* entry */
 	put_u64(&hdr, 0); /* program headers */
 	put_u64(&hdr, shoff);
-	put_u32(&hdr, 0); /* flags */
+	put_u32(&hdr, o->elf_flags);
 	put_u16(&hdr, 64);
 	put_u16(&hdr, 0);
 	put_u16(&hdr, 0);
@@ -584,5 +596,7 @@ bool elf_write(const struct obj *o, u16 machine, const char *arch, const char *p
 	free(str.p);
 	free(order);
 	free(elf_index);
+	free(index_of);
+	free(sh);
 	return ok;
 }

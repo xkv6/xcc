@@ -79,4 +79,15 @@ void build(struct xcc_build *b)
 }
 BUILD
 (cd "$tmp/project" && "$xcc" build && "$qemu" -cpu rv64,v=false xcc-out/bin/kernel)
+for test in run_atomics run_kernel_barrier run_inline_asm; do
+	"$xcc" --target=riscv64-linux -march=rva23u64 -mgeneral-regs-only "$src/start.S" 		"$root/tests/cases/$test.c" -o "$tmp/$test"
+	"$qemu" -cpu rva23u64 "$tmp/$test"
+done
+if "$xcc" --target=riscv64-elf -march=rv64i -c "$root/tests/cases/run_atomics.c" 	-o "$tmp/no-atomic.o" 2>"$tmp/no-atomic.err"; then
+	echo "accepted atomic RMW without the A extension" >&2
+	exit 1
+fi
+grep -q 'atomic read-modify-write requires the A extension' "$tmp/no-atomic.err"
+"$xcc" --target=riscv64-linux -T "$src/tls.ld" "$src/tls_start.S" "$src/tls.c" -o "$tmp/tls"
+"$qemu" "$tmp/tls"
 echo 'riscv: scalar, Zbb, RVV and mixed LP64 ABI checks passed'

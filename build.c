@@ -6,7 +6,7 @@
 #include <xcc/build.h>
 
 static const char *const sources[] = {
-	"xcc.c", "mem.c", "lexer.c", "parser.c", "symbol.c", "types.c", "diag.c", "pp.c", "ir.c", "cg.c", "x86.c", "riscv.c", "elf.c",
+	"xcc.c", "mem.c", "lexer.c", "parser.c", "symbol.c", "types.c", "diag.c", "pp.c", "ir.c", "cg.c", "x86.c", "riscv.c", "inlineasm.c", "dwarf.c", "elf.c",
 	"compile.c", "project.c",
 };
 

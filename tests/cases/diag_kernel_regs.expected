@@ -1,0 +1,4 @@
+tests/cases/diag_kernel_regs.c:4:6: error: 'use_aggregate' uses floating point, which -mgeneral-regs-only forbids
+    4 | void use_aggregate(struct float_pair args)
+      |      ^~~~~~~~~~~~~
+exit: 1

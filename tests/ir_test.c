@@ -655,8 +655,46 @@ static void test_trap(void)
 	ir_free(&ir);
 }
 
+static void test_atomic_orders_memory(void)
+{
+	setup();
+	ir_ref addr = ir_global(&ir, 0);
+	ir_ref store = ir_store(&ir, start, ir_initial_memory(&ir), addr, x, false);
+	ir_ref atomic = ir_atomic(&ir, start, store,
+				  ir_atomic_desc(AT_FENCE, 0, MO_SEQ_CST), IR_NONE, IR_NONE, IR_NONE);
+	ir_ref after = ir_proj(&ir, atomic, 0, IR_MEM);
+	ir_ref value = ir_load(&ir, start, after, addr, IR_I64);
+	ir_return(&ir, start, after, value);
+	ir_optimize_memory(&ir);
+	CHECK(ir_node(&ir, value)->op == NODE_LOAD);
+	CHECK(ir_in(&ir, value, 1) == after && ir_in(&ir, atomic, 1) == store);
+	CHECK(ir_may_clobber(&ir, atomic, addr, 8));
+	ir_free(&ir);
+}
+
+static void test_asm_orders_memory(void)
+{
+	setup();
+	ir_ref addr = ir_global(&ir, 0);
+	ir_ref store = ir_store(&ir, start, ir_initial_memory(&ir), addr, x, false);
+	const struct ir_asm as = { .text = "", .clobbers = { "memory" }, .nclobbers = 1, .extended = true };
+	const ir_ref args[] = { IR_NONE };
+	ir_ref assembly = ir_asm(&ir, start, store, &as, args, 0);
+	ir_ref after = ir_proj(&ir, assembly, 0, IR_MEM);
+	ir_ref value = ir_load(&ir, start, after, addr, IR_I64);
+	ir_return(&ir, start, after, value);
+	ir_optimize_memory(&ir);
+	ir_remove_dead(&ir);
+	CHECK(op(assembly) == NODE_ASM && op(value) == NODE_LOAD);
+	CHECK(ir_in(&ir, value, 1) == after && ir_in(&ir, assembly, 1) == store);
+	CHECK(ir_may_clobber(&ir, assembly, addr, 8));
+	ir_free(&ir);
+}
+
 int main(void)
 {
+	test_asm_orders_memory();
+	test_atomic_orders_memory();
 	test_gvn();
 	test_folding();
 	test_long_double();

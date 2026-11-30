@@ -3,7 +3,7 @@
 
 #include "utils.h"
 
-enum { RV_M = 1, RV_ZBB = 2, RV_V = 4, RV_F = 8, RV_D = 16, RV_A = 32, RV_C = 64, RV_ZBA = 128, RV_ZBS = 256, RV_ZICSR = 512, RV_ZIFENCEI = 1024 };
+enum { RV_M = 1, RV_ZBB = 2, RV_V = 4, RV_F = 8, RV_D = 16, RV_A = 32, RV_C = 64, RV_ZBA = 128, RV_ZBS = 256, RV_ZICSR = 512, RV_ZIFENCEI = 1024, RV_ZIHINTPAUSE = 2048 };
 #define RV_DEFAULT RV_M
 
 /* Extensions with instruction selection rules in the backend. */

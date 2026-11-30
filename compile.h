@@ -15,7 +15,7 @@
 struct compile_options {
 	struct options parse;      /* warnings, -fno-builtin, inlining */
 	bool mir, stats;           /* --mir, --stats (to the diagnostics stream) */
-	bool no_red_zone, frame_pointer;
+	bool frame_pointer;
 	const char *cpu;           /* -march=/-mtune=, or NULL */
 	bool arch;                 /* it was -march: its instruction set may be used */
 	bool no_whole_project;     /* -fno-whole-project: xcc build inlines nothing from other files */
@@ -34,6 +34,7 @@ struct compile_project {
 	/* Front end: each function and object defined, then the symbols it refers to (after optimization). */
 	void (*note_def)(void *ctx, const char *name, u32 length, bool is_static);
 	void (*note_ref)(void *ctx, const char *name, u32 length, bool is_static);
+	void (*note_linker_refs)(void *ctx);
 	/* Objects: only the definitions this says to keep (NULL: all). */
 	bool (*keep)(void *ctx, const char *name, u32 length, bool is_static);
 };

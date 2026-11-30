@@ -362,6 +362,8 @@ class Gen:
                     out.append(('structcopy', dst[0], src[0]))
                 else:
                     out.append(('memstore', r.choice(structs)[0], r.choice(MEMBERS)[0], self.expr(2)))
+            elif k >= 0.99:
+                out.append(('asm_barrier',))
             elif self.callees and self.assignable():
                 target = r.choice(self.assignable())[0]
                 callee = r.choice(self.callees)
@@ -399,6 +401,7 @@ def c_stmts(stmts, ind):
         elif k == 'assign': out.append('%s%s = %s;' % (pad, s[1], c_expr(s[2])))
         elif k == 'compound': out.append('%s%s %s= %s;' % (pad, s[1], s[2], c_expr(s[3])))
         elif k == 'incdec': out.append(pad + (s[2] + s[1] if s[3] else s[1] + s[2]) + ';')
+        elif k == 'asm_barrier': out.append(pad + '__asm__ ("" ::: "memory");')
         elif k == 'block':
             out.append(pad + '{')
             out += c_stmts(s[1], ind + 1)
@@ -612,6 +615,8 @@ def check_types(e, env):
 def run(stmts, env):
     for s in stmts:
         k = s[0]
+        if k == 'asm_barrier':
+            continue
         if k == 'decl':
             t, v = ev(s[3], env)
             env[-1][s[1]] = (s[2], convert(v, t, s[2]))
@@ -1014,6 +1019,10 @@ class Graph:
                 v = self.entry_mem
             elif sname == 'Call':
                 v = self.calls[src][idx]
+            elif sname == 'Asm':
+                # Generated assembly statements are empty compiler barriers.
+                assert idx == 0
+                v = self.value(self.inputs[src][1], args, phis, memo)
             elif sname == 'Alloca':
                 mem = self.value(self.inputs[src][1], args, phis, memo)
                 if idx == 0:
@@ -1254,6 +1263,58 @@ def fuzz_slices(tmp, xcc, rng, total, native):
     return True
 
 
+def fuzz_atomics(tmp, xcc, rng, total, riscv):
+    """Check native atomic arithmetic, subword isolation, and compare exchange."""
+    source = ['#include <stdatomic.h>',
+              '#if defined(__riscv) && !defined(__riscv_atomic)',
+              'int main(void) { return 0; }', '#else']
+    operators = [('add', lambda x, y: x + y), ('sub', lambda x, y: x - y),
+                 ('and', lambda x, y: x & y), ('or', lambda x, y: x | y),
+                 ('xor', lambda x, y: x ^ y), ('nand', lambda x, y: ~(x & y))]
+    types = [('unsigned char', 8), ('unsigned short', 16), ('unsigned', 32), ('unsigned long', 64)]
+    for i in range(min(total, FUNCS_PER_FILE)):
+        ty, bits = rng.choice(types)
+        mask = (1 << bits) - 1
+        vals = [rng.randrange(mask + 1) for _ in range(3)]
+        source += ['static int atomic%d(void) {' % i,
+                   '    _Alignas(8) _Atomic(%s) cells[3] = { %dULL, %dULL, %dULL };' % (ty, *vals)]
+        for _ in range(8):
+            op, apply = rng.choice(operators)
+            operand = rng.randrange(mask + 1)
+            next_ = apply(vals[1], operand) & mask
+            if rng.randrange(2):
+                source.append('    if (__atomic_fetch_%s(&cells[1], %dULL, 0) != %dULL) return 0;'
+                              % (op, operand, vals[1]))
+            else:
+                source.append('    if (__atomic_%s_fetch(&cells[1], %dULL, 5) != %dULL) return 0;'
+                              % (op, operand, next_))
+            vals[1] = next_
+        source += ['    %s expected = %dULL;' % (ty, vals[1] ^ 1),
+                   '    if (atomic_compare_exchange_weak(&cells[1], &expected, 99)) return 0;',
+                   '    if (expected != %dULL) return 0;' % vals[1],
+                   '    if (!atomic_compare_exchange_strong(&cells[1], &expected, 99)) return 0;',
+                   '    return cells[0] == %dULL && cells[1] == 99 && cells[2] == %dULL;' % (vals[0], vals[2]),
+                   '}']
+    source += ['int main(void) {'] + ['    if (!atomic%d()) return %d;' % (i, i+1)
+                                     for i in range(min(total, FUNCS_PER_FILE))] + ['    return 0; }', '#endif']
+    path, exe = os.path.join(tmp, 'atomics.c'), os.path.join(tmp, 'atomics')
+    with open(path, 'w') as f:
+        f.write('\n'.join(source) + '\n')
+    flags, runner = [], []
+    if riscv:
+        arch = os.environ.get('XCC_RISCV_ARCH', 'rva23u64')
+        cpu = os.environ.get('XCC_RISCV_CPU', 'rva23u64')
+        flags = ['--target=riscv64-linux', '-march=' + arch,
+                 os.path.join(os.path.dirname(os.path.abspath(__file__)), 'riscv', 'start.S')]
+        runner = [os.environ.get('QEMU_RISCV64', 'qemu-riscv64'), '-cpu', cpu]
+    subprocess.run([xcc, *flags, path, '-o', exe], check=True)
+    result = subprocess.run([*runner, exe], timeout=20)
+    if result.returncode:
+        print('atomic fuzz failed with status %d:\n%s' % (result.returncode, '\n'.join(source)))
+        return False
+    return True
+
+
 def riscv_case(tmp, xcc, funcs_c, oracle, globals_, funcs):
     """Run the host oracle's defined cases in a libc-free RV64 executable."""
     startup = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'riscv', 'start.S')
@@ -1438,6 +1499,9 @@ def main():
                     print(text[start:text.index('\n}\n', start) + 2])
                     return 1
 
+        if (native or riscv) and not fuzz_atomics(tmp, xcc, random.Random(seed), total, riscv):
+            print('atomic fuzz seed %d' % seed)
+            return 1
         if native and not riscv and not fuzz_vector_pairs(tmp, xcc, cc, random.Random(seed), total):
             print('vector pair fuzz seed %d' % seed)
             return 1
