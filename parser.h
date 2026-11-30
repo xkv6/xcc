@@ -13,6 +13,7 @@ struct options {
 	bool no_builtin;  /* -fno-builtin: library functions are plain calls (no inline sqrt) */
 	bool no_inline;   /* -fno-inline: no function is inlined */
 	u32 inline_limit; /* -finline-limit=N: the largest function inlined (graph nodes; 0: the default) */
+	bool riscv;       /* RV64 uses a different long double format */
 	bool general_regs_only; /* -mgeneral-regs-only: floating point is an error (kernels: no SSE state touched) */
 	/*
 	 * Whole projects (xcc build): the graphs of other translation units'

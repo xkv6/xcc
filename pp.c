@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 #include "pp.h"
+#include "riscv.h"
 #include "mem.h"
 
 /*
@@ -2591,10 +2592,6 @@ static const char predefined[] =
 	"#define __STDC_NO_COMPLEX__ 1\n"
 	"#define __STDC_NO_THREADS__ 1\n"
 	"#define __xcc__ 1\n"
-	"#define __x86_64__ 1\n"
-	"#define __x86_64 1\n"
-	"#define __amd64__ 1\n"
-	"#define __amd64 1\n"
 	"#define __ELF__ 1\n"
 	"#define __LP64__ 1\n"
 	"#define _LP64 1\n"
@@ -2631,6 +2628,17 @@ static const char predefined[] =
 	"#define __SIZE_MAX__ 18446744073709551615UL\n"
 	"#define __INTMAX_MAX__ 9223372036854775807L\n"
 	"#define __PTRDIFF_MAX__ 9223372036854775807L\n";
+
+static const char predefined_x86[] =
+	"#define __x86_64__ 1\n"
+	"#define __x86_64 1\n"
+	"#define __amd64__ 1\n"
+	"#define __amd64 1\n";
+
+static const char predefined_riscv[] =
+	"#define __riscv 1\n"
+	"#define __riscv_xlen 64\n"
+	"#define __riscv_float_abi_soft 1\n";
 
 static const char predefined_linux[] =
 	"#define __linux__ 1\n"
@@ -2716,6 +2724,26 @@ bool pp_run(struct pp_cache *c, const struct pp_options *o, const char *path, st
 	define_builtin(&pp, "__INCLUDE_LEVEL__", M_INCLUDE_LEVEL);
 	define_builtin(&pp, "__BASE_FILE__", M_BASE_FILE);
 	run_text(&pp, "<built-in>", predefined, sizeof(predefined) - 1);
+	const char *target = o->riscv ? predefined_riscv : predefined_x86;
+	run_text(&pp, "<built-in>", target, (u32)strlen(target));
+	if (o->riscv) {
+		static const struct { u32 bit; const char *text; } features[] = {
+			{ RV_M, "#define __riscv_mul 1\n#define __riscv_div 1\n#define __riscv_m 2000000\n" },
+			{ RV_A, "#define __riscv_a 2001000\n#define __riscv_atomic 1\n" },
+			{ RV_C, "#define __riscv_c 2000000\n#define __riscv_compressed 1\n" },
+			{ RV_ZICSR, "#define __riscv_zicsr 2000000\n" },
+			{ RV_ZIFENCEI, "#define __riscv_zifencei 2000000\n" },
+			{ RV_ZBA, "#define __riscv_zba 1000000\n" },
+			{ RV_ZBS, "#define __riscv_zbs 1000000\n" },
+			{ RV_ZBB, "#define __riscv_zbb 1000000\n" },
+			{ RV_F, "#define __riscv_f 2002000\n" },
+			{ RV_D, "#define __riscv_d 2002000\n" },
+			{ RV_V, "#define __riscv_v 1000000\n#define __riscv_vector 1\n" },
+		};
+		for (u32 i = 0; i < sizeof(features) / sizeof(features[0]); i++)
+			if (o->riscv_features & features[i].bit)
+				run_text(&pp, "<built-in>", features[i].text, (u32)strlen(features[i].text));
+	}
 	if (o->freestanding)
 		run_text(&pp, "<built-in>", "#define __STDC_HOSTED__ 0\n", 26);
 	else

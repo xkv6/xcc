@@ -1725,6 +1725,10 @@ static bool parse_float_literal(struct parser *p, struct token t, struct value *
 		type = TY_FLOAT;
 		len -= 1;
 	} else if (last == 'l' || last == 'L') {
+		if (p->opt->riscv) {
+			error_tok(p, t, "long double is not implemented on RV64");
+			return false;
+		}
 		type = TY_LDOUBLE;
 		len -= 1;
 	}
@@ -2409,6 +2413,17 @@ static u32 member_symbol(struct parser *p, type_id t, struct token name)
 	return symbols_intern(&p->syms, name.offset, name.length);
 }
 
+static type_id builtin_va_type(struct parser *p)
+{
+	struct types *ts = &p->types;
+	if (!p->opt->riscv)
+		return type_va_list(ts);
+	if (!ts->va_list_tag)
+		ts->va_list_tag = type_struct(ts, false, 0, 0);
+	/* A distinct pointer type lets the parser keep va_list objects addressable. */
+	return type_pointer(ts, ts->va_list_tag);
+}
+
 /* `__builtin_va_list` is a predefined type name (unless redeclared). */
 static bool is_builtin_va_list(struct parser *p, struct token t)
 {
@@ -3058,7 +3073,7 @@ static bool parse_declspec(struct parser *p, struct declspec *ds, bool allow_sto
 		case TOKEN_IDENTIFIER:
 			if (!base && !nlong && !nshort && !nsigned && !nunsigned && is_typedef_name(p, t)) {
 				i32 e = lookup(p, t);
-				other = e >= 0 ? p->ents[e].type : type_va_list(&p->types);
+				other = e >= 0 ? p->ents[e].type : builtin_va_type(p);
 				base = B_OTHER;
 				first = t;
 				advance(p);
@@ -3111,6 +3126,8 @@ done:;
 		if (sign || nshort || nlong > 1)
 			error_tok(p, first, "'%s double' is invalid", sign ? (nunsigned ? "unsigned" : "signed")
 								      : nshort ? "short" : "long long");
+		if (nlong && p->opt->riscv)
+			error_tok(p, first, "long double is not implemented on RV64");
 		t = nlong ? TY_LDOUBLE : TY_DOUBLE;
 		break;
 	case B_CHAR:
@@ -3367,15 +3384,19 @@ static bool va_list_arg(struct parser *p, struct token builtin, ir_ref *addr)
 	struct value v;
 	if (!parse_assignment(p, &v))
 		return false;
-	rvalue(p, &v);
-	type_va_list(ts);
-	if (!type_is_pointer(ts, v.type) || type_unqualified(ts, type_base(ts, v.type)) != ts->va_list_tag) {
+	type_id va_type = builtin_va_type(p);
+	if (!p->opt->riscv)
+		rvalue(p, &v);
+	bool valid = p->opt->riscv
+		? (v.flags & V_LVAL) && type_unqualified(ts, v.type) == va_type
+		: type_is_pointer(ts, v.type) && type_unqualified(ts, type_base(ts, v.type)) == ts->va_list_tag;
+	if (!valid) {
 		error_value(p, v, "passing '%s' to parameter of incompatible type '__builtin_va_list' in '%.*s'",
 			    tname(p, v.type, NULL), TOK(p, builtin));
 		discard(p, v);
 		return false;
 	}
-	*addr = materialize(p, v);
+	*addr = p->opt->riscv ? v.addr : materialize(p, v);
 	ir_escape(&p->ir, *addr); /* the target code reads and writes it */
 	return true;
 }
@@ -3492,7 +3513,7 @@ static bool parse_va_builtin(struct parser *p, struct token name, struct value *
 			break;
 		}
 		if (live(p->ctrl))
-			set_mem(p, ir_copy(&p->ir, p->ctrl, p->mem, ap, src, type_get(ts, ts->va_list_tag)->size));
+			set_mem(p, ir_copy(&p->ir, p->ctrl, p->mem, ap, src, type_get(ts, p->opt->riscv ? builtin_va_type(p) : ts->va_list_tag)->size));
 		else
 			ir_kill_if_unused(&p->ir, src);
 		break;
@@ -4464,7 +4485,8 @@ static struct ir_arg arg_of(struct parser *p, type_id t)
 	if (type_is_void(ts, t))
 		return (struct ir_arg) { .kind = IR_PASS_VOID };
 	if (!type_is_record(ts, t))
-		return (struct ir_arg) { .kind = IR_PASS_SCALAR, .type = irt(p, t) };
+		return (struct ir_arg) { .kind = IR_PASS_SCALAR, .type = irt(p, t),
+			.is_unsigned = type_is_integer(ts, t) && !type_is_signed(ts, t) };
 	const struct type *ty = type_get(ts, t);
 	struct ir_arg a = { .kind = IR_PASS_AGGREGATE, .size = ty->size, .align = ty->align ? ty->align : 1 };
 	a.fields = p->ir.nfields;
@@ -4507,8 +4529,35 @@ static bool builtin_sqrt(struct parser *p, i32 callee_ent, type_id ret, u32 narg
 	return (d || f) && type_unqualified(ts, ret) == want && type_unqualified(ts, args[0].type) == want;
 }
 
+/* Squares and sums of nonnegative values cannot incur sqrt's domain error.
+ * NaNs still propagate through the hardware instruction. Bound the walk over
+ * shared arithmetic DAGs. */
+static bool sqrt_domain_ok(const struct ir *ir, ir_ref x, u32 *budget)
+{
+	if (!*budget)
+		return false;
+	(*budget)--;
+	const struct ir_node *n = ir_node(ir, x);
+	switch (n->op) {
+	case NODE_CONST:
+		return ir_float_value(n->type, n->u.value) >= 0;
+	case NODE_FMUL:
+		return ir_in(ir, x, 0) == ir_in(ir, x, 1);
+	case NODE_FADD:
+		return sqrt_domain_ok(ir, ir_in(ir, x, 0), budget) && sqrt_domain_ok(ir, ir_in(ir, x, 1), budget);
+	case NODE_UITOFP:
+	case NODE_FSQRT:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static ir_ref emit_sqrt(struct parser *p, ir_ref callee, u32 sig, ir_ref x, struct ctype t)
 {
+	u32 budget = 16;
+	if (sqrt_domain_ok(&p->ir, x, &budget))
+		return ir_unary(&p->ir, NODE_FSQRT, t, x);
 	pin(p, callee);
 	pin(p, x);
 	ir_ref r = ir_unary(&p->ir, NODE_FSQRT, t, x);
@@ -7627,6 +7676,8 @@ static void clear_address_taken(struct parser *p)
 static bool needs_memory(struct parser *p, type_id t, u32 sym)
 {
 	struct types *ts = &p->types;
+	if (p->opt->riscv && ts->va_list_tag && type_unqualified(ts, t) == builtin_va_type(p))
+		return true;
 	return address_taken(p, sym) || type_is_array(ts, t) || type_is_record(ts, t) || is_volatile_type(p, t);
 }
 
@@ -7798,6 +7849,7 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 	ir_simplify_control(ir);
 	ir_optimize_memory(ir);
 	ir_remove_dead(ir);
+	ir_hoist_calls(ir);
 	ir_strength_reduce(ir);
 	ir_remove_dead(ir);
 	if (p->opt->general_regs_only && p->d->errors == errors_before) {
@@ -7814,6 +7866,10 @@ static void parse_function_body(struct parser *p, struct declarator *d, struct t
 
 	if (p->d->errors == errors_before && p->d->errors == 0) {
 		i32 e = file_scope_entity(p, d->name);
+		if (e >= 0 && p->ents[e].global >= 0) {
+			u32 g = (u32)p->ents[e].global;
+			p->symbols[g].readonly_integer = p->globals[g].is_static && ir_readonly_integer(ir);
+		}
 		/* small enough to inline at the calls that follow */
 		if (e >= 0 && p->ents[e].global >= 0 && !p->opt->no_inline) {
 			u32 gi = (u32)p->ents[e].global;

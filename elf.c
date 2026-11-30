@@ -359,6 +359,17 @@ void obj_drop_unused_functions(struct obj *o)
 			}
 			sec->nrelocs = v;
 		}
+		/* Local labels used by paired PC-relative relocations move with their code. */
+		for (u32 i = 0; i < o->nsyms; i++) {
+			struct obj_symbol *y = &o->syms[i];
+			if (y->section != SEC_TEXT || y->type != OBJ_NOTYPE || y->bind != OBJ_LOCAL)
+				continue;
+			i64 k = range_of(r, n, y->value);
+			if (k >= 0 && r[k].live)
+				y->value = y->value - r[k].start + r[k].to;
+			else if (k >= 0)
+				y->type = OBJ_DEAD;
+		}
 		for (u32 k = 0; k < n; k++) {
 			struct obj_symbol *y = &o->syms[r[k].sym];
 			if (r[k].live) {
@@ -385,7 +396,7 @@ void obj_drop_unused_functions(struct obj *o)
 	free(order);
 }
 
-bool elf_write(const struct obj *o, u16 machine, const char *path)
+bool elf_write(const struct obj *o, u16 machine, const char *arch, const char *path)
 {
 	struct buf file = { 0 }, shstr = { 0 }, str = { 0 };
 	struct shdr sh[32];
@@ -414,6 +425,25 @@ bool elf_write(const struct obj *o, u16 machine, const char *path)
 		if (h->type != SHT_NOBITS)
 			put(&file, sec->data, sec->size);
 		index_of[s] = nsh++;
+	}
+
+	if (arch) {
+		u32 len = (u32)strlen(arch) + 1;
+		struct shdr *h = &sh[nsh++];
+		h->name = add_string(&shstr, ".riscv.attributes", 17);
+		h->type = 0x70000003; /* SHT_RISCV_ATTRIBUTES */
+		h->offset = file.n;
+		h->addralign = 1;
+		put_u8(&file, 'A');
+		put_u32(&file, 18 + len); /* vendor subsection length */
+		put(&file, "riscv", 6);
+		put_u8(&file, 1); /* Tag_File */
+		put_u32(&file, 8 + len);
+		put_u8(&file, 4); /* Tag_RISCV_stack_align */
+		put_u8(&file, 16);
+		put_u8(&file, 5); /* Tag_RISCV_arch */
+		put(&file, arch, len);
+		h->size = file.n - h->offset;
 	}
 
 	/* Symbols: the null one, then locals (sections first), then globals. */

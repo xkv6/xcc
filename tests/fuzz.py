@@ -1175,6 +1175,38 @@ class Graph:
 
 # ---------------------------------------------------------------- driver
 
+def fuzz_vector_pairs(tmp, xcc, cc, rng, total):
+    """Compare straight-line pairs, including displacements that create dependencies."""
+    src = ['#include <stdio.h>']
+    calls = []
+    for i in range(min(total, FUNCS_PER_FILE)):
+        offset = rng.randrange(6)
+        expr = 'p[{j}]'
+        for _ in range(rng.randrange(1, 5)):
+            op = rng.choice(['+', '-', '*', '/'])
+            expr = '(' + expr + op + rng.choice(['k', '0.75', '1.25']) + ')'
+        src.append('void pair%d(double *p, double k) {' % i)
+        for j in range(2):
+            src.append('p[%d] = %s;' % (offset + j, expr.format(j=j + 2)))
+        src.append('}')
+        calls.extend(['{ double p[] = { 2,-1,3,-5,4,8,9 };',
+                      'pair%d(p, 1.5);' % i,
+                      'for (int j=0; j<7; j++) printf("%a\\n", p[j]); }'])
+    src += ['int main(void) {'] + calls + ['return 0; }']
+    path = os.path.join(tmp, 'pairs.c')
+    with open(path, 'w') as f:
+        f.write('\n'.join(src))
+    outputs = []
+    for compiler in (cc, xcc):
+        exe = os.path.join(tmp, 'pairs')
+        subprocess.run([compiler, '-fno-inline', path, '-o', exe], check=True)
+        outputs.append(subprocess.check_output([exe]))
+    if outputs[0] != outputs[1]:
+        print('vector pair mismatch:\n' + '\n'.join(src))
+        return False
+    return True
+
+
 def fuzz_slices(tmp, xcc, rng, total, native):
     """Generate in-bounds subslices of arrays and check their pointer and length."""
     cases = []
@@ -1222,9 +1254,42 @@ def fuzz_slices(tmp, xcc, rng, total, native):
     return True
 
 
+def riscv_case(tmp, xcc, funcs_c, oracle, globals_, funcs):
+    """Run the host oracle's defined cases in a libc-free RV64 executable."""
+    startup = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'riscv', 'start.S')
+    harness = ['extern %s %s;' % (t, name) for name, t, _ in globals_]
+    harness += ['%s f%d(int a, int b);' % (ret, i) for i, (_, _, ret) in enumerate(funcs)]
+    harness.append('int main(void) {')
+    lines = oracle.splitlines()
+    assert len(lines) < 255
+    for index, line in enumerate(lines, 1):
+        i, a, b, expect = map(int, line.split())
+        harness += ['%s = %d;' % (name, value) for name, _, value in globals_]
+        expected = expect & ((1 << 64) - 1)
+        harness.append('if ((unsigned long long)(long long)f%d(%d, %d) != %dULL) return %d;'
+                       % (i, a, b, expected, index))
+    harness.append('return 0; }')
+    path, exe = os.path.join(tmp, 'riscv.c'), os.path.join(tmp, 'riscv')
+    with open(path, 'w') as f:
+        f.write('\n'.join(harness))
+    arch = os.environ.get('XCC_RISCV_ARCH', 'rva23u64')
+    project = [xcc, '--target=riscv64-linux', '-march=' + arch, '-w', path, funcs_c, startup, '-o', exe]
+    subprocess.run(project, check=True)
+    qemu = os.environ.get('QEMU_RISCV64', 'qemu-riscv64')
+    cpu = os.environ.get('XCC_RISCV_CPU', 'rva23u64')
+    run = subprocess.run([qemu, '-cpu', cpu, exe], timeout=20)
+    if run.returncode:
+        index = run.returncode - 1
+        case = lines[index] if 0 <= index < len(lines) else 'signal or emulator failure'
+        print('RV64 mismatch, status %d, case %s' % (run.returncode, case))
+        return -1
+    return len(lines)
+
+
 def main():
     native = '--native' in sys.argv
-    argv = [a for a in sys.argv if a != '--native']
+    riscv = '--riscv' in sys.argv
+    argv = [a for a in sys.argv if a not in ('--native', '--riscv')]
     total = int(argv[1]) if len(argv) > 1 else 200
     seed = int(argv[2]) if len(argv) > 2 else random.randrange(2**32)
     rng = random.Random(seed)
@@ -1289,6 +1354,15 @@ def main():
             subprocess.run([cc, '-w', '-O0', harness_c, '-o', exe], check=True)
             oracle = subprocess.run([exe], check=True, capture_output=True, text=True).stdout
 
+            if riscv:
+                n = riscv_case(tmp, xcc, funcs_c, oracle, gvars, funcs)
+                if n < 0:
+                    with open('fuzz-failure.c', 'w') as f:
+                        f.write('\n'.join(src))
+                    print('RV64 seed %d, input saved as fuzz-failure.c' % seed)
+                    return 1
+                compared += n
+                continue
             if native:
                 # xcc's machine code: the functions as an object file, linked with the same harness.
                 obj = os.path.join(tmp, 'funcs.o')
@@ -1364,7 +1438,10 @@ def main():
                     print(text[start:text.index('\n}\n', start) + 2])
                     return 1
 
-        if not fuzz_slices(tmp, xcc, random.Random(seed), total, native):
+        if native and not riscv and not fuzz_vector_pairs(tmp, xcc, cc, random.Random(seed), total):
+            print('vector pair fuzz seed %d' % seed)
+            return 1
+        if not riscv and not fuzz_slices(tmp, xcc, random.Random(seed), total, native):
             print('slice fuzz seed %d' % seed)
             return 1
 

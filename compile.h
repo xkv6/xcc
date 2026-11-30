@@ -20,6 +20,7 @@ struct compile_options {
 	bool arch;                 /* it was -march: its instruction set may be used */
 	bool no_whole_project;     /* -fno-whole-project: xcc build inlines nothing from other files */
 	bool freestanding;         /* -ffreestanding (or a bare target): no hosted library assumed */
+	bool riscv;                /* RV64 target with LP64 ABI */
 	bool no_os;                /* --target=x86_64-elf: no operating system (implies freestanding) */
 };
 
@@ -60,6 +61,6 @@ const char *const *compile_system_dirs(const struct compile_options *o, u32 *n);
 bool run_program(char *const *argv);
 
 /* Is `cpu` a processor -march=/-mtune= knows? */
-bool compile_cpu_known(const char *cpu);
+bool compile_target_features(const struct compile_options *o, u32 *features);
 
 #endif

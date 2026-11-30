@@ -867,14 +867,17 @@ static u32 uses_of(const struct minst *m, struct use *u)
 	u32 n = 0;
 	if (m->op == MOP_PHI)
 		return 0;
-	for (u32 k = 0; k < m->nops; k++) {
-		const struct mop *o = &m->o[k];
-		if (o->kind == MO_REG && (o->flags & OF_USE) && is_vreg(o->reg))
-			u[n++] = (struct use) { o->reg, (u16)k, 0 };
-		if ((o->kind == MO_MEM || o->kind == MO_ADDR) && is_vreg(o->reg))
-			u[n++] = (struct use) { o->reg, (u16)k, 0 };
-		if ((o->kind == MO_MEM || o->kind == MO_ADDR) && is_vreg(o->index))
-			u[n++] = (struct use) { o->index, (u16)k, 1 };
+	const struct mop *o = m->o;
+	for (u32 k = 0, end = m->nops; k < end; k++, o++) {
+		if (o->kind == MO_REG) {
+			if ((o->flags & OF_USE) && is_vreg(o->reg))
+				u[n++] = (struct use) { o->reg, (u16)k, 0 };
+		} else if (o->kind == MO_MEM || o->kind == MO_ADDR) {
+			if (is_vreg(o->reg))
+				u[n++] = (struct use) { o->reg, (u16)k, 0 };
+			if (is_vreg(o->index))
+				u[n++] = (struct use) { o->index, (u16)k, 1 };
+		}
 	}
 	return n;
 }
@@ -964,6 +967,12 @@ static void fix_tied(struct cg *g)
 			struct minst *m = &mb->insts[x];
 			if ((m->flags & MF_TIED) && m->o[1].kind == MO_REG && is_vreg(m->o[1].reg)) {
 				u32 src = m->o[1].reg;
+				if ((m->flags & MF_COMMUTATIVE) && bit(live, src - VREG0) && m->o[2].kind == MO_REG &&
+				    is_vreg(m->o[2].reg) && !bit(live, m->o[2].reg - VREG0)) {
+					m->o[1].reg = m->o[2].reg;
+					m->o[2].reg = src;
+					src = m->o[1].reg;
+				}
 				bool twice = false;
 				for (u32 k = 2; k < m->nops; k++) {
 					const struct mop *o = &m->o[k];
@@ -2468,6 +2477,8 @@ static void tail_duplicate(struct cg *g)
 
 static void layout(struct cg *g)
 {
+	if (g->t->postalloc)
+		g->t->postalloc(g);
 	tail_duplicate(g);
 	u32 n = g->nblocks;
 	/* jump threading: follow chains of jump-only blocks */

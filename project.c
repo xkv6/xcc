@@ -13,6 +13,7 @@
 
 #include "project.h"
 #include "compile.h"
+#include "riscv.h"
 #include "mem.h"
 #include "ir.h"
 
@@ -769,7 +770,14 @@ static bool is_assembly(const char *path)
 static bool assemble(struct job *j, const char *tmp, FILE *diag, struct compile_deps *deps, char **depfile_text)
 {
 	struct strv argv = { 0 };
-	strv_add(&argv, "cc");
+	strv_add(&argv, j->co->riscv ? "clang" : "cc");
+	if (j->co->riscv) {
+		strv_add(&argv, j->co->no_os ? "--target=riscv64-none-elf" : "--target=riscv64-linux-gnu");
+		char march[RV_ARCH_BUFFER];
+		riscv_arch_option(march, j->ppo->riscv_features);
+		strv_add(&argv, march);
+		strv_add(&argv, "-mabi=lp64");
+	}
 	strv_add(&argv, "-c");
 	for (u32 i = 0; i < j->includes->n; i++) {
 		char *f = format("-I%s", j->includes->v[i]);
@@ -1546,7 +1554,8 @@ static bool prepare(struct artifact *a)
 			return false;
 		}
 	}
-	if (a->co.cpu && !compile_cpu_known(a->co.cpu)) {
+	u32 features;
+	if (!compile_target_features(&a->co, &features)) {
 		fprintf(stderr, "xcc build: unknown processor '%s' for '%s' (in build.c)\n", a->co.cpu, a->name);
 		return false;
 	}
@@ -1555,6 +1564,7 @@ static bool prepare(struct artifact *a)
 	a->ppo = (struct pp_options) {
 		.include_dirs = (const char *const *)a->includes.v, .ninclude = a->includes.n,
 		.system_dirs = sys, .nsystem = nsys,
+		.riscv = a->co.riscv, .riscv_features = features,
 		.defines = (const char *const *)a->defines.v, .ndefines = a->defines.n,
 	};
 	return true;
@@ -1590,7 +1600,15 @@ static bool produce(struct graph *g, u32 ai, bool verbose, u32 *nlinked)
 	if (a->exe) {
 		mkdir_p(OUT "/bin");
 		a->output = format(OUT "/bin/%s", a->name);
-		strv_add(&argv, "cc");
+		strv_add(&argv, a->co.riscv ? "clang" : "cc");
+		if (a->co.riscv) {
+			strv_add(&argv, a->co.no_os ? "--target=riscv64-none-elf" : "--target=riscv64-linux-gnu");
+			strv_add(&argv, "-fuse-ld=lld");
+			char march[RV_ARCH_BUFFER];
+			riscv_arch_option(march, a->ppo.riscv_features);
+			strv_add(&argv, march);
+			strv_add(&argv, "-mabi=lp64");
+		}
 		strv_add(&argv, "-o");
 		strv_add(&argv, a->output);
 	} else {
@@ -1623,7 +1641,7 @@ static bool produce(struct graph *g, u32 ai, bool verbose, u32 *nlinked)
 			}
 		}
 		/* no operating system: no C library, no start files, nothing dynamic */
-		if (a->co.no_os) {
+		if (a->co.no_os || a->co.riscv) {
 			strv_add(&argv, "-nostdlib");
 			strv_add(&argv, "-static");
 			strv_add(&argv, "-Wl,--build-id=none");

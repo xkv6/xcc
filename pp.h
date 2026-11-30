@@ -32,6 +32,8 @@ struct pp_options {
 	const char *const *undefs;        /* -U: "NAME" */
 	u32 nundefs;
 	bool freestanding;                /* __STDC_HOSTED__ 0 */
+	bool riscv;
+	u32 riscv_features;
 	bool no_os;                       /* a bare target (x86_64-elf): no __linux__, __unix__ */
 };
 

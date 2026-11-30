@@ -77,6 +77,7 @@ enum {
 
 enum {
 	MF_TIED = 1,     /* two-address: o[0] (def) must be o[1]'s register */
+	MF_COMMUTATIVE = 4, /* the tied register input and the other input can trade places */
 	MF_BRANCH = 2,   /* ends the block (jumps, returns) */
 };
 
@@ -141,6 +142,8 @@ struct target {
 	u64 caller_saved;             /* destroyed by calls */
 	/* The scheduled function into machine IR (g->blocks are made; virtual registers). */
 	void (*isel)(struct cg *g);
+	/* Optional machine simplifications on physical registers before block layout. */
+	void (*postalloc)(struct cg *g);
 	/* After register allocation: frame layout and code (into g->obj's text). */
 	void (*emit)(struct cg *g, u32 sym);
 	/* A move between locations of class `cls` (registers, frame slots, constants, addresses). */
@@ -157,7 +160,7 @@ struct target {
 	const char *(*op_name)(u16 op);
 };
 
-extern const struct target target_x86_64;
+extern const struct target target_x86_64, target_riscv64;
 
 /* ---------------------------------------------------------------- */
 /* State                                                            */
@@ -175,6 +178,7 @@ struct cg {
 	/* tuning for a processor model (-march=/-mtune=; the target sets it): */
 	bool branch_align;             /* keep branches in loops within 32-byte blocks (Intel's JCC erratum) */
 	bool arch;                     /* the processor is -march (instructions it has may be used), not only -mtune */
+	u32 riscv_features;
 	bool popcnt;                   /* the popcnt instruction may be used */
 	u64 allocatable[RC_COUNT];     /* this function's (the target may add a register it doesn't need, e.g. rbp) */
 	u32 rodata_sym;                /* the .rodata section symbol (constants), + 1 */

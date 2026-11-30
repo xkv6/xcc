@@ -82,6 +82,6 @@ void obj_reloc(struct obj *o, enum obj_section_kind s, u64 offset, u32 sym, u32 
 void obj_drop_unused_functions(struct obj *o);
 
 /* Write an ELF64 little-endian relocatable file for machine `machine` (EM_*). False on I/O errors. */
-bool elf_write(const struct obj *o, u16 machine, const char *path);
+bool elf_write(const struct obj *o, u16 machine, const char *arch, const char *path);
 
 #endif

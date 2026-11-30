@@ -17,6 +17,7 @@
 #include "cg.h"
 #include "obj.h"
 #include "compile.h"
+#include "riscv.h"
 #include "project.h"
 
 /* Print each function's graph as a cluster of one digraph, as soon as it is built. */
@@ -102,7 +103,8 @@ static void usage(FILE *out)
 	      "  -mno-red-zone do not use the 128 bytes below the stack pointer (kernel code)\n"
 	      "  -mgeneral-regs-only  no SSE registers: floating point is an error (kernel code)\n"
 	      "  -ffreestanding  no hosted library: only xcc's freestanding headers, no builtins\n"
-	      "  --target=t    x86_64-linux (default) or x86_64-elf (no OS: freestanding, linked -nostdlib -static)\n"
+	      "  -march=isa   RV64 ISA string (e.g. rv64im_zbb) or RVA22/RVA23 profile\n"
+	      "  --target=t    x86_64-linux (default), x86_64-elf, riscv64-elf or riscv64-linux\n"
 	      "  -nostdlib, -static, -T script, -Wl,...  passed to the linker\n"
 	      "  -fno-omit-frame-pointer  keep rbp as the frame pointer in every function\n"
 	      "  -march=cpu, -mtune=cpu  tune the code for a processor (e.g. skylake, cometlake, znver3; native)\n"
@@ -243,23 +245,25 @@ int main(int argc, char **argv)
 				strs_add(&link, a); /* objects, archives: for the linker */
 		}
 	}
-	if (!files.n)
+	if (!files.n && (!co.riscv || !link.n || compile_only || only_pp || dot_mode))
 		strs_add(&files, "test.c");
 	if (compile_only && output && files.n > 1) {
 		fprintf(stderr, "xcc: error: cannot specify '-o' with '-c' and several files\n");
 		return 1;
 	}
-	if (co.cpu && !compile_cpu_known(co.cpu)) {
+	u32 features;
+	if (!compile_target_features(&co, &features)) {
 		fprintf(stderr, "xcc: error: unknown processor '%s' in -march=/-mtune=\n", co.cpu);
 		return 1;
 	}
+	co.parse.riscv = co.riscv;
 	u32 nsys = 0;
 	const char *const *sys = nostdinc ? NULL : compile_system_dirs(&co, &nsys);
 
 	struct pp_options ppo = {
 		.include_dirs = incs.v, .ninclude = incs.n, .system_dirs = sys, .nsystem = nsys,
 		.defines = defs.v, .ndefines = defs.n, .undefs = undefs.v, .nundefs = undefs.n,
-		.freestanding = co.freestanding, .no_os = co.no_os,
+		.freestanding = co.freestanding || co.riscv, .no_os = co.no_os, .riscv = co.riscv, .riscv_features = features,
 	};
 	struct pp_cache cache;
 	pp_cache_init(&cache);
@@ -352,14 +356,22 @@ int main(int argc, char **argv)
 
 	if (ok && code && !compile_only) {
 		/* cc -o output objects... link options */
-		const char **argv2 = xmalloc((objects.n + link.n + 8) * sizeof(*argv2));
+		const char **argv2 = xmalloc((objects.n + link.n + 16) * sizeof(*argv2));
 		u32 n = 0;
-		argv2[n++] = "cc";
+		char march[RV_ARCH_BUFFER];
+		argv2[n++] = co.riscv ? "clang" : "cc";
+		if (co.riscv) {
+			argv2[n++] = co.no_os ? "--target=riscv64-none-elf" : "--target=riscv64-linux-gnu";
+			argv2[n++] = "-fuse-ld=lld";
+			riscv_arch_option(march, features);
+			argv2[n++] = march;
+			argv2[n++] = "-mabi=lp64";
+		}
 		argv2[n++] = "-o";
 		argv2[n++] = output ? output : "a.out";
 		for (u32 i = 0; i < objects.n; i++)
 			argv2[n++] = objects.v[i];
-		if (co.no_os) {
+		if (co.no_os || co.riscv) {
 			/* no operating system: nothing of the host's C library */
 			argv2[n++] = "-nostdlib";
 			argv2[n++] = "-static";

@@ -608,6 +608,38 @@ static void test_dead_and_irreducible(void)
 	ir_free(&ir);
 }
 
+/* Calling through the preheader is legal only when the first trip is certain. */
+static void test_hoist_readonly_call(void)
+{
+	for (int known = 0; known <= 1; known++) {
+		setup();
+		const struct ir_symbol symbols[] = { { .readonly_integer = true } };
+		ir.symbols = symbols;
+		ir_ref initial = ir_initial_memory(&ir), loop = ir_loop(&ir, start);
+		ir_ref vals[2] = { c(0), IR_NONE };
+		ir_ref count = ir_phi(&ir, loop, IR_I64, 2, vals);
+		vals[0] = initial;
+		ir_ref mem = ir_phi(&ir, loop, IR_MEM, 2, vals);
+		ir_ref cmp = ir_binary(&ir, NODE_SLT, count, known ? c(5) : y);
+		ir_ref iff = ir_if(&ir, loop, cmp);
+		ir_ref body = ir_cproj(&ir, iff, 0), end = ir_cproj(&ir, iff, 1);
+		ir_ref call = ir_call(&ir, body, mem, ir_global(&ir, 0), 0, 1, &x);
+		ir_ref back = ir_proj(&ir, call, 0, IR_CTRL), after = ir_proj(&ir, call, 1, IR_MEM);
+		ir_set_input(&ir, loop, 1, back);
+		ir_set_input(&ir, mem, 2, after);
+		ir_set_input(&ir, count, 2, add(count, c(1)));
+		ir_ref ret = ir_return(&ir, end, mem, count);
+		CHECK(!ir_readonly_integer(&ir));
+		ir_hoist_calls(&ir);
+		CHECK(ir_in(&ir, call, 0) == (known ? start : body));
+		CHECK(ir_in(&ir, call, 1) == (known ? initial : mem));
+		CHECK(ir_in(&ir, loop, 0) == (known ? back : start));
+		CHECK(ir_in(&ir, loop, 1) == (known ? body : back));
+		CHECK(ir_in(&ir, ret, 1) == (known ? after : mem));
+		ir_free(&ir);
+	}
+}
+
 static void test_trap(void)
 {
 	setup();
@@ -635,6 +667,7 @@ int main(void)
 	test_gvn_table_growth();
 	test_memory();
 	test_dead_and_irreducible();
+	test_hoist_readonly_call();
 	test_trap();
 	test_fuzz();
 

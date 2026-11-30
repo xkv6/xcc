@@ -143,6 +143,7 @@ struct ir_symbol {
 	bool is_thread_local; /* its address is per thread */
 	bool is_static;       /* internal linkage */
 	bool is_function;
+	bool readonly_integer; /* internal definition reads memory and computes only integer values */
 };
 
 /*
@@ -162,6 +163,7 @@ struct ir_field {
 
 struct ir_arg {
 	u8 kind;              /* IR_PASS_* */
+	bool is_unsigned;     /* ABI widening for narrow scalar integers */
 	struct ctype type;    /* scalar */
 	u32 size, align;      /* aggregate */
 	u32 fields, nfields;  /* aggregate: its scalar fields, in ir->fields (none if larger than 16 bytes) */
@@ -357,6 +359,8 @@ bool ir_may_clobber(const struct ir *ir, ir_ref producer, ir_ref addr, u32 size)
 i32 ir_slot_of(const struct ir *ir, ir_ref addr);
 /* Late memory optimizations (dead stores), run once the function is complete. */
 void ir_optimize_memory(struct ir *ir);
+bool ir_readonly_integer(const struct ir *ir);
+void ir_hoist_calls(struct ir *ir);
 
 ir_ref ir_if(struct ir *ir, ir_ref ctrl, ir_ref cond);
 ir_ref ir_cproj(struct ir *ir, ir_ref if_node, u32 index);  /* 0 = true, 1 = false; a JumpTable's target */

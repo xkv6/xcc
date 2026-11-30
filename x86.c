@@ -74,6 +74,8 @@ enum {
 	X_BSF, X_BSR, X_POPCNT, /* o0 = bit index / count of o1 (bsf, bsr: undefined for 0) */
 	X_BSWAP,     /* tied: o0 = o1 with its bytes reversed (size 4/8) */
 	X_UD2,       /* trap */
+	X_MULHI,     /* high half of an unsigned product, rdx:rax = rax * o2 */
+	X_SPLAT,     /* broadcast a scalar double to both lanes */
 	X_COUNT,
 };
 
@@ -82,7 +84,7 @@ static const char *const op_names[] = {
 	"shl", "sar", "shr", "cmp", "test", "setcc", "cmov", "jcc", "jmp", "call", "ret", "div",
 	"fadd", "fsub", "fmul", "fdiv", "ucomi", "fxor", "fzero", "cvti2f", "cvtf2i", "cvtf2f", "u2f", "f2u",
 	"rep movsb", "rep stosb", "alloca", "tlsadd", "vaarg", "vaagg", "vastart", "xchg", "x87", "fsqrt", "jtab",
-	"bsf", "bsr", "popcnt", "bswap", "ud2",
+	"bsf", "bsr", "popcnt", "bswap", "ud2", "mulhi", "splat",
 };
 
 /*
@@ -283,6 +285,8 @@ struct xs {
 	u32 sret_slot;         /* struct result in registers: the callee's own copy, + 1 */
 	u32 x87_slot;          /* the scratch slot of X_X87, + 1 */
 	u32 *aligned;          /* per IR slot aligned beyond 16 bytes: the register with its address */
+	u32 *splats;            /* shared broadcast in the scalar definition block */
+	ir_ref *pairs;         /* vector stores: first store in each pair, by node */
 	u8 *folded;            /* per IR node: a load folded into its user's memory operand */
 	u32 *pos;              /* per IR node: its position in its block's schedule */
 	struct abi_class ret;
@@ -738,33 +742,14 @@ static bool is_int_compare(u8 o)
  * If of a fused compare): same block, and nothing that writes memory
  * between the two.
  */
-static bool foldable_load(struct xs *x, ir_ref load, ir_ref at, struct ctype t)
+static bool foldable_load(struct xs *x, ir_ref load, ir_ref at, struct ctype t, bool narrow_ok)
 {
 	const struct ir *ir = x->ir;
 	struct cg *g = x->g;
 	const struct ir_node *l = ir_node(ir, load);
 	if (l->op != NODE_LOAD || l->nout != 1 || !ctype_eq(l->type, t) || is_f80(t))
 		return false;
-	if (t.kind == IRT_INT ? t.bits < 32 : t.kind != IRT_FLOAT)
-		return false;
-	u32 b = g->block_of[load];
-	if (b == UINT32_MAX || b != g->block_of[at] || x->pos[load] >= x->pos[at])
-		return false;
-	for (u32 k = x->pos[load] + 1; k < x->pos[at]; k++) {
-		u8 o = op(ir, g->sched[b][k]);
-		if (is_mem_like(o) && o != NODE_LOAD)
-			return false;
-	}
-	return true;
-}
-
-/* A narrow (or any) integer load read straight by an extension: movzx/movsx r, [m]. */
-static bool foldable_ext_load(struct xs *x, ir_ref load, ir_ref at)
-{
-	const struct ir *ir = x->ir;
-	struct cg *g = x->g;
-	const struct ir_node *l = ir_node(ir, load);
-	if (l->op != NODE_LOAD || l->nout != 1 || l->type.kind != IRT_INT)
+	if (t.kind == IRT_INT ? (!narrow_ok && t.bits < 32) : t.kind != IRT_FLOAT)
 		return false;
 	u32 b = g->block_of[load];
 	if (b == UINT32_MAX || b != g->block_of[at] || x->pos[load] >= x->pos[at])
@@ -792,23 +777,23 @@ static u32 fold_choice(struct xs *x, ir_ref u, ir_ref at)
 			if (fold_address(x, u, &a) && !a.sym && !a.slot && n->type.bits == 64)
 				return 0; /* (a lea) */
 		}
-		if (foldable_load(x, ir_in(ir, u, 1), at, n->type))
+		if (foldable_load(x, ir_in(ir, u, 1), at, n->type, false))
 			return 2;
 		/* (the left operand only if the right one is not an immediate: x & 31 stays "and r, 31") */
-		if (foldable_load(x, ir_in(ir, u, 0), at, n->type) && ir_in(ir, u, 0) != ir_in(ir, u, 1)
+		if (foldable_load(x, ir_in(ir, u, 0), at, n->type, false) && ir_in(ir, u, 0) != ir_in(ir, u, 1)
 				&& !(ir_is_const(ir, ir_in(ir, u, 1)) && n->type.kind == IRT_INT))
 			return 1;
 		return 0;
 	case NODE_SUB: case NODE_FSUB: case NODE_FDIV:
-		return foldable_load(x, ir_in(ir, u, 1), at, n->type) && ir_in(ir, u, 0) != ir_in(ir, u, 1) ? 2 : 0;
+		return foldable_load(x, ir_in(ir, u, 1), at, n->type, false) && ir_in(ir, u, 0) != ir_in(ir, u, 1) ? 2 : 0;
 	case NODE_ZEXT: case NODE_SEXT:
-		return foldable_ext_load(x, ir_in(ir, u, 0), at) ? 1 : 0;
+		return foldable_load(x, ir_in(ir, u, 0), at, ir_type(ir, ir_in(ir, u, 0)), true) ? 1 : 0;
 	default:
 		if (is_int_compare(n->op) && ir_in(ir, u, 0) != ir_in(ir, u, 1)) {
 			struct ctype t = ir_type(ir, ir_in(ir, u, 0));
-			if (foldable_load(x, ir_in(ir, u, 1), at, t) && !ir_is_const(ir, ir_in(ir, u, 0)))
+			if (foldable_load(x, ir_in(ir, u, 1), at, t, true))
 				return 2;
-			if (foldable_load(x, ir_in(ir, u, 0), at, t))
+			if (foldable_load(x, ir_in(ir, u, 0), at, t, true))
 				return 1;
 		}
 		return 0;
@@ -854,6 +839,154 @@ static void visit_inputs(struct xs *x, struct work *w, ir_ref u)
 	}
 }
 
+/* Split off a constant displacement to compare addresses with the same SSA base. */
+static ir_ref slp_base(const struct ir *ir, ir_ref addr, i64 *disp)
+{
+	*disp = 0;
+	if (op(ir, addr) == NODE_ADD && ir_is_const(ir, ir_in(ir, addr, 1))) {
+		*disp = ir_node(ir, ir_in(ir, addr, 1))->u.value;
+		return ir_in(ir, addr, 0);
+	}
+	return addr;
+}
+
+static bool adjacent(const struct ir *ir, ir_ref a, ir_ref b)
+{
+	i64 da, db;
+	return slp_base(ir, a, &da) == slp_base(ir, b, &db) && da <= INT64_MAX - 8 && db == da + 8;
+}
+
+/* Can the first store wait until the second? All intervening reads must
+ * miss the bytes written by the first store, including partially overlapping reads. */
+static bool slp_independent(struct xs *x, ir_ref first, ir_ref load)
+{
+	const struct ir *ir = x->ir;
+	ir_ref addr = ir_in(ir, load, 2);
+	u32 size = (ir_type(ir, load).bits + 7) / 8;
+	i64 a, b;
+	if (slp_base(ir, ir_in(ir, first, 2), &a) == slp_base(ir, addr, &b))
+		return (u64)b - (u64)a >= 8 && (u64)a - (u64)b >= size;
+	return !ir_may_clobber(ir, first, addr, size);
+}
+
+enum slp_action { SLP_CHECK, SLP_MARK, SLP_EMIT };
+
+/* Pair equal-shaped expression trees. Leaves are adjacent unaligned loads
+ * or a scalar broadcast. Only the marking pass requests scalar definitions. */
+static u32 slp_pair(struct xs *x, ir_ref a, ir_ref b, ir_ref store, ir_ref first,
+		    u32 depth, enum slp_action action, struct work *w)
+{
+	const struct ir *ir = x->ir;
+	u8 opc = op(ir, a);
+	if (a == b) {
+		if (action == SLP_MARK)
+			need(x, w, a);
+		if (action != SLP_EMIT)
+			return 1;
+		if (x->splats[a])
+			return x->splats[a];
+		u32 src = value(x, a), dst = cg_vreg(x->g, RC_FLOAT, 16);
+		u32 def = opc == NODE_PARAM ? 0 : x->g->block_of[a];
+		struct minst *m;
+		if (def < x->b) {
+			struct mblock *mb = &x->g->blocks[def];
+			u32 at = mb->ninsts;
+			while (at && (mb->insts[at - 1].flags & MF_BRANCH))
+				at--;
+			m = cg_insert(x->g, def, at, X_SPLAT, 2);
+		} else {
+			m = emit(x, X_SPLAT, 2);
+		}
+		if (def <= x->b)
+			x->splats[a] = dst;
+		m->o[0] = mreg(dst, 16, OF_DEF);
+		m->o[1] = mreg(src, 8, OF_USE);
+		return dst;
+	}
+	if (!depth || opc != op(ir, b) || ir_node(ir, a)->nout != 1 || ir_node(ir, b)->nout != 1 ||
+	    x->g->block_of[a] != x->g->block_of[store] || x->g->block_of[b] != x->g->block_of[store])
+		return 0;
+	if (opc == NODE_LOAD) {
+		ir_ref addr = ir_in(ir, a, 2);
+		if (!adjacent(ir, addr, ir_in(ir, b, 2)))
+			return 0;
+		u32 k = x->pos[a] < x->pos[b] ? x->pos[a] : x->pos[b];
+		if (x->pos[store] - k > 64)
+			return 0;
+		for (; k < x->pos[store]; k++) {
+			ir_ref r = x->g->sched[x->g->block_of[store]][k];
+			if (is_mem_like(op(ir, r)) && op(ir, r) != NODE_LOAD && r != first)
+				return 0;
+		}
+		if (action == SLP_MARK)
+			need_address(x, w, addr);
+		if (action != SLP_EMIT)
+			return 1;
+		u32 dst = cg_vreg(x->g, RC_FLOAT, 16);
+		struct mop src = memory(x, addr, 16);
+		mov(x, mreg(dst, 16, OF_DEF), src);
+		return dst;
+	}
+	if (opc != NODE_FADD && opc != NODE_FMUL && opc != NODE_FSUB && opc != NODE_FDIV)
+		return 0;
+	ir_ref al = ir_in(ir, a, 0), ar = ir_in(ir, a, 1), bl = ir_in(ir, b, 0), br = ir_in(ir, b, 1);
+	if ((opc == NODE_FADD || opc == NODE_FMUL) && (al == br || ar == bl || (op(ir, al) != op(ir, bl) && op(ir, al) == op(ir, br)))) {
+		ir_ref tmp = bl;
+		bl = br;
+		br = tmp;
+	}
+	u32 lhs = slp_pair(x, al, bl, store, first, depth - 1, action, w);
+	if (!lhs)
+		return 0;
+	u32 rhs = slp_pair(x, ar, br, store, first, depth - 1, action, w);
+	if (!rhs || action != SLP_EMIT)
+		return rhs;
+	u32 dst = cg_vreg(x->g, RC_FLOAT, 16);
+	struct minst *m = emit(x, opc == NODE_FADD ? X_FADD : opc == NODE_FMUL ? X_FMUL : opc == NODE_FSUB ? X_FSUB : X_FDIV, 3);
+	m->flags = MF_TIED | ((opc == NODE_FADD || opc == NODE_FMUL) ? MF_COMMUTATIVE : 0);
+	m->o[0] = mreg(dst, 16, OF_DEF);
+	m->o[1] = mreg(lhs, 16, OF_USE);
+	m->o[2] = mreg(rhs, 16, OF_USE);
+	return dst;
+}
+
+static void find_store_pairs(struct xs *x)
+{
+	const struct ir *ir = x->ir;
+	for (u32 b = 0; b < x->g->nblocks; b++) {
+		ir_ref first = IR_NONE;
+		for (u32 k = 0; k < x->g->nsched[b]; k++) {
+			ir_ref r = x->g->sched[b][k];
+			if (!is_mem_like(op(ir, r)))
+				continue;
+			if (op(ir, r) == NODE_LOAD) {
+				if (first && !slp_independent(x, first, r))
+					first = IR_NONE;
+				continue;
+			}
+			if (op(ir, r) != NODE_STORE || (ir_node(ir, r)->flags & IRF_VOLATILE) ||
+			    !ctype_eq(ir_type(ir, ir_in(ir, r, 3)), IR_F64)) {
+				first = IR_NONE;
+				continue;
+			}
+			if (first && ir_in(ir, r, 1) == first && adjacent(ir, ir_in(ir, first, 2), ir_in(ir, r, 2)) &&
+			    slp_pair(x, ir_in(ir, first, 3), ir_in(ir, r, 3), r, first, 5, SLP_CHECK, NULL)) {
+				if (!x->pairs) {
+					x->splats = arena_alloc(&x->g->arena, ir->count * sizeof(u32), 8);
+					memset(x->splats, 0, ir->count * sizeof(u32));
+					x->pairs = arena_alloc(&x->g->arena, ir->count * sizeof(ir_ref), 8);
+					memset(x->pairs, 0, ir->count * sizeof(ir_ref));
+				}
+				x->pairs[first] = first;
+				x->pairs[r] = first;
+				first = IR_NONE;
+			} else {
+				first = r;
+			}
+		}
+	}
+}
+
 static void compute_value_uses(struct xs *x)
 {
 	struct cg *g = x->g;
@@ -866,10 +999,19 @@ static void compute_value_uses(struct xs *x)
 	for (u32 b = 0; b < g->nblocks; b++)
 		for (u32 k = 0; k < g->nsched[b]; k++)
 			x->pos[g->sched[b][k]] = k;
+	find_store_pairs(x);
 	for (u32 b = 0; b < g->nblocks; b++) {
 		for (u32 k = 0; k < g->nsched[b]; k++) {
 			ir_ref u = g->sched[b][k];
 			u8 o = op(ir, u);
+			if (x->pairs && x->pairs[u]) {
+				ir_ref first = x->pairs[u];
+				if (first != u) {
+					need_address(x, &w, ir_in(ir, first, 2));
+					slp_pair(x, ir_in(ir, first, 3), ir_in(ir, u, 3), u, first, 5, SLP_MARK, &w);
+				}
+				continue;
+			}
 			if (o == NODE_PHI || o == NODE_IF || o == NODE_JUMPTABLE || o == NODE_RETURN || is_mem_like(o))
 				visit_inputs(x, &w, u);
 		}
@@ -1344,6 +1486,9 @@ static void binary(struct xs *x, u16 opc, ir_ref r)
 			 : t.kind == IRT_FLOAT ? mreg(value(x, rr), w, OF_USE) : operand(x, rr);
 	struct minst *m = emit(x, opc, 3);
 	m->flags = MF_TIED;
+	if (opc == X_ADD || opc == X_AND || opc == X_OR || opc == X_XOR || opc == X_IMUL ||
+	    opc == X_FADD || opc == X_FMUL)
+		m->flags |= MF_COMMUTATIVE;
 	m->o[0] = mreg(vreg_of(x, r), w, OF_DEF);
 	m->o[1] = mreg(a, w, OF_USE);
 	m->o[2] = rhs;
@@ -1488,12 +1633,111 @@ static void bits(struct xs *x, ir_ref r)
 	}
 }
 
+/* floor(2^(bits + shift) / divisor), with its remainder. Long division
+ * keeps the compiler itself within C11's 64-bit arithmetic. */
+static u64 reciprocal(u64 divisor, u32 bits, u32 shift, u64 *remainder)
+{
+	u64 q = 0, r = (u64)1 << shift;
+	for (u32 i = 0; i < bits; i++) {
+		q <<= 1;
+		if (r >= divisor - r) {
+			r -= divisor - r;
+			q++;
+		} else {
+			r += r;
+		}
+	}
+	*remainder = r;
+	return q;
+}
+
+static u32 unsigned_quotient(struct xs *x, u32 a, u8 w, u64 divisor, u32 shift)
+{
+	u64 residual;
+	u64 magic = reciprocal(divisor, w * 8, shift, &residual);
+	/* Round the reciprocal up. When its error is too large, use one
+	 * extra bit of precision and account for the implicit leading one. */
+	bool extra = divisor - residual >= ((u64)1 << shift);
+	if (extra)
+		magic = magic * 2 + (residual >= divisor - residual);
+	u32 factor = constant(x, w == 8 ? IR_I64 : IR_I32, (i64)(magic + 1));
+	u32 acc = fixedv(x, RAX, w), hi = fixedv(x, RDX, w);
+	mov(x, mreg(acc, w, OF_DEF), mreg(a, w, OF_USE));
+	struct minst *m = emit(x, X_MULHI, 3);
+	m->o[0] = mreg(hi, w, OF_DEF);
+	m->o[1] = mreg(acc, w, OF_USE);
+	m->o[2] = mreg(factor, w, OF_USE);
+	m->clobbers = BIT(RAX);
+	/* Move out of the fixed register before any further arithmetic. */
+	u32 q = newi(x, w);
+	mov(x, mreg(q, w, OF_DEF), mreg(hi, w, OF_USE));
+	if (extra) {
+		u32 diff = tied_op(x, X_SUB, w, a, mreg(q, w, OF_USE));
+		u32 half = tied_op(x, X_SHR, w, diff, mimm(1, 1));
+		q = tied_op(x, X_ADD, w, half, mreg(q, w, OF_USE));
+	}
+	return tied_op(x, X_SHR, w, q, mimm(shift, 1));
+}
+
+static bool constant_divide(struct xs *x, ir_ref r, u32 a, u8 w, bool sign, bool rem)
+{
+	ir_ref den = ir_in(x->ir, r, 1);
+	if (!ir_is_const(x->ir, den) || (w != 4 && w != 8))
+		return false;
+	u64 d = ir_node(x->ir, den)->u.value;
+	if (w == 4)
+		d = (u32)d;
+	if (d <= 1 || (sign && d >> (w * 8 - 1)))
+		return false;
+	bool power = (d & (d - 1)) == 0;
+	if (sign && !power)
+		return false;
+	u32 shift = 0;
+	for (u64 v = d; v > 1; v >>= 1)
+		shift++;
+	u32 result;
+	if (power && !sign && rem) {
+		result = tied_op(x, X_AND, w, a, konst(x, (i64)(d - 1), w));
+	} else {
+		if (power) {
+			u32 dividend = a;
+			if (sign) {
+				u32 mask = shift == 1 ? a : tied_op(x, X_SAR, w, a, mimm(w * 8 - 1, 1));
+				u32 bias = tied_op(x, X_SHR, w, mask, mimm(w * 8 - shift, 1));
+				dividend = tied_op(x, X_ADD, w, a, mreg(bias, w, OF_USE));
+			}
+			result = tied_op(x, sign ? X_SAR : X_SHR, w, dividend, mimm(shift, 1));
+		} else {
+			result = unsigned_quotient(x, a, w, d, shift);
+		}
+		if (rem) {
+			u32 product;
+			if (power) {
+				product = tied_op(x, X_SHL, w, result, mimm(shift, 1));
+			} else if (fits32((i64)d) || w == 4) {
+				product = newi(x, w);
+				struct minst *m = emit(x, X_IMUL3, 3);
+				m->o[0] = mreg(product, w, OF_DEF);
+				m->o[1] = mreg(result, w, OF_USE);
+				m->o[2] = mimm((i64)d, w);
+			} else {
+				product = tied_op(x, X_IMUL, w, result, konst(x, (i64)d, w));
+			}
+			result = tied_op(x, X_SUB, w, a, mreg(product, w, OF_USE));
+		}
+	}
+	mov(x, mreg(vreg_of(x, r), w, OF_DEF), mreg(result, w, OF_USE));
+	return true;
+}
+
 static void divide(struct xs *x, ir_ref r, bool sign, bool rem)
 {
 	const struct ir *ir = x->ir;
 	struct ctype t = ir_type(ir, r);
 	u8 w = width(t);
 	u32 a = extended(x, ir_in(ir, r, 0), sign, 4);
+	if (constant_divide(x, r, a, w, sign, rem))
+		return;
 	u32 d = extended(x, ir_in(ir, r, 1), sign, 4);
 	u32 fa = fixedv(x, RAX, w), fd = cg_vreg(x->g, RC_INT, w);
 	cg_v(x->g, fd)->allowed = GPRS & ~(BIT(RAX) | BIT(RDX));
@@ -1543,7 +1787,7 @@ static u8 compare(struct xs *x, ir_ref c, bool *two, u8 *cc2)
 	struct minst *m;
 	/* a constant on the left: swap the operands, mirror the condition (cmp x, imm) */
 	bool mirror = false;
-	if (ir_is_const(ir, a) && fits32(ir_node(ir, a)->u.value) && !ir_is_const(ir, b) && !x->folded[b]) {
+	if (ir_is_const(ir, a) && fits32(ir_node(ir, a)->u.value) && !ir_is_const(ir, b)) {
 		ir_ref tmp = a;
 		a = b;
 		b = tmp;
@@ -1979,7 +2223,7 @@ static void node(struct xs *x, ir_ref r)
 		return;
 	case NODE_LOAD:
 	case NODE_VLOAD: {
-		if (x->folded[r])
+		if (x->folded[r] || (n->op == NODE_LOAD && !g->value_use[r]))
 			return; /* read by its user */
 		struct ctype t = n->type;
 		ir_ref vr = r;
@@ -2005,6 +2249,15 @@ static void node(struct xs *x, ir_ref r)
 		return;
 	}
 	case NODE_STORE: {
+		if (x->pairs && x->pairs[r]) {
+			ir_ref first = x->pairs[r];
+			if (first != r) {
+				u32 src = slp_pair(x, ir_in(ir, first, 3), ir_in(ir, r, 3), r, first, 5, SLP_EMIT, NULL);
+				struct mop dst = memory(x, ir_in(ir, first, 2), 16);
+				mov(x, dst, mreg(src, 16, OF_USE));
+			}
+			return;
+		}
 		ir_ref v = ir_in(ir, r, 3);
 		struct ctype t = ir_type(ir, v);
 		u8 size = (u8)(t.bits / 8);
@@ -3137,6 +3390,11 @@ static void encode(struct emitter *em, struct enc *e, const struct minst *m, u32
 		b8(e, 0x0f);
 		b8(e, 0x0b);
 		break;
+	case X_MULHI: {
+		u8 opc = 0xf7;
+		rm_op(e, 0, o[0].size == 8, &opc, 1, 4, true, &o[2], 0, false);
+		break;
+	}
 	case X_DIV: {
 		u8 size = o[3].size;
 		if (m->cc) {
@@ -3152,15 +3410,23 @@ static void encode(struct emitter *em, struct enc *e, const struct minst *m, u32
 		rm_op(e, 0, size == 8, &opc, 1, m->cc ? 7 : 6, true, &o[3], 0, false);
 		break;
 	}
+	case X_SPLAT:
+		sse(e, 0x66, 0x70, o[0].reg, &o[1], false); /* pshufd xmm, xmm, 0x44 */
+		b8(e, 0x44);
+		break;
 	case X_FADD: case X_FSUB: case X_FMUL: case X_FDIV: {
 		static const u8 opcs[] = { 0x58, 0x5c, 0x59, 0x5e };
-		sse(e, o[0].size == 4 ? 0xf3 : 0xf2, opcs[m->op - X_FADD], o[0].reg, &o[2], false);
+		sse(e, o[0].size == 4 ? 0xf3 : o[0].size == 16 ? 0x66 : 0xf2, opcs[m->op - X_FADD], o[0].reg, &o[2], false);
 		break;
 	}
 	case X_UCOMI:
 		sse(e, o[0].size == 4 ? 0 : 0x66, 0x2e, o[0].reg, &o[1], false);
 		break;
 	case X_FSQRT:
+		/* Scalar SSE2 preserves the upper lanes, introducing a false
+		 * dependence when the allocator recycles a busy destination. */
+		if (o[0].reg != o[1].reg && g->blocks[block].loop_depth)
+			sse(e, 0, 0x57, o[0].reg, &o[0], false);
 		sse(e, o[0].size == 4 ? 0xf3 : 0xf2, 0x51, o[0].reg, &o[1], false); /* sqrtsd/sqrtss */
 		break;
 	case X_FXOR:
@@ -3672,6 +3938,52 @@ static void x86_emit(struct cg *g, u32 sym)
 	obj_define(g->obj, sym, SEC_TEXT, start, end - start, g->obj->syms[sym].bind, OBJ_FUNC);
 }
 
+/* A single register assignment on each side of a diamond. Compute the
+ * arithmetic arm with LEA (no flags or memory access), then select. */
+static void fold_conditional_moves(struct cg *g)
+{
+	for (u32 b = 0; b < g->nblocks; b++) {
+		struct mblock *mb = &g->blocks[b];
+		if (!mb->loop_depth || mb->nsuccs != 2 || mb->ninsts < 3)
+			continue;
+		struct minst *branch = &mb->insts[mb->ninsts - 2];
+		if (branch->op != X_JCC || branch[1].op != X_JMP || (branch[-1].flags & MF_BRANCH))
+			continue;
+		const struct mblock *taken = &g->blocks[branch->o[0].imm];
+		const struct mblock *other = &g->blocks[branch[1].o[0].imm];
+		if (taken->nsuccs != 1 || other->nsuccs != 1 || taken->ninsts != 2 || other->ninsts != 2 ||
+		    taken->insts[1].op != X_JMP ||
+		    other->insts[1].op != X_JMP || taken->succs[0] != other->succs[0])
+			continue;
+		const struct minst *select = taken->insts, *seed = other->insts;
+		u8 cc = branch->cc;
+		if (select->op != X_MOV) {
+			select = other->insts;
+			seed = taken->insts;
+			cc ^= 1;
+		}
+		if (select->op != X_MOV || select->o[1].kind != MO_REG || select->o[1].reg >= XMM0 ||
+		    (seed->op != X_LEA && !(seed->op == X_MOV && seed->o[1].kind == MO_REG && seed->o[1].reg < XMM0)))
+			continue;
+		struct mop dst = select->o[0], src = select->o[1];
+		if (dst.kind != MO_REG || seed->o[0].kind != MO_REG || dst.reg >= XMM0 || dst.reg != seed->o[0].reg ||
+		    dst.reg == src.reg || (dst.size != 4 && dst.size != 8) || dst.size != seed->o[0].size || src.size != dst.size)
+			continue;
+		/* Copy the assignment; the arm can still be reached by other edges. */
+		*branch = *seed;
+		branch->o = arena_alloc(&g->arena, 2 * sizeof(struct mop), 8);
+		memcpy(branch->o, seed->o, 2 * sizeof(struct mop));
+		branch[1] = (struct minst) { .op = X_CMOV, .cc = cc, .nops = 3,
+			.o = arena_alloc(&g->arena, 3 * sizeof(struct mop), 8) };
+		branch[1].o[0] = branch[1].o[1] = dst;
+		branch[1].o[2] = src;
+		u32 join = taken->succs[0];
+		mb->nsuccs = 1;
+		mb->succs[0] = join;
+		x86_jump(g, b, join);
+	}
+}
+
 const struct target target_x86_64 = {
 	.name = "x86_64",
 	.elf_machine = 62, /* EM_X86_64 */
@@ -3681,6 +3993,7 @@ const struct target target_x86_64 = {
 	.allocatable = { GPRS, XMMS },
 	.caller_saved = CALLER_SAVED,
 	.isel = x86_isel,
+	.postalloc = fold_conditional_moves,
 	.emit = x86_emit,
 	.move = x86_move,
 	.swap = x86_swap,

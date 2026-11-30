@@ -1525,8 +1525,9 @@ ir_ref ir_load(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, struct ctype
 ir_ref ir_load_volatile(struct ir *ir, ir_ref ctrl, ir_ref mem, ir_ref addr, struct ctype t)
 {
 	ir_ref ins[3] = { ctrl, mem, addr };
-	ir_ref r = ext_node(ir, NODE_VLOAD, type_tuple, 3, ins);
-	(void)t;
+	struct ctype tuple = type_tuple;
+	tuple.bits = t.bits; /* the access width survives a discarded value projection */
+	ir_ref r = ext_node(ir, NODE_VLOAD, tuple, 3, ins);
 	return r;
 }
 
@@ -3027,6 +3028,90 @@ bool ir_inline(struct ir *ir, const struct ir_saved *s, ir_ref ctrl, ir_ref mem,
 /* ---------------------------------------------------------------- */
 /* Loop strength reduction                                          */
 /* ---------------------------------------------------------------- */
+
+/* No writes, calls, volatile accesses, floating environment or frame-dependent addresses. */
+bool ir_readonly_integer(const struct ir *ir)
+{
+	for (ir_ref r = 1; r < ir->count; r++) {
+		const struct ir_node *n = &ir->nodes[r];
+		if (n->op == NODE_DEAD)
+			continue;
+		if (n->type.kind == IRT_FLOAT)
+			return false;
+		switch (n->op) {
+		case NODE_START: case NODE_STOP: case NODE_RETURN: case NODE_IF: case NODE_CPROJ:
+		case NODE_REGION: case NODE_LOOP: case NODE_PARAM: case NODE_PHI: case NODE_PROJ:
+		case NODE_CONST: case NODE_LOAD: case NODE_GLOBAL: case NODE_JUMPTABLE:
+			break;
+		default:
+			if (n->op == NODE_SLOT || !(ops[n->op].flags & OP_GVN))
+				return false;
+		}
+	}
+	return true;
+}
+
+/* Does this integer comparison take the body edge on entry to the loop? */
+static bool loop_enters(const struct ir *ir, ir_ref loop, ir_ref cond, u32 edge)
+{
+	u8 op = ir->nodes[cond].op;
+	if (op < NODE_EQ || op > NODE_ULE)
+		return false;
+	i64 args[2], result;
+	for (u32 i = 0; i < 2; i++) {
+		ir_ref a = ir_in(ir, cond, i);
+		if (ir->nodes[a].op == NODE_PHI && ir_in(ir, a, 0) == loop)
+			a = ir_in(ir, a, 1);
+		if (!ir_is_const(ir, a))
+			return false;
+		args[i] = ir->nodes[a].u.value;
+	}
+	return ir_fold(op, ir->nodes[ir_in(ir, cond, 0)].type, ir->nodes[cond].type,
+		       args[0], args[1], &result) && (result != 0) == (edge == 0);
+}
+
+/* Move a repeated internal call to the loop entry. The direct control and memory
+ * backedges prove that it is executed every iteration and sees identical memory.
+ * Proving the first iteration executes also preserves faults and nontermination. */
+void ir_hoist_calls(struct ir *ir)
+{
+	if (!ir->symbols)
+		return;
+	for (ir_ref loop = 1; loop < ir->count; loop++) {
+		if (ir->nodes[loop].op != NODE_LOOP || ir->nodes[loop].nin != 2)
+			continue;
+		ir_ref back = ir_in(ir, loop, 1);
+		if (ir->nodes[back].op != NODE_PROJ || ir->nodes[back].nout != 1)
+			continue;
+		ir_ref call = ir_in(ir, back, 0);
+		if (ir->nodes[call].op != NODE_CALL)
+			continue;
+		ir_ref callee = ir_in(ir, call, 2);
+		if (ir->nodes[callee].op != NODE_GLOBAL || !ir->symbols[ir->nodes[callee].u.value].readonly_integer)
+			continue;
+		ir_ref body = ir_in(ir, call, 0), mem = ir_in(ir, call, 1);
+		if (ir->nodes[body].op != NODE_CPROJ || ir->nodes[mem].op != NODE_PHI || ir_in(ir, mem, 0) != loop)
+			continue;
+		ir_ref test = ir_in(ir, body, 0), after = ir_in(ir, mem, 2);
+		if (ir->nodes[test].op != NODE_IF || ir_in(ir, test, 0) != loop ||
+		    ir->nodes[after].op != NODE_PROJ || ir_in(ir, after, 0) != call || ir->nodes[after].nout != 1 ||
+		    !loop_enters(ir, loop, ir_in(ir, test, 1), ir->nodes[body].u.in[1]))
+			continue;
+		bool invariant = true;
+		for (u32 i = 4; i < ir->nodes[call].nin; i++) {
+			u8 op = ir->nodes[ir_in(ir, call, i)].op;
+			if (op != NODE_PARAM && op != NODE_CONST && op != NODE_GLOBAL && op != NODE_SLOT)
+				invariant = false;
+		}
+		if (!invariant)
+			continue;
+		set_input(ir, call, 0, ir_in(ir, loop, 0));
+		set_input(ir, call, 1, ir_in(ir, mem, 1));
+		set_input(ir, loop, 1, body);
+		set_input(ir, loop, 0, back);
+		ir_subsume(ir, mem, after);
+	}
+}
 
 /* A basic induction variable: Phi(loop, init, phi + c, ...), every back edge the same step. */
 static bool basic_iv(const struct ir *ir, ir_ref loop, ir_ref phi, ir_ref *init, i64 *step)

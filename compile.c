@@ -9,6 +9,7 @@
 #include "diag.h"
 #include "cg.h"
 #include "obj.h"
+#include "riscv.h"
 
 bool compile_option(struct compile_options *o, const char *a)
 {
@@ -24,17 +25,25 @@ bool compile_option(struct compile_options *o, const char *a)
 		o->parse.no_builtin = true;
 	else if (strcmp(a, "-ffreestanding") == 0)
 		o->freestanding = o->parse.no_builtin = true;
-	else if (strcmp(a, "-fhosted") == 0)
-		o->freestanding = o->no_os = o->parse.no_builtin = false;
+	else if (strcmp(a, "-fhosted") == 0) {
+		if (!o->riscv)
+			o->freestanding = o->no_os = o->parse.no_builtin = false;
+	}
 	else if (strcmp(a, "-mgeneral-regs-only") == 0)
 		o->parse.general_regs_only = true;
 	else if (strncmp(a, "--target=", 9) == 0) {
 		const char *t = a + 9;
 		if (strcmp(t, "x86_64-linux") == 0 || strcmp(t, "x86_64-linux-gnu") == 0 || strcmp(t, "x86_64-pc-linux-gnu") == 0
 				|| strcmp(t, "x86_64-unknown-linux-gnu") == 0) {
-			o->no_os = false;
+			o->riscv = o->no_os = false;
 		} else if (strcmp(t, "x86_64-elf") == 0 || strcmp(t, "x86_64-none-elf") == 0 || strcmp(t, "x86_64-unknown-none") == 0) {
+			o->riscv = false;
 			o->no_os = o->freestanding = o->parse.no_builtin = true;
+		} else if (!strcmp(t, "riscv64-elf") || !strcmp(t, "riscv64-none-elf") ||
+			   !strcmp(t, "riscv64-unknown-elf") || !strcmp(t, "riscv64-linux") ||
+			   !strcmp(t, "riscv64-linux-gnu") || !strcmp(t, "riscv64-unknown-linux-gnu")) {
+			o->riscv = o->freestanding = o->parse.no_builtin = true;
+			o->no_os = strstr(t, "linux") == NULL;
 		} else {
 			return false;
 		}
@@ -80,7 +89,7 @@ const char *const *compile_system_dirs(const struct compile_options *o, u32 *n)
 	static const char *const dirs[] = { XCC_INCLUDE_DIR, "/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include" };
 	/* freestanding: the headers C11 4p6 promises (with limits.h and stdint.h of their own), nothing of the host */
 	static const char *const bare[] = { XCC_INCLUDE_DIR "/freestanding", XCC_INCLUDE_DIR };
-	if (o->freestanding) {
+	if (o->freestanding || o->riscv) {
 		*n = 2;
 		return bare;
 	}
@@ -88,11 +97,15 @@ const char *const *compile_system_dirs(const struct compile_options *o, u32 *n)
 	return dirs;
 }
 
-bool compile_cpu_known(const char *cpu)
+bool compile_target_features(const struct compile_options *o, u32 *features)
 {
-	struct cg g;
-	memset(&g, 0, sizeof(g));
-	return target_x86_64.tune(&g, cpu);
+	*features = 0;
+	if (o->riscv) {
+		*features = RV_DEFAULT;
+		return !o->cpu || (o->arch && riscv_isa(o->cpu, features));
+	}
+	struct cg g = { 0 };
+	return !o->cpu || target_x86_64.tune(&g, o->cpu);
 }
 
 /* Machine code: each function as soon as it is parsed, the data at the end. */
@@ -100,6 +113,8 @@ struct code_output {
 	struct obj obj;
 	struct cg cg;
 	const struct compile_project *proj;
+	FILE *diag;
+	bool failed;
 };
 
 static void code_function(void *ctx, const struct ir *ir, const char *name, u32 name_length, bool is_static)
@@ -107,6 +122,14 @@ static void code_function(void *ctx, const struct ir *ir, const char *name, u32 
 	struct code_output *c = ctx;
 	if (c->proj && c->proj->keep && !c->proj->keep(c->proj->ctx, name, name_length, is_static))
 		return; /* (no program of the build uses it) */
+	if (c->cg.t == &target_riscv64) {
+		const char *unsupported = riscv_unsupported(ir, c->cg.riscv_features);
+		if (unsupported) {
+			fprintf(c->diag, "xcc: error: RV64 function '%.*s': %s\n", (int)name_length, name, unsupported);
+			c->failed = true;
+			return;
+		}
+	}
 	u32 sym = obj_symbol(&c->obj, name, name_length);
 	c->obj.syms[sym].bind = is_static ? OBJ_LOCAL : OBJ_GLOBAL;
 	cg_function(&c->cg, ir, sym);
@@ -117,6 +140,12 @@ static void code_global(void *ctx, const struct global_info *g)
 	struct code_output *c = ctx;
 	if (c->proj && c->proj->keep && !c->proj->keep(c->proj->ctx, g->name, g->name_length, g->is_static))
 		return;
+	if (c->cg.t == &target_riscv64 && g->is_thread_local) {
+		fprintf(c->diag, "xcc: error: RV64 object '%.*s': thread-local storage is not implemented\n",
+			(int)g->name_length, g->name);
+		c->failed = true;
+		return;
+	}
 	struct obj *o = &c->obj;
 	enum obj_section_kind s = g->is_thread_local ? (g->data ? SEC_TDATA : SEC_TBSS)
 				  : g->is_readonly ? (g->nrelocs ? SEC_RELRO : SEC_RODATA)
@@ -176,8 +205,16 @@ bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const st
 	struct pp_result r;
 	diag_init(&d, src, NULL, 0);
 	d.out = diag_out;
+	u32 features;
+	if (!compile_target_features(co, &features)) {
+		fprintf(diag_out, "xcc: error: unsupported -march=/-mtune= value '%s'\n", co->cpu);
+		diag_free(&d);
+		return false;
+	}
 	struct pp_options pq = *ppo;
-	pq.freestanding = co->freestanding;
+	pq.riscv = co->riscv;
+	pq.riscv_features = features;
+	pq.freestanding = co->riscv || co->freestanding;
 	pq.no_os = co->no_os;
 	bool ok = pp_run(cache, &pq, src, &d, &r);
 	diag_set_source(&d, r.text, r.size);
@@ -188,6 +225,7 @@ bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const st
 				deps_add(deps, r.includes[i].path);
 	}
 	struct options po = co->parse;
+	po.riscv = co->riscv;
 	if (proj) {
 		po.external_graph = proj->external_graph;
 		po.export_graph = proj->export_graph;
@@ -200,21 +238,27 @@ bool compile_file(struct pp_cache *cache, const struct pp_options *ppo, const st
 		struct code_output c;
 		obj_init(&c.obj);
 		c.proj = proj;
-		cg_init(&c.cg, &target_x86_64, &c.obj);
+		c.diag = diag_out;
+		c.failed = false;
+		cg_init(&c.cg, co->riscv ? &target_riscv64 : &target_x86_64, &c.obj);
+		c.cg.riscv_features = features;
 		c.cg.dump = co->mir;
 		c.cg.no_red_zone = co->no_red_zone;
 		c.cg.general_regs_only = co->parse.general_regs_only;
 		c.cg.frame_pointer = co->frame_pointer;
 		c.cg.arch = co->arch;
-		if (co->cpu && !c.cg.t->tune(&c.cg, co->cpu)) {
+		if (co->cpu && !co->riscv && !c.cg.t->tune(&c.cg, co->cpu)) {
 			fprintf(diag_out, "xcc: error: unknown processor '%s' in -march=/-mtune=\n", co->cpu);
 			ok = false;
 		}
 		bool parsed = ok && parse_translation_unit(r.text, r.size, &d, &po, code_function, code_global, &c);
-		ok &= parsed;
+		ok &= parsed && !c.failed;
 		if (ok)
 			obj_drop_unused_functions(&c.obj);
-		if (ok && !elf_write(&c.obj, c.cg.t->elf_machine, obj)) {
+		char arch[RV_ARCH_BUFFER];
+		if (co->riscv)
+			riscv_elf_arch(arch, features);
+		if (ok && !elf_write(&c.obj, c.cg.t->elf_machine, co->riscv ? arch : NULL, obj)) {
 			fprintf(diag_out, "xcc: error: cannot write '%s': %s\n", obj, strerror(errno));
 			ok = false;
 		}

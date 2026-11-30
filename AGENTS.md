@@ -22,8 +22,8 @@ Current pipeline:
    callback as soon as it is complete, then the IR memory is reused
    (`ir_reset`) for the next one.
 3. **IR** (`ir.c`): Sea of Nodes graph; `ir_dump_dot()` prints it as Graphviz.
-4. **Code generation** (`cg.c`, target-independent; `x86.c`, the x86-64
-   System V target): CFG, global code motion, instruction selection,
+4. **Code generation** (`cg.c`, target-independent; `x86.c` for x86-64
+   System V and `riscv.c` for RV64 LP64): CFG, global code motion, instruction selection,
    SSA register allocation, encoding straight into an ELF relocatable
    object (`elf.c`). No assembler, no assembly output. See "Code
    generation" below.
@@ -86,7 +86,7 @@ Supported language:
   see "eXtended C" below.
 - Not yet: `_Atomic`, `_Complex`, `_BitInt`, `#pragma pack` (other
   pragmas are ignored), debug information, targets other than x86-64
-  Linux.
+  and 64-bit RISC-V.
 
 ## Layout
 
@@ -102,6 +102,7 @@ Supported language:
 | `symbol.h` / `symbol.c` | Identifier interning: name → dense u32 symbol id (FNV-1a + open addressing); names point into the source, nothing is copied. |
 | `ir.h` / `ir.c` | Node/type definitions, constructors (`ir_start`, `ir_param`, `ir_const`, `ir_unary`, `ir_binary`, `ir_return`), `ir_fold`, algebraic simplification, global value numbering, `ir_kill_if_unused`, `ir_keep`/`ir_unkeep`, `ir_dump_dot`. |
 | `cg.h` / `cg.c` | Target-independent code generation: machine IR (`struct minst`/`mop`, virtual registers), `struct target`, CFG, dominators, loops, scheduling, liveness, register allocation, out-of-SSA. |
+| `riscv.c` / `riscv.h` | RV64 LP64 target, ISA selection, register allocation hooks, RVV aggregate operations, and instruction encoding. |
 | `x86.c` | The x86-64 System V target: ABI classification, instruction selection, x87 long double, va_list, encoder, frame/prologue/epilogue. |
 | `compile.h` / `compile.c` | One translation unit from source to object (`compile_file`, thread-safe), the options shared by the driver and build.c (`compile_option`), the system include directories. |
 | `project.h` / `project.c` | `xcc build`: compiles and runs build.c, executes the graph (thread pool, object cache in `.xcc-cache/`, archives and links into `xcc-out/`). |
@@ -566,6 +567,42 @@ make clean
   Bootstrap check: xcc built by GCC and xcc built by xcc must produce
   byte-identical objects for xcc's own sources.
 
+## RISC-V
+
+- `--target=riscv64-elf` builds freestanding RV64 objects. Use
+  `--target=riscv64-linux` for freestanding static programs that use Linux
+  syscalls. This also defines the Linux preprocessor macros. Neither mode
+  searches the host's libc headers.
+- `-march=rv64im` is the default. Explicit ISA strings accept I, M, A, F,
+  D, C, V, Zicsr, Zifencei, Zba, Zbb and Zbs. G expands to IMAFD, Zicsr
+  and Zifencei. Without M, integer multiplication and division use
+  inline software sequences. A, C
+  and Zbs are available to assembly sources. The C backend emits I, M, F,
+  D, Zba, Zbb and V instructions.
+- `-march=rva22u64`, `-march=rva22s64`, `-march=rva23u64` and
+  `-march=rva23s64` select the matching subset of those ISA features.
+  `rva22` and `rva23` alias their user-mode profiles. V is enabled in
+  the RVA23 profiles. An optional extension can follow a profile name,
+  for example `-march=rva22u64_v`. Zba fuses address scaling with addition and Zbb lowers bit builtins to native instructions.
+- V enables RVV 1.0 strip-mined copies and clears of aggregates of at
+  least 32 bytes. Code obtains the runtime vector length from `vsetvli`.
+  `-mgeneral-regs-only` keeps these operations scalar for kernel code.
+- Both targets use the LP64 soft-float psABI. With F or D, scalar floating
+  arithmetic uses FP instructions and passes bit patterns in integer
+  registers. The backend supports integer and aggregate arguments and
+  results, variadic functions, over-aligned stack objects and VLAs.
+  LP64D, binary128 `long double`, TLS and general RVV loop vectorization
+  are pending.
+- xcc emits ELF objects directly, including ISA attributes, paired
+  PC-relative address relocations and direct-call relocations. Clang
+  assembles `.S` files and drives LLD for static executable links.
+  For a build description, select `xcc_target(k, "riscv64-elf")` and
+  use `xcc_flag(k, "-march=rva23s64")` if desired. `xcc_kernel` also
+  applies `-mgeneral-regs-only`.
+- Run `make check-riscv` with Clang, LLD, llvm-objdump, and
+  `qemu-riscv64` with RVA22/RVA23 CPU models. For differential coverage,
+  use `tests/fuzz.py --riscv 500 42`.
+
 ## IR optimizations at the end of each function
 
 - `ir_strength_reduce` (after dead code removal): per Loop node, basic
@@ -576,6 +613,21 @@ make clean
   and `iv + invariant` (the iv used only there) become induction
   variables of their own. Invariance is asked on demand
   (`sr_invariant`, memoized in the marks).
+- `ir_hoist_calls` can move a direct call to an already-defined static
+  integer function before a loop. Its graph must prove it only reads memory.
+  The argument values and incoming memory must be invariant, and the entry
+  comparison must prove the first iteration runs so faults stay guarded.
+- The x86-64 selector pairs adjacent double stores with matching expression
+  trees (straight-line SLP vectorization). It emits two-lane SSE2 arithmetic,
+  scalar broadcasts and unaligned 16-byte loads/stores. The check uses the
+  final schedule to exclude volatile accesses and potentially overlapping
+  reads between stores. Each lane keeps its original operation order.
+- x86-64 lowers unsigned 32/64-bit constant division with reciprocal
+  multiplication and shifts. Signed division by a positive power of two
+  biases negative dividends to preserve rounding toward zero. The allocator
+  can exchange commutative operands to reuse a dying input register. After
+  allocation, simple register-only assignments on two loop branches with a
+  common successor can become a conditional move.
 - Inlining (`ir_save`/`ir_inline`): after a function is finished, its
   graph is saved if small (`INLINE_LIMIT` operations, `inline_cost`:
   constants, projections, Regions and Phis are free; `-finline-limit=`;
@@ -596,7 +648,8 @@ make clean
   never), bsf/bsr/bswap; popcnt with `-march` (not `-mtune`) for a
   processor that has it (`g->popcnt`), else bit-parallel sums.
 - `sqrt`/`sqrtf` (the library's): `FSqrt` and the call only when the
-  result is NaN, so `errno` is still set (`-fno-builtin`).
+  result is NaN, so negative inputs still set `errno`. A square or sum of
+  squares needs only `FSqrt`. `-fno-builtin` keeps the library call.
 
 ## eXtended C: modules (read before touching names or `import`)
 
